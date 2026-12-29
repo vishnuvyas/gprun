@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -20,6 +21,7 @@ import (
 
 	"gpurun/internal/blobs"
 	"gpurun/internal/pb"
+	"gpurun/internal/shares"
 )
 
 // Submission limits.
@@ -61,6 +63,7 @@ type job struct {
 	orphaned    bool
 	orphanUntil time.Time
 	cooldown    map[string]time.Time
+	roots       *shareRoots // lazily computed (see sharesFor)
 	log         *eventLog
 	notify      chan struct{}
 	dir         string
@@ -139,6 +142,9 @@ func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
 	}
 	if j.offered {
 		info.Attempts = j.attempt
+	}
+	if j.status == pb.JobStatus_QUEUED {
+		info.QueueReason = s.queueReasonLocked(j)
 	}
 	if !j.started.IsZero() {
 		info.Started = timestamppb.New(j.started)
@@ -406,8 +412,27 @@ func (s *Server) validateSpec(spec *pb.JobSpec) error {
 	}
 	paths := make([]string, 0, len(spec.Inputs))
 	for _, in := range spec.Inputs {
-		if in == nil || in.Blob == nil || !blobs.ValidDigest(in.Blob.Digest) {
+		if in == nil {
+			return fmt.Errorf("nil input")
+		}
+		if in.Blob == nil && in.Shared == nil {
+			return fmt.Errorf("input %q: needs a blob or a shared path", in.GetPath())
+		}
+		if in.Blob != nil && !blobs.ValidDigest(in.Blob.Digest) {
 			return fmt.Errorf("input %q: missing or malformed digest", in.GetPath())
+		}
+		if in.Shared != nil {
+			if err := validShared(in.Shared); err != nil {
+				return fmt.Errorf("input %q: %v", in.Path, err)
+			}
+			if _, ok := pb.VerifyPolicy_name[int32(in.Verify)]; !ok {
+				return fmt.Errorf("input %q: unknown verify policy %d", in.Path, in.Verify)
+			}
+			if in.Verify == pb.VerifyPolicy_VERIFY_FULL && in.Blob == nil {
+				return fmt.Errorf("input %q: verify=full needs a digest (blob)", in.Path)
+			}
+		} else if in.Verify != pb.VerifyPolicy_VERIFY_AUTO {
+			return fmt.Errorf("input %q: verify policy needs a shared path", in.Path)
 		}
 		paths = append(paths, in.Path)
 	}
@@ -425,16 +450,42 @@ func (s *Server) validateSpec(spec *pb.JobSpec) error {
 	return nil
 }
 
+// validShared checks a shared-file locator: a logical share name and a relative path.
+func validShared(sh *pb.SharedPath) error {
+	if err := shares.ValidName(sh.Root); err != nil {
+		return fmt.Errorf("shared root: %v", err)
+	}
+	if err := validRelPath(sh.Path); err != nil {
+		return fmt.Errorf("shared path: %v", err)
+	}
+	if strings.ContainsRune(sh.Path, '\\') {
+		return fmt.Errorf("shared path %q contains a backslash", truncate(sh.Path, 40))
+	}
+	if !utf8.ValidString(sh.Path) {
+		return fmt.Errorf("shared path is not valid UTF-8")
+	}
+	return nil
+}
+
 func (s *Server) checkBlobs(spec *pb.JobSpec) error {
 	refs := []*pb.BlobRef{spec.Package}
+	optional := map[*pb.BlobRef]bool{}
 	for _, in := range spec.Inputs {
+		if in.Blob == nil {
+			continue
+		}
 		refs = append(refs, in.Blob)
+		if in.Shared != nil {
+			optional[in.Blob] = true // may live only on the share: not required in the store
+		}
 	}
 	var missing []string
 	for _, r := range refs {
 		size, err := s.tstore.Stat(r.Digest)
 		if err != nil {
-			missing = append(missing, r.Digest)
+			if !optional[r] {
+				missing = append(missing, r.Digest)
+			}
 			continue
 		}
 		s.tstore.touch(r.Digest)

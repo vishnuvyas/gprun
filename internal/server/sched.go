@@ -1,6 +1,9 @@
 package server
 
 import (
+	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"gpurun/internal/pb"
@@ -37,7 +40,101 @@ func workerMem(w *worker) uint64 {
 	return 0
 }
 
+// shareRoots are the logical shares a job's inputs use.
+type shareRoots struct {
+	need []string // roots whose files exist only on the share (no blob in the server's store): required
+	want []string // every root used: preferred when choosing a worker
+}
+
+// sharesFor computes (once) which shares job j needs. A shared input whose blob the server holds
+// can always be streamed, so its share is only a preference; one without a stored blob makes the
+// share a hard requirement. Caller holds s.mu.
+func (s *Server) sharesFor(j *job) *shareRoots {
+	if j.roots != nil {
+		return j.roots
+	}
+	need, want := map[string]bool{}, map[string]bool{}
+	for _, in := range j.spec.GetInputs() {
+		sh := in.GetShared()
+		if sh == nil {
+			continue
+		}
+		want[sh.Root] = true
+		if in.Blob == nil {
+			need[sh.Root] = true
+			continue
+		}
+		if _, err := s.tstore.Store.Stat(in.Blob.Digest); err != nil {
+			need[sh.Root] = true
+		}
+	}
+	keys := func(m map[string]bool) []string {
+		var out []string
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	j.roots = &shareRoots{need: keys(need), want: keys(want)}
+	return j.roots
+}
+
+func hasShares(w *worker, roots []string) bool {
+	for _, r := range roots {
+		if _, ok := w.caps.GetShares()[r]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func countShares(w *worker, roots []string) int {
+	n := 0
+	for _, r := range roots {
+		if _, ok := w.caps.GetShares()[r]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+// queueReasonLocked explains why a queued job has not been offered yet, when the cause is a
+// missing share (the one requirement a submitter cannot see from the worker list alone).
+func (s *Server) queueReasonLocked(j *job) string {
+	need := s.sharesFor(j).need
+	if len(need) == 0 {
+		return ""
+	}
+	connected, ok := 0, 0
+	for _, w := range s.workers {
+		if w.sess == nil || w.caps == nil {
+			continue
+		}
+		connected++
+		if hasShares(w, need) {
+			ok++
+		}
+	}
+	list := strings.Join(need, ", ")
+	switch {
+	case connected == 0:
+		return fmt.Sprintf("needs shared file share(s) %s; no worker is connected", list)
+	case ok == 0:
+		return fmt.Sprintf("needs shared file share(s) %s; none of the %d connected worker(s) advertise all of them", list, connected)
+	}
+	return ""
+}
+
 // fits reports whether worker w may be offered job j now.
+func (s *Server) canOffer(j *job, w *worker, now time.Time) bool {
+	if need := s.sharesFor(j).need; len(need) > 0 && (w.caps == nil || !hasShares(w, need)) {
+		return false
+	}
+	return fits(j, w, now)
+}
+
+// fits checks everything except shares.
 func fits(j *job, w *worker, now time.Time) bool {
 	if w.sess == nil || w.draining || w.caps == nil || len(w.running) >= w.maxJobs() {
 		return false
@@ -86,6 +183,16 @@ func fits(j *job, w *worker, now time.Time) bool {
 
 // better reports whether a is a better choice than b for job j: CPU-only workers first for
 // non-GPU jobs, then most free memory, then least loaded, then name (deterministic).
+func (s *Server) better(j *job, a, b *worker) bool {
+	// Workers that can read the job's shares in place avoid streaming multi-GB inputs.
+	if want := s.sharesFor(j).want; len(want) > 0 {
+		if na, nb := countShares(a, want), countShares(b, want); na != nb {
+			return na > nb
+		}
+	}
+	return better(j, a, b)
+}
+
 func better(j *job, a, b *worker) bool {
 	if !j.spec.GetRequirements().GetGpu() {
 		ag, bg := a.caps.Gpu != nil, b.caps.Gpu != nil
@@ -121,7 +228,7 @@ func (s *Server) scheduleLocked() {
 		j := s.queue[i]
 		var best *worker
 		for _, w := range cands {
-			if fits(j, w, now) && (best == nil || better(j, w, best)) {
+			if s.canOffer(j, w, now) && (best == nil || s.better(j, w, best)) {
 				best = w
 			}
 		}

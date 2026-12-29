@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -86,6 +88,7 @@ func cmdJobs(args []string, stdout, stderr io.Writer) int {
 				return printJSON(stdout, stderr, info)
 			}
 			printJobDetail(stdout, info)
+			printInputSources(stdout, jobInputSources(c, info))
 			return 0
 		}
 		needID = true
@@ -249,6 +252,9 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 		st += fmt.Sprintf(" (position %d)", j.GetQueuePosition())
 	}
 	row("status", st)
+	if r := j.GetQueueReason(); r != "" && j.GetStatus() == pb.JobStatus_QUEUED {
+		row("waiting", r)
+	}
 	if isTerminal(j.GetStatus()) {
 		row("exit code", j.GetExitCode())
 		row("reason", dash(j.GetReason()))
@@ -278,7 +284,17 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 		if len(sp.GetArgs()) > 0 {
 			row("args", fmt.Sprintf("%q", sp.GetArgs()))
 		}
-		row("inputs", len(sp.GetInputs()))
+		nShared := 0
+		for _, in := range sp.GetInputs() {
+			if in.GetShared() != nil {
+				nShared++
+			}
+		}
+		if nShared > 0 {
+			row("inputs", fmt.Sprintf("%d (%d on a shared file share)", len(sp.GetInputs()), nShared))
+		} else {
+			row("inputs", len(sp.GetInputs()))
+		}
 		if len(sp.GetParams()) > 0 {
 			row("params", kvString(sp.GetParams()))
 		}
@@ -302,11 +318,94 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 	}
 }
 
+// inputSource is one input_source run-log event: where a worker got an input from.
+type inputSource struct {
+	Path, Source, Share, Verify, Staged, FallbackReason, Warning string
+	Bytes, Size, Seconds                                         float64
+}
+
+// jobInputSources replays the job's events for the input_source records (best effort: a job that
+// has not started staging has none).
+func jobInputSources(c *clientCtx, info *pb.JobInfo) []inputSource {
+	if info.GetStatus() == pb.JobStatus_QUEUED || len(info.GetSpec().GetInputs()) == 0 {
+		return nil
+	}
+	var out []inputSource
+	last := map[string]int{} // a retried attempt reports again: keep the latest per path
+	_ = c.cli.Watch(c.ctx, info.GetJobId(), 0, false, func(ev *pb.JobEvent) error {
+		var m struct {
+			Type string `json:"type"`
+			inputSourceJSON
+		}
+		if json.Unmarshal(ev.GetJson(), &m) != nil || m.Type != "input_source" {
+			return nil
+		}
+		is := m.inputSourceJSON.toSource()
+		if i, ok := last[is.Path]; ok {
+			out[i] = is
+		} else {
+			last[is.Path] = len(out)
+			out = append(out, is)
+		}
+		return nil
+	})
+	return out
+}
+
+type inputSourceJSON struct {
+	Path           string  `json:"path"`
+	Source         string  `json:"source"`
+	Share          string  `json:"share"`
+	Verify         string  `json:"verify"`
+	Staged         string  `json:"staged"`
+	FallbackReason string  `json:"fallback_reason"`
+	Warning        string  `json:"warning"`
+	Bytes          float64 `json:"bytes"`
+	Size           float64 `json:"size"`
+	Seconds        float64 `json:"seconds"`
+}
+
+func (j inputSourceJSON) toSource() inputSource {
+	return inputSource{Path: j.Path, Source: j.Source, Share: j.Share, Verify: j.Verify, Staged: j.Staged,
+		FallbackReason: j.FallbackReason, Warning: j.Warning, Bytes: j.Bytes, Size: j.Size, Seconds: j.Seconds}
+}
+
+func printInputSources(w io.Writer, srcs []inputSource) {
+	if len(srcs) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "input sources:")
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	for _, s := range srcs {
+		note := ""
+		switch {
+		case s.Source == "shared":
+			note = "verify=" + s.Verify
+			if s.Staged == "copy" {
+				note += " (copied: symlink failed)"
+			}
+		case s.FallbackReason != "":
+			note = "fell back from " + s.Share + ": " + s.FallbackReason
+		}
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%.1fs\t%s\n", s.Path, s.Source, humanSize(uint64(s.Size)), s.Seconds, note)
+	}
+	tw.Flush()
+}
+
 func shortDigest(d string) string {
 	if len(d) > len("sha256:")+12 {
 		return d[:len("sha256:")+12]
 	}
 	return d
+}
+
+func sortedBoolKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func kvString(m map[string]string) string {
@@ -347,7 +446,7 @@ func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tID\tSTATE\tGPU\tCPUS\tMEMORY\tFREE MEM\tJOBS\tVERSION\tLABELS\tSEEN")
+	fmt.Fprintln(tw, "NAME\tID\tSTATE\tGPU\tCPUS\tMEMORY\tFREE MEM\tJOBS\tVERSION\tLABELS\tSHARES\tSEEN")
 	for _, x := range ws {
 		c := x.GetCaps()
 		state := "offline"
@@ -370,10 +469,10 @@ func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
 		if len(id) > 8 {
 			id = id[:8]
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d/%d\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d/%d\t%s\t%s\t%s\t%s\n",
 			dash(x.GetName()), dash(id), state, gpuName, c.GetTotal().GetCpuCores(),
 			humanSize(c.GetTotal().GetMemoryBytes()), humanSize(c.GetAvailable().GetMemoryBytes()),
-			len(x.GetRunningJobIds()), c.GetMaxConcurrentJobs(), dash(c.GetVersion()), dash(kvString(c.GetLabels())), seen)
+			len(x.GetRunningJobIds()), c.GetMaxConcurrentJobs(), dash(c.GetVersion()), dash(kvString(c.GetLabels())), dash(strings.Join(sortedBoolKeys(c.GetShares()), ",")), seen)
 	}
 	tw.Flush()
 }

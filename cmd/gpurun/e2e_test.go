@@ -37,7 +37,10 @@ func isStub(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "not implemented") || strings.Contains(err.Error(), "Unimplemented"))
 }
 
-func startE2E(t *testing.T, withWorker bool) *e2eEnv {
+func startE2E(t *testing.T, withWorker bool) *e2eEnv { return startE2EShares(t, withWorker, nil) }
+
+// startE2EShares is startE2E with the worker mounting the given logical shares.
+func startE2EShares(t *testing.T, withWorker bool, workerShares map[string]string) *e2eEnv {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("e2e skipped in -short mode")
@@ -82,7 +85,7 @@ func startE2E(t *testing.T, withWorker bool) *e2eEnv {
 			defer wg.Done()
 			workErr <- client.Run(ctx, client.Config{
 				ServerAddr: env.addr, Token: e2eWorkerToken, Insecure: true, Name: "w-e2e", WorkDir: filepath.Join(dir, "worker"),
-				MaxJobs: 1, Labels: map[string]string{"site": "test"}, Version: "e2e",
+				MaxJobs: 1, Labels: map[string]string{"site": "test"}, Version: "e2e", Shares: workerShares,
 				NewDevice: func() (gpu.Device, error) { return gpu.NewFake(), nil },
 			})
 		}()

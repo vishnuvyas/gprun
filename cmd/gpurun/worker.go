@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"gpurun/internal/client"
+	"gpurun/internal/shares"
 )
 
 const clientUsage = `usage: gpurun client --server HOST:PORT [flags]
@@ -17,6 +18,11 @@ const clientUsage = `usage: gpurun client --server HOST:PORT [flags]
   --max-jobs N              concurrent jobs (default 1; the GPU is shared)
   --label k=v               label announced to the server (repeatable)
   --cache-size SIZE         blob cache cap (default 20GiB)
+  --share NAME=/local/path  shared file share (NFS/SMB/...) mounted here, under a logical NAME that
+                            submitters use (repeatable). Jobs may read inputs from it in place, read-only
+                            (never written); only NAME is announced to the server, never the path.
+                            Files are verified before use (sha256 on first use, then size+mtime; the
+                            result is remembered in <work-dir>/shares-index.json)
   --tls-ca F                trust this CA instead of the system roots
   --tls-server-name N       TLS server name to verify
   --insecure                plaintext connection (no TLS)
@@ -41,6 +47,8 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 	maxJobs := fl.Int("max-jobs", 1, "")
 	var labels kvFlag
 	fl.Var(&labels, "label", "")
+	var shareFlags listFlag
+	fl.Var(&shareFlags, "share", "")
 	cache := sizeFlag{n: 20 << 30}
 	fl.Var(&cache, "cache-size", "")
 	finish := fl.Bool("finish-jobs", false, "")
@@ -50,6 +58,7 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 	if ok, code := parseFlags(fl, args); !ok {
 		return nil, code
 	}
+	var shareMap map[string]string
 	err := func() error {
 		if fl.NArg() > 0 {
 			return usagef("unexpected argument %q; client takes only flags", fl.Arg(0))
@@ -63,6 +72,10 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 		if cache.n > 1<<62 {
 			return usagef("--cache-size is too large")
 		}
+		var serr error
+		if shareMap, serr = parseShares(shareFlags); serr != nil {
+			return usagef("%v", serr)
+		}
 		return nil
 	}()
 	var logger *slog.Logger
@@ -75,7 +88,7 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 		if tok, err = cf.token(); err == nil {
 			cfg = client.Config{
 				ServerAddr: cf.server, Token: tok, Insecure: cf.insecure,
-				Name: *name, WorkDir: *workDir, MaxJobs: *maxJobs, Labels: labels,
+				Name: *name, WorkDir: *workDir, MaxJobs: *maxJobs, Labels: labels, Shares: shareMap,
 				CacheBytes: int64(cache.n), FinishJobs: *finish, NoGPU: *noGPU,
 				NewDevice: newDevice, Version: version, Logger: logger,
 			}
@@ -88,6 +101,28 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 		return nil, fail(stderr, wrapCmd("client", err))
 	}
 	return &clientOpts{cfg: cfg, allowSleep: *allowSleep, logger: logger}, 0
+}
+
+// parseShares turns repeated NAME=/path flags into a map; names must be unique and valid.
+func parseShares(flags []string) (map[string]string, error) {
+	if len(flags) == 0 {
+		return nil, nil
+	}
+	m := map[string]string{}
+	for _, f := range flags {
+		name, path, err := shares.ParseFlag(f)
+		if err != nil {
+			return nil, fmt.Errorf("--share %w", err)
+		}
+		if _, dup := m[name]; dup {
+			return nil, fmt.Errorf("--share %s given twice", name)
+		}
+		m[name] = path
+	}
+	if _, err := shares.New(m); err != nil {
+		return nil, fmt.Errorf("--share: %w", err)
+	}
+	return m, nil
 }
 
 func wrapCmd(cmd string, err error) error {

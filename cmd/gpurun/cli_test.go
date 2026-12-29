@@ -243,7 +243,7 @@ func TestExpandInputs(t *testing.T) {
 	}
 	os.Symlink(filepath.Join(dir, "d"), filepath.Join(dir, "d", "loop"))
 
-	o := &submitOpts{inputDirs: []string{filepath.Join(dir, "d")}, inputs: []inputSpec{{"extra/c.txt", outside}}}
+	o := &submitOpts{inputDirs: []string{filepath.Join(dir, "d")}, inputs: []inputSpec{{Guest: "extra/c.txt", Local: outside}}}
 	got, skipped, err := expandInputs(o)
 	if err != nil {
 		t.Fatal(err)
@@ -256,12 +256,12 @@ func TestExpandInputs(t *testing.T) {
 		t.Fatalf("names %v skipped %d", names, skipped)
 	}
 	for name, o := range map[string]*submitOpts{
-		"dup":      {inputs: []inputSpec{{"a", outside}, {"a", outside}}},
-		"missing":  {inputs: []inputSpec{{"a", filepath.Join(dir, "none")}}},
-		"dir file": {inputs: []inputSpec{{"a", dir}}},
-		"clash":    {inputs: []inputSpec{{"a", outside}, {"a/b", outside}}},
+		"dup":      {inputs: []inputSpec{{Guest: "a", Local: outside}, {Guest: "a", Local: outside}}},
+		"missing":  {inputs: []inputSpec{{Guest: "a", Local: filepath.Join(dir, "none")}}},
+		"dir file": {inputs: []inputSpec{{Guest: "a", Local: dir}}},
+		"clash":    {inputs: []inputSpec{{Guest: "a", Local: outside}, {Guest: "a/b", Local: outside}}},
 		"bad dir":  {inputDirs: []string{filepath.Join(dir, "none")}},
-		"dir dup":  {inputDirs: []string{filepath.Join(dir, "d")}, inputs: []inputSpec{{"a.txt", outside}}},
+		"dir dup":  {inputDirs: []string{filepath.Join(dir, "d")}, inputs: []inputSpec{{Guest: "a.txt", Local: outside}}},
 	} {
 		if _, _, err := expandInputs(o); err == nil {
 			t.Errorf("%s accepted", name)

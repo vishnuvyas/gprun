@@ -16,6 +16,7 @@ import (
 
 	"gpurun/internal/pb"
 	"gpurun/internal/pkg"
+	"gpurun/internal/shares"
 	"gpurun/internal/submit"
 )
 
@@ -24,6 +25,17 @@ const submitUsage = `usage: gpurun submit [--server HOST:PORT] [flags] PKG.tar [
   --tls-ca F, --tls-server-name N, --insecure   transport (plaintext needs --insecure)
   --input GUESTPATH=FILE    add a file as /in/GUESTPATH (repeatable)
   --input-dir DIR           add every regular file under DIR, by relative path (repeatable; symlinks skipped)
+  --input-shared ROOT:REL[=GUESTPATH]
+                            input read in place from the shared file share ROOT (a logical name; REL is the path
+                            on the share; GUESTPATH defaults to REL). Nothing is uploaded: the worker uses its
+                            own mount of ROOT, and only workers that advertise ROOT can take the job (repeatable)
+  --share ROOT=/local/path  where THIS machine mounts share ROOT: lets submit read --input-shared files to
+                            compute their sha256 (then workers verify against it; default --verify auto)
+  --input-shared-fallback   also upload the --input-shared files (needs --share), so a worker without the
+                            share, or whose copy fails verification, streams them from the server instead
+  --verify POLICY           how workers check --input-shared files: auto (sha256 once per file version, then
+                            size+mtime), full (always sha256), stat (exists, size), none (trust the path).
+                            Default: auto with --share, else stat. full/auto need the digest (--share)
   --param k=v               a parameter, visible in /job/spec.json (repeatable)
   --name N                  job name (default: the package name)
   --label k=v               job label for listing (repeatable)
@@ -41,7 +53,11 @@ Prints the job id on stdout. With --wait the exit code is the job's (0 ok, 124 t
 type inputSpec struct {
 	Guest string // path under /in
 	Local string // file on this machine
+	// Shared inputs (--input-shared): Local is empty.
+	Root, Rel string // logical share name and path on the share
 }
+
+func (i inputSpec) shared() bool { return i.Root != "" }
 
 type submitOpts struct {
 	conn       connFlags
@@ -49,6 +65,9 @@ type submitOpts struct {
 	guestArgs  []string
 	inputs     []inputSpec
 	inputDirs  []string
+	shareFlags listFlag // --share ROOT=/local
+	verify     string   // --verify ("" = default)
+	fallback   bool     // --input-shared-fallback
 	params     kvFlag
 	name       string
 	labels     kvFlag
@@ -76,6 +95,45 @@ func (f inputFlag) Set(v string) error {
 	return nil
 }
 
+type sharedInputFlag struct{ list *[]inputSpec }
+
+func (f sharedInputFlag) String() string { return "" }
+func (f sharedInputFlag) Set(v string) error {
+	loc, g, hasGuest := strings.Cut(v, "=")
+	root, rel, ok := strings.Cut(loc, ":")
+	if !ok || root == "" || rel == "" {
+		return fmt.Errorf("%q: want ROOT:REL[=GUESTPATH]", v)
+	}
+	if err := shares.ValidName(root); err != nil {
+		return fmt.Errorf("%q: %w (ROOT is a logical share name, not a path)", v, err)
+	}
+	if err := submit.ValidRelPath(rel); err != nil {
+		return fmt.Errorf("share path %q: %w", rel, err)
+	}
+	if !hasGuest {
+		g = rel
+	}
+	if err := submit.ValidRelPath(g); err != nil {
+		return fmt.Errorf("guest path %q: %w", g, err)
+	}
+	*f.list = append(*f.list, inputSpec{Guest: g, Root: root, Rel: rel})
+	return nil
+}
+
+func parseVerify(s string) (pb.VerifyPolicy, error) {
+	switch s {
+	case "", "auto":
+		return pb.VerifyPolicy_VERIFY_AUTO, nil
+	case "full":
+		return pb.VerifyPolicy_VERIFY_FULL, nil
+	case "stat":
+		return pb.VerifyPolicy_VERIFY_STAT, nil
+	case "none":
+		return pb.VerifyPolicy_VERIFY_NONE, nil
+	}
+	return 0, fmt.Errorf("--verify %q: want auto, full, stat or none", s)
+}
+
 func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	o := &submitOpts{}
 	pre, guestArgs := splitDashDash(args)
@@ -85,6 +143,10 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	fl.Var(inputFlag{&o.inputs}, "input", "")
 	var dirs listFlag
 	fl.Var(&dirs, "input-dir", "")
+	fl.Var(sharedInputFlag{&o.inputs}, "input-shared", "")
+	fl.Var(&o.shareFlags, "share", "")
+	fl.StringVar(&o.verify, "verify", "", "")
+	fl.BoolVar(&o.fallback, "input-shared-fallback", false, "")
 	fl.Var(&o.params, "param", "")
 	fl.StringVar(&o.name, "name", "", "")
 	fl.Var(&o.labels, "label", "")
@@ -110,6 +172,8 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 		err = usagef("submit: --out needs --wait (or --follow)")
 	case o.conn.server == "":
 		err = usagef("submit: no server: pass --server HOST:PORT or set GPURUN_SERVER")
+	default:
+		err = o.checkShared()
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gpurun: %v\n", err)
@@ -117,6 +181,61 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	}
 	o.pkgPath = pos[0]
 	return o, 0
+}
+
+// checkShared validates the --share/--verify/--input-shared-fallback combination.
+func (o *submitOpts) checkShared() error {
+	nShared := 0
+	for _, in := range o.inputs {
+		if in.shared() {
+			nShared++
+		}
+	}
+	if _, err := parseVerify(o.verify); err != nil {
+		return usagef("submit: %v", err)
+	}
+	if nShared == 0 {
+		if len(o.shareFlags) > 0 || o.verify != "" || o.fallback {
+			return usagef("submit: --share, --verify and --input-shared-fallback need --input-shared")
+		}
+		return nil
+	}
+	set, err := o.localShares()
+	if err != nil {
+		return usagef("submit: %v", err)
+	}
+	for _, in := range o.inputs {
+		if !in.shared() {
+			continue
+		}
+		have := set.Has(in.Root)
+		switch {
+		case !have && o.fallback:
+			return usagef("submit: --input-shared-fallback needs --share %s=/local/path to read the file", in.Root)
+		case !have && (o.verify == "full" || o.verify == "auto"):
+			return usagef("submit: --verify %s needs the file's digest: pass --share %s=/local/path so submit can read it", o.verify, in.Root)
+		}
+	}
+	for _, f := range o.shareFlags {
+		name, _, _ := strings.Cut(f, "=")
+		used := false
+		for _, in := range o.inputs {
+			used = used || in.Root == name
+		}
+		if !used {
+			return usagef("submit: --share %s is not used by any --input-shared", name)
+		}
+	}
+	return nil
+}
+
+// localShares is the submitter's own share mounts (--share).
+func (o *submitOpts) localShares() (*shares.Set, error) {
+	m, err := parseShares(o.shareFlags)
+	if err != nil {
+		return nil, err
+	}
+	return shares.New(m)
 }
 
 // expandInputs resolves --input and --input-dir into the final, validated input list.
@@ -128,10 +247,17 @@ func expandInputs(o *submitOpts) ([]inputSpec, int, error) {
 			return fmt.Errorf("input path %q given twice (%s and %s)", g, prev, l)
 		}
 		seen[g] = l
-		out = append(out, inputSpec{g, l})
+		out = append(out, inputSpec{Guest: g, Local: l})
 		return nil
 	}
 	for _, in := range o.inputs {
+		if in.shared() {
+			if err := add(in.Guest, in.Root+":"+in.Rel); err != nil {
+				return nil, 0, err
+			}
+			out[len(out)-1] = in
+			continue
+		}
 		st, err := os.Stat(in.Local)
 		if err != nil {
 			return nil, 0, fmt.Errorf("--input %s: %w", in.Guest, err)
@@ -252,7 +378,19 @@ func cmdSubmit(args []string, stdout, stderr io.Writer) int {
 	if spec.Package, err = cli.UploadFile(ctx, o.pkgPath); err != nil {
 		return fail(stderr, rpcErr(err, &o.conn))
 	}
+	localShares, err := o.localShares()
+	if err != nil {
+		return fail(stderr, err)
+	}
 	for _, in := range inputs {
+		if in.shared() {
+			f, err := sharedInput(ctx, o, cli, localShares, in, stderr)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &o.conn))
+			}
+			spec.Inputs = append(spec.Inputs, f)
+			continue
+		}
 		ref, err := cli.UploadFile(ctx, in.Local)
 		if err != nil {
 			return fail(stderr, rpcErr(err, &o.conn))
@@ -268,6 +406,40 @@ func cmdSubmit(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	return waitJob(ctx, cli, &o.conn, id, o.out, stdout, stderr)
+}
+
+// sharedInput builds the InputFile of an --input-shared. With a local mount of the share the file
+// is resolved (containment-checked) and hashed so workers can verify against its digest (and it is
+// uploaded too with --input-shared-fallback); without one only the locator is sent.
+func sharedInput(ctx context.Context, o *submitOpts, cli *submit.Client, local *shares.Set, in inputSpec, stderr io.Writer) (*pb.InputFile, error) {
+	f := &pb.InputFile{Path: in.Guest, Shared: &pb.SharedPath{Root: in.Root, Path: in.Rel}}
+	policy, _ := parseVerify(o.verify)
+	if !local.Has(in.Root) {
+		if o.verify == "" {
+			policy = pb.VerifyPolicy_VERIFY_STAT
+		}
+		f.Verify = policy
+		fmt.Fprintf(stderr, "shared %s:%s (no --share %s: no digest, verify=%s)\n", in.Root, in.Rel, in.Root, strings.ToLower(strings.TrimPrefix(policy.String(), "VERIFY_")))
+		return f, nil
+	}
+	r, err := local.Resolve(in.Root, in.Rel)
+	if err != nil {
+		return nil, fmt.Errorf("--input-shared %s:%s: %w", in.Root, in.Rel, err)
+	}
+	f.Verify = policy
+	if o.fallback {
+		if f.Blob, err = cli.UploadFile(ctx, r.Abs); err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(stderr, "shared %s:%s (%s, uploaded as fallback)\n", in.Root, in.Rel, humanSize(f.Blob.Size))
+		return f, nil
+	}
+	fmt.Fprintf(stderr, "hashing shared %s:%s (%s)\n", in.Root, in.Rel, humanSize(uint64(r.Info.Size())))
+	if f.Blob, err = shares.HashFile(ctx, r); err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(stderr, "shared %s:%s (%s, not uploaded)\n", in.Root, in.Rel, humanSize(f.Blob.Size))
+	return f, nil
 }
 
 // newProgressPrinter prints a throttled progress line for large transfers.

@@ -2,6 +2,7 @@ package gpu
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -26,6 +27,8 @@ type Fake struct {
 	lastErr    string
 	closed     bool
 	progress   atomic.Int64 // monotonic nanos of last (simulated) completion
+	name       string       // Info().Name; "Fake GPU" if empty
+	index      int
 }
 
 var _ Device = (*Fake)(nil)
@@ -61,8 +64,12 @@ func (f *Fake) ShaderSource(h Handle) string { return f.shaders[h] }
 
 // Info implements Device with fixed, fake adapter details.
 func (f *Fake) Info() DeviceInfo {
+	name := f.name
+	if name == "" {
+		name = "Fake GPU"
+	}
 	return DeviceInfo{
-		Name: "Fake GPU", Vendor: "gpurun", Backend: "fake", DeviceType: "cpu", Driver: "in-memory",
+		Name: name, Vendor: "gpurun", Backend: "fake", DeviceType: "cpu", Driver: "in-memory",
 		MaxBufferSize: 1 << 30, MaxStorageBindingSize: 1 << 30, MaxInvocationsPerWorkgroup: 256,
 	}
 }
@@ -193,3 +200,71 @@ func (f *Fake) Sync() Errno {
 func (f *Fake) LastError() string { return f.lastErr }
 
 func (f *Fake) Close() { f.closed = true }
+
+// FakeProvider is a Provider with N fake adapters ("Fake GPU 0", "Fake GPU 1", ...) for tests.
+// Every Open returns a NEW Fake bound to that adapter; Opened records what was opened.
+type FakeProvider struct {
+	N        int
+	Software map[int]bool // adapter indices reported as software ("cpu") adapters
+	FailOpen map[int]bool // Open fails for these indices
+
+	mu     sync.Mutex
+	opened []*Fake
+	idx    []int
+}
+
+var _ Provider = (*FakeProvider)(nil)
+
+func fakeName(i int) string { return fmt.Sprintf("Fake GPU %d", i) }
+
+// Adapters implements Provider.
+func (p *FakeProvider) Adapters() ([]Adapter, error) {
+	out := make([]Adapter, p.N)
+	for i := range out {
+		info := (&Fake{name: fakeName(i)}).Info()
+		if p.Software[i] {
+			info.DeviceType = "cpu"
+		} else {
+			info.DeviceType = "discrete-gpu"
+		}
+		out[i] = Adapter{Index: i, Info: info}
+	}
+	return out, nil
+}
+
+// Open implements Provider.
+func (p *FakeProvider) Open(index int) (Device, error) {
+	if index < 0 || index >= p.N {
+		return nil, fmt.Errorf("fake provider: no adapter %d", index)
+	}
+	if p.FailOpen[index] {
+		return nil, fmt.Errorf("fake provider: adapter %d refuses to open", index)
+	}
+	f := NewFake()
+	f.name, f.index = fakeName(index), index
+	p.mu.Lock()
+	p.opened = append(p.opened, f)
+	p.idx = append(p.idx, index)
+	p.mu.Unlock()
+	return f, nil
+}
+
+// OpenedIndices returns the adapter indices Open was called with (successfully), in order.
+func (p *FakeProvider) OpenedIndices() []int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]int(nil), p.idx...)
+}
+
+// Device returns the Fake opened on adapter index (the latest), or nil.
+func (p *FakeProvider) Device(index int) *Fake {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out *Fake
+	for i, n := range p.idx {
+		if n == index {
+			out = p.opened[i]
+		}
+	}
+	return out
+}

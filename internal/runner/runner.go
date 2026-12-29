@@ -66,6 +66,15 @@ type Config struct {
 	// FS, if set, adds guest filesystem mounts (e.g. /in, /out, /job, /node) to the module
 	// config, after the package is mounted read-only at /pkg. It must not mount /pkg.
 	FS func(wazero.FSConfig) wazero.FSConfig
+	// Liveness, if set, reports the last time something outside the guest made progress on its
+	// behalf (e.g. bytes of a lazily loaded input arriving). The watchdog counts it like a guest
+	// heartbeat or GPU progress, so a read that is slow but moving does not trip it while a stalled
+	// one does. It must be cheap and goroutine-safe; the zero time means "never".
+	Liveness func() time.Time
+	// OnRunContext, if set, is called once with the run's context (it ends on timeout, watchdog
+	// stall or cancellation) just before the guest starts. Host calls that can block (lazy input
+	// reads) use it to give up when the run is being torn down.
+	OnRunContext func(ctx context.Context)
 	// NoOutputCapture stops the guest's stdout/stderr from being recorded in the event log
 	// (it is still passed through to the terminal). Capture is on whenever Rec is set.
 	NoOutputCapture bool
@@ -206,6 +215,9 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 		ctx, cancel = context.WithCancel(ctx)
 	}
 	defer cancel()
+	if cfg.OnRunContext != nil {
+		cfg.OnRunContext(ctx)
+	}
 
 	// guestStart is when the heartbeat clock starts (after compilation); nil = not started.
 	// A time.Time keeps its monotonic reading, so wall-clock jumps cannot fake a stall.
@@ -225,6 +237,11 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 		}
 		if lp := dev.LastProgress(); lp.After(ref) {
 			ref = lp
+		}
+		if cfg.Liveness != nil {
+			if lp := cfg.Liveness(); lp.After(ref) {
+				ref = lp
+			}
 		}
 		return ref, true
 	}

@@ -286,3 +286,35 @@ func TestNoOverallTimeoutByDefault(t *testing.T) {
 		t.Error("no host heartbeat seen")
 	}
 }
+
+// Config.Liveness (lazy input bytes arriving) keeps a guest alive exactly while it reports progress:
+// a guest that calls the GPU but never beats is spared for the 1.2 s the external source is
+// "moving", then killed a heartbeat-timeout after it goes quiet.
+func TestWatchdogExternalLivenessCounts(t *testing.T) {
+	until := time.Now().Add(1200 * time.Millisecond)
+	var runCtx context.Context
+	cfg := Config{
+		HeartbeatTimeout: 400 * time.Millisecond,
+		Liveness: func() time.Time {
+			if n := time.Now(); n.Before(until) {
+				return n
+			}
+			return until
+		},
+		OnRunContext: func(ctx context.Context) { runCtx = ctx },
+	}
+	start := time.Now()
+	code, _, ev, _, _ := runWD(t, "gpu-silent", noProgressDevice{gpu.NewFake()}, cfg)
+	if code != ExitCodeHeartbeatStall {
+		t.Fatalf("code=%d", code)
+	}
+	if el := time.Since(start); el < 1500*time.Millisecond {
+		t.Errorf("killed after %v although external progress lasted 1.2s (+0.4s limit)", el)
+	}
+	if len(find(ev, "guest_stalled")) != 1 {
+		t.Errorf("events: %v", types(ev))
+	}
+	if runCtx == nil || runCtx.Err() == nil {
+		t.Error("OnRunContext was not given the run context (or it is still live after Run)")
+	}
+}

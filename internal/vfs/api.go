@@ -69,6 +69,12 @@ type Input struct {
 	// through it nor create links of its own); if the symlink cannot be created the file is copied
 	// and Layout.Staged reports mode "copy". The share itself is never written to.
 	Source string
+
+	// Lazy, if set, is the content of the input: /in/<Path> is a regular read-only file of
+	// Lazy.Size() bytes whose reads go to Lazy.ReadAt (they may block while bytes are fetched). An
+	// empty placeholder is staged on disk for the directory structure; Layout.Staged reports mode
+	// "lazy". The caller owns Lazy and its lifecycle.
+	Lazy LazyFile
 }
 
 // StagedInput reports how one input was placed in /in.

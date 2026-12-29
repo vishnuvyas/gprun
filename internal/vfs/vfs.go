@@ -37,6 +37,8 @@ type Layout struct {
 	closeErr     error
 	// Staged describes how each remote-mode input was placed (same order as Spec.Inputs).
 	Staged []StagedInput
+	lazy   map[string]LazyFile
+	mod    time.Time
 }
 
 // ValidatePath checks an input path: relative, slash-separated, no empty/"."/".." elements,
@@ -89,7 +91,11 @@ func Prepare(s Spec) (ret *Layout, err error) {
 		if err := ValidatePath(in.Path); err != nil {
 			return nil, fmt.Errorf("vfs: input %q: %w", in.Path, err)
 		}
-		if in.Source != "" {
+		if in.Lazy != nil {
+			if in.Source != "" {
+				return nil, fmt.Errorf("vfs: input %q: lazy and source are exclusive", in.Path)
+			}
+		} else if in.Source != "" {
 			if !filepath.IsAbs(in.Source) {
 				return nil, fmt.Errorf("vfs: input %q: source must be an absolute path", in.Path)
 			}
@@ -112,7 +118,7 @@ func Prepare(s Spec) (ret *Layout, err error) {
 		}
 	}
 	for _, in := range s.Inputs {
-		if in.Source == "" && s.Store == nil {
+		if in.Source == "" && in.Lazy == nil && s.Store == nil {
 			return nil, errors.New("vfs: Store is required for blob inputs")
 		}
 	}
@@ -139,7 +145,7 @@ func Prepare(s Spec) (ret *Layout, err error) {
 	if node.Labels == nil {
 		node.Labels = map[string]string{}
 	}
-	l := &Layout{}
+	l := &Layout{mod: time.Now()}
 	if l.jobJSON, err = render(job); err != nil {
 		return nil, err
 	}
@@ -205,6 +211,20 @@ func Prepare(s Spec) (ret *Layout, err error) {
 		dst := filepath.Join(l.in, filepath.FromSlash(in.Path))
 		if err = os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return nil, fmt.Errorf("vfs: %w", err)
+		}
+		if in.Lazy != nil {
+			// An empty read-only placeholder keeps the directory tree real; FS overlays the content.
+			f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o444)
+			if err != nil {
+				return nil, fmt.Errorf("vfs: staging lazy input %q: %w", in.Path, err)
+			}
+			f.Close()
+			if l.lazy == nil {
+				l.lazy = map[string]LazyFile{}
+			}
+			l.lazy[in.Path] = in.Lazy
+			l.Staged = append(l.Staged, StagedInput{Path: in.Path, Mode: "lazy"})
+			continue
 		}
 		if in.Source != "" {
 			st, serr := stageSource(in.Source, dst)
@@ -278,11 +298,19 @@ func (l *Layout) FS(fc wazero.FSConfig) wazero.FSConfig {
 	// O_RDONLY|O_TRUNC and fchmod; with hardlinked cache blobs or symlinked share files that
 	// would modify the underlying file.)
 	return fc.
-		WithFSMount(os.DirFS(l.in), "/in").
+		WithFSMount(l.inFS(), "/in").
 		WithDirMount(l.out, "/out").
 		WithDirMount(l.tmp, "/tmp").
 		WithFSMount(fstest.MapFS{"spec.json": {Data: l.jobJSON, Mode: 0o444}}, "/job").
 		WithFSMount(fstest.MapFS{"info.json": {Data: l.nodeJSON, Mode: 0o444}}, "/node")
+}
+
+func (l *Layout) inFS() fs.FS {
+	base := os.DirFS(l.in)
+	if len(l.lazy) == 0 {
+		return base
+	}
+	return &inFS{base: base, lazy: l.lazy, mod: l.mod}
 }
 
 // OutDir is the host path of /out.

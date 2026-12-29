@@ -25,7 +25,8 @@ Single binary, new subcommands (all in `cmd/gpurun`):
    every 30 s, `PermitWithoutStream`) is also on.
 3. server -> `JobOffer{job_id, attempt, spec}` only when the worker has a free slot and satisfies the
    requirements. worker -> `JobAck{accepted}` (reject if no longer able: busy, low disk, unknown ABI ...).
-4. accepted: the worker fetches every missing blob (package + inputs) with `Blobs.Get` (resumable, parallel up
+4. accepted: the worker negotiates a source for each input (§9: local cache, shared file share, or stream),
+   fetches every missing blob (package + streamed inputs) with `Blobs.Get` (resumable, parallel up
    to 4, verified), prepares the guest filesystem, and sends `JobState{PHASE_STAGING}` then
    `JobState{PHASE_RUNNING}` when the guest starts, `JobState{PHASE_UPLOADING}` when it ends.
 5. live: `JobEvent{job_id, attempt, seq, json}` for every run-log event (the runner's `events.Recorder`
@@ -81,7 +82,7 @@ The guest sees exactly these mounts (WASI preopens), same for remote jobs and lo
 | path | mode | content |
 |---|---|---|
 | `/pkg` | ro | the package tar's files (as today) |
-| `/in` | ro | the job's input files, laid out by `InputFile.path` (real files, hardlinked/copied from the blob cache; local mode: an existing directory) |
+| `/in` | ro | the job's input files, laid out by `InputFile.path` (hardlinked/copied from the blob cache, or symlinks to files on a shared file share, §9; local mode: an existing directory). Mounted as a read-only `fs.FS`: no writes, truncation, chmod, links or renames reach the underlying files |
 | `/out` | rw | results. Everything under it when the job ends (any outcome) is collected and uploaded, path relative to `/out`. Regular files only: symlinks/specials fail the job (`output_limit`-style host_error). |
 | `/tmp` | rw | scratch, discarded |
 | `/job/spec.json` | ro, synthesized | `vfs.JobDoc`: job_id, name, attempt, args, params, labels, submitter, limits, inputs[] |
@@ -105,6 +106,8 @@ Inputs are staged completely before the guest starts (no lazy fetch in v1).
   transport security unless `--insecure`.
 - Workers run untrusted-ish wasm exactly as today (wazero sandbox, fail-fast, watchdog). The server never
   executes guest code. Reject `..`/absolute/NUL paths in InputFile.path and OutputFile.path everywhere.
+- Shared file shares (§9): only logical names travel; the worker resolves paths under its own mount with
+  containment checks, never writes there, and the guest sees them read-only.
 
 ## 4. CLI
 
@@ -113,9 +116,10 @@ gpurun serve   --listen :7070 --data-dir DIR [--worker-token-file F] [--submit-t
                [--tls-cert F --tls-key F] [--keep-weeks 12] [--reconnect-grace 15m] [--max-attempts 3]
 gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--work-dir DIR]
                [--max-jobs 1] [--label k=v]... [--cache-size 20GiB] [--tls-ca F] [--insecure] [--allow-sleep]
-               [--finish-jobs] [--no-gpu]
+               [--finish-jobs] [--no-gpu] [--share NAME=/local/path]...
 gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...]
                [--input GUESTPATH=LOCALFILE]... [--input-dir DIR] [--param k=v]... [--name N] [--label k=v]...
+               [--input-shared ROOT:REL[=GUESTPATH]]... [--share ROOT=/local]... [--verify P] [--input-shared-fallback]
                [--require-gpu] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
                [--wait] [--follow] [--out DIR]
 gpurun jobs    --server ... list [--status S,..] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
@@ -198,7 +202,7 @@ Remote servers use `--tls-cert/--tls-key` on `serve` and `--tls-ca CA.pem` on cl
   mutex (the Device contract is single-goroutine). `MaxJobs > 1` therefore overlaps CPU work, not GPU work.
 - **CPU-only workers** (`--no-gpu` or no usable GPU) have no `gpu` wasm module: guests that import it (even only
   `heartbeat`) trap at instantiation, and the watchdog is off.
-- **Not covered by v1:** lazy fetch of `/in` from the server, TLS client certificates (token auth only), per-job
+- **Not covered by v1:** lazy fetch of `/in` from the server or the share (inputs are fully available before start), TLS client certificates (token auth only), per-job
   GPU time accounting, resuming uploads that failed mid-stream (downloads resume), multiple servers/HA.
 
 ## 8. Linux and container workers
@@ -218,3 +222,90 @@ docker run -d --platform linux/amd64 -v bin/gpurun-linux-amd64:/gpurun:ro -v cer
 connected to a TLS server on the host (cert SAN `host.docker.internal`; a server bound to 127.0.0.1 is reachable from
 Docker Desktop containers that way), announced `linux/amd64, no GPU`, and ran jobs submitted from the host, next to
 the native Apple-GPU worker. The same wasm ran unchanged on arm64 (wazero compiler) and amd64.
+
+## 9. Input sources: cache, shared file share, stream
+
+Every input (`InputFile`) can be fetched three ways. The **worker** chooses per input at job start, in this order:
+
+1. **cache** - `blob.digest` is already in the worker's blob cache. No transfer.
+2. **shared** - `InputFile.shared = {root, path}` names a file on a shared file share (NFS, SMB, ...) that the worker
+   has mounted under the same logical name. The file is resolved, verified (below) and exposed in `/in` as a symlink:
+   no transfer, no copy, no cache entry.
+3. **stream** - `Blobs.Get` from the server, verified against the digest and stored in the cache keyed by digest, so any
+   later job (from any submitter) with the same digest is source `cache` with zero `Blobs.Get` calls.
+
+`InputFile.blob` (digest + size) is the integrity reference and the fallback. At least one of `blob`/`shared` is
+required. With `shared` set the blob need not be on the server (shared-only: nothing is uploaded) and may even be absent
+(no digest: only `STAT`/`NONE` verification is possible). If the share is unusable (root not configured on this worker,
+file missing/unreadable, escapes the root, not a regular file, verification mismatch), the worker **falls back to
+streaming** when the job carries a blob the server has; otherwise the job fails with `host_error` and a message naming the
+input, the logical share path and the cause (never a host path). When the shared file is used, no blob is fetched or cached.
+
+**Logical names.** `root` is a logical share name (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`), never a path. A worker maps names
+to mount points privately with `gpurun client --share lab-nfs=/mnt/lab` (repeatable, read-only: the worker never writes to
+a share) and announces only the names in `Capabilities.shares` (name -> read-only flag). Submitters map names to *their*
+mount with `gpurun submit --share lab-nfs=/mnt/lab` only to read the file and compute its digest; that mapping is never sent.
+
+**Scheduling.** A shared input whose blob is not in the server store makes its root a hard requirement: the job is only
+offered to workers advertising every such root, and `JobInfo.queue_reason` (shown by `gpurun jobs get`) says why it waits
+("needs shared file share(s) lab-nfs; none of the 2 connected worker(s) advertise all of them"). If the blob is on the
+server, the share is only a preference: workers that advertise more of the job's roots win over the usual best-fit rules.
+
+**Verification** (`InputFile.verify`, wire default `VERIFY_AUTO`):
+
+| policy | check |
+|---|---|
+| `AUTO` | with a digest: full sha256 on first use of (root, path, size, mtime, inode), recorded in `<work-dir>/shares-index.json`; later uses (also after a worker restart) only stat the file and compare to the index. Without a digest it behaves like `STAT`. Entries whose mtime was within 2 s of when they were hashed are not trusted ("racy" entries, as in git). |
+| `FULL` | always hash the whole file (needs a digest) |
+| `STAT` | regular file exists; size matches when `blob.size` is given |
+| `NONE` | trust the path |
+
+Hashing runs once per file version, at ~disk/network speed, before the guest starts, and is cancelled with the job.
+`gpurun submit` defaults to `auto` when it can read the file (`--share`), else `stat`; `--verify` overrides.
+
+**Resolution and containment.** The relative path goes through `vfs.ValidatePath` (no absolute, `..`, empty elements,
+NUL, backslash, invalid UTF-8; the server rejects malformed locators at submit the same way as input paths). The worker
+then joins it under the root, runs `EvalSymlinks` and requires the result to still be inside the (symlink-resolved) root,
+so symlinks pointing out of the share are refused; only regular files qualify. The staged `/in` entry is a symlink to that
+resolved path.
+
+**Getting the file into /in without copying.** Tested with a wasm guest (`internal/vfs/shared_test.go`): wazero follows a
+host symlink inside the mounted directory, reads (whole, seek, stat) work, and the guest cannot write, truncate, chmod,
+remove, rename, link or create symlinks in `/in`, nor reach anything outside it. This required mounting `/in` as an
+`fs.FS` (`os.DirFS`): wazero's `WithReadOnlyDirMount` refused `O_WRONLY|O_RDWR` but still let `O_RDONLY|O_TRUNC` truncate
+and `fchmod` change the target, which would have modified a share file (or a hardlinked cache blob). A hardlink was not
+chosen: it needs the same filesystem and bumps the link count on the share. If the symlink cannot be created the file is
+**copied** into the job directory as a last resort, with a logged warning (`input_source.warning`) and its size.
+
+**Observability.** For every input the worker writes a run-log event
+`{"type":"input_source","path","source":"cache|shared|stream","bytes","size","seconds","verify","staged","share","fallback_reason"}`
+before the guest starts. It reaches the server like every run-log event (`gpurun jobs watch`, `submit --wait`) and
+`gpurun jobs get` summarizes it. `bytes` is what the worker moved or read for the input (stream: fetched; shared: bytes
+hashed, 0 on an index/stat hit; cache: 0); `seconds` the time spent (stream: that blob's download; shared: resolve+verify).
+
+**Submitting.**
+```
+gpurun submit pkg.tar --input-shared lab-nfs:datasets/big.bin=big.bin --share lab-nfs=/mnt/lab --wait   # digest computed, nothing uploaded
+gpurun submit pkg.tar --input-shared lab-nfs:datasets/big.bin --verify stat                              # locator only (no local mount needed)
+gpurun submit pkg.tar --input-shared lab-nfs:datasets/big.bin --share lab-nfs=/mnt/lab --input-shared-fallback
+                                                                      # also uploads it; workers without the share (or with a bad copy) stream it
+```
+`--input-shared ROOT:REL[=GUESTPATH]` (GUESTPATH defaults to REL) is repeatable and mixes freely with `--input`/`--input-dir`.
+
+**Blob GC.** Retention already counts every blob referenced by a retained job (`input.blob`, so fallback blobs of a shared
+input too) as referenced; a test pins that a fallback-only blob survives GC while its job lives.
+
+**Security notes.** Only logical names cross the wire; local mount points never leave the machine, and worker error
+messages/events carry the logical `root:path`. Containment is enforced on the worker (the server cannot see mounts) by the
+checks above; the server only validates syntax. Trust model: whoever can submit jobs can ask a worker to read any regular
+file under the roots that worker configured, with the worker's OS permissions, and the guest can read its content.
+Configure only shares whose whole subtree you are willing to expose to every submitter (or give such a worker a
+label and pin jobs with `--worker`/labels). `VERIFY_NONE`/`STAT` accept whatever is at the path; with a digest the content
+is pinned (`AUTO`/`FULL`). A file changed after verification, while the guest runs, is seen by the guest as changed (there
+is no snapshot); the digest check is time-of-check, not time-of-use.
+
+**Known limits.** Inputs are still fully available before the guest starts: no lazy or partial reads, and a first-use
+`AUTO`/`FULL` verification of a multi-GB file delays the start by its hash time. The index is keyed by (root, path), so the
+same file reached through two roots is hashed twice. No per-share quotas or ACLs, no write access to shares (outputs
+still go to `/out` and the server). The submitter-side digest is computed in one pass at submit time, so a file edited
+between submit and run is caught by verification (and falls back to streaming only if a blob was uploaded).

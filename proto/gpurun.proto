@@ -201,7 +201,8 @@ message JobInfo {
 
 service Jobs {
   // Submit validates that every referenced blob (package + inputs) is already in the
-  // server's store (upload them with Blobs.Put) and queues the job.
+  // server's store (upload them with Blobs.Put) and queues the job. The exception is an input
+  // with a `shared` locator: its blob (if any) may be absent from the store.
   rpc Submit(SubmitRequest) returns (SubmitResponse);
   rpc Get(JobRef) returns (JobInfo);
   rpc List(ListRequest) returns (ListResponse);

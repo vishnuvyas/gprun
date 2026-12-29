@@ -1,11 +1,13 @@
 version: v2
 clean: false
 plugins:
-  - local: ../.tools/bin/protoc-gen-go
-    out: ../internal/pb
+  # Run from internal/pb by `go generate` (see internal/pb/doc.go). The plugins are `tool`
+  # dependencies of the main module, so they match the protobuf/grpc versions the code builds with.
+  - local: [go, tool, protoc-gen-go]
+    out: .
     opt:
       - paths=source_relative
-  - local: ../.tools/bin/protoc-gen-go-grpc
-    out: ../internal/pb
+  - local: [go, tool, protoc-gen-go-grpc]
+    out: .
     opt:
       - paths=source_relative

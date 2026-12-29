@@ -200,3 +200,21 @@ Remote servers use `--tls-cert/--tls-key` on `serve` and `--tls-ca CA.pem` on cl
   `heartbeat`) trap at instantiation, and the watchdog is off.
 - **Not covered by v1:** lazy fetch of `/in` from the server, TLS client certificates (token auth only), per-job
   GPU time accounting, resuming uploads that failed mid-stream (downloads resume), multiple servers/HA.
+
+## 8. Linux and container workers
+
+The wgpu backend is a cgo library, so it is compiled only when cgo is on (`//go:build cgo`). With
+`CGO_ENABLED=0` the same source builds a **static, GPU-less binary** (`gpu.NewWGPU` returns an error and the
+worker runs CPU-only: `--no-gpu`); this is what `make build-linux` produces for linux/amd64 and linux/arm64. CPU-only
+workers can run any package that does not import the `gpu` module (see `guest/examples/cpuhash`), and the scheduler
+prefers them for non-GPU jobs. A job with `--require-gpu` is never placed on one: it stays QUEUED.
+
+Verified: a linux/amd64 container (Docker Desktop, Rosetta) running
+```
+docker run -d --platform linux/amd64 -v bin/gpurun-linux-amd64:/gpurun:ro -v certs:/certs:ro alpine:3 \
+  /gpurun client --server host.docker.internal:7070 --token-file /certs/wtok --tls-ca /certs/cert.pem \
+  --no-gpu --name amd64-container --label arch=amd64
+```
+connected to a TLS server on the host (cert SAN `host.docker.internal`; a server bound to 127.0.0.1 is reachable from
+Docker Desktop containers that way), announced `linux/amd64, no GPU`, and ran jobs submitted from the host, next to
+the native Apple-GPU worker. The same wasm ran unchanged on arm64 (wazero compiler) and amd64.

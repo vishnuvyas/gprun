@@ -1,0 +1,379 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"gpurun/internal/pb"
+)
+
+const jobsUsage = `usage: gpurun jobs [--server HOST:PORT ...] <command>
+  list   [--status S,...] [--name PREFIX] [--limit N] [--json]   list jobs, newest first
+  get    ID [--json]                                              show one job
+  watch  ID [--from SEQ] [--no-follow]                            replay and follow a job's events;
+                                                                  exits with the job's exit code once it ended
+  cancel ID                                                       cancel a job
+  fetch  ID [--out DIR]                                           download a finished job's outputs
+Connection flags (--server, --token-file, --tls-ca, --tls-server-name, --insecure) go before or after
+the command; defaults come from $GPURUN_SERVER and $GPURUN_TOKEN.
+Statuses: queued, offered, staging, running, uploading, succeeded, failed, canceled.
+`
+
+const workersUsage = `usage: gpurun workers [--server HOST:PORT ...] [--json]
+Lists the workers registered with the server.
+`
+
+func cmdJobs(args []string, stdout, stderr io.Writer) int {
+	var cf connFlags
+	top := newFlagSet("jobs", stderr, jobsUsage)
+	cf.bind(top)
+	if ok, code := parseFlags(top, args); !ok {
+		return code
+	}
+	rest := top.Args()
+	if len(rest) == 0 {
+		fmt.Fprint(stderr, jobsUsage)
+		return 2
+	}
+	sub, rest := rest[0], rest[1:]
+	fl := newFlagSet("jobs "+sub, stderr, jobsUsage)
+	cf.bind(fl)
+	var run func(c *clientCtx, id string) int
+	var needID bool
+	switch sub {
+	case "list":
+		statuses := fl.String("status", "", "")
+		prefix := fl.String("name", "", "")
+		limit := fl.Uint("limit", 0, "")
+		asJSON := fl.Bool("json", false, "")
+		pos, ok, code := parseInterspersed(fl, rest)
+		if !ok {
+			return code
+		}
+		if len(pos) != 0 {
+			return usageErr(stderr, "jobs list takes no arguments")
+		}
+		sts, err := parseStatuses(*statuses)
+		if err != nil {
+			return usageErr(stderr, err.Error())
+		}
+		return withClient(&cf, stdout, stderr, func(c *clientCtx) int {
+			jobs, err := c.cli.List(c.ctx, sts, uint32(*limit), *prefix)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			if *asJSON {
+				return printJSON(stdout, stderr, jobsMessage(jobs))
+			}
+			printJobTable(stdout, jobs, time.Now())
+			return 0
+		})
+	case "get":
+		asJSON := fl.Bool("json", false, "")
+		run = func(c *clientCtx, id string) int {
+			info, err := c.cli.Get(c.ctx, id)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			if *asJSON {
+				return printJSON(stdout, stderr, info)
+			}
+			printJobDetail(stdout, info)
+			return 0
+		}
+		needID = true
+	case "watch":
+		from := fl.Uint64("from", 0, "")
+		noFollow := fl.Bool("no-follow", false, "")
+		run = func(c *clientCtx, id string) int {
+			info, err := streamJob(c.ctx, c.cli, id, *from, !*noFollow, stdout, stderr)
+			if err != nil {
+				if c.ctx.Err() != nil {
+					return 130
+				}
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			if !isTerminal(info.GetStatus()) {
+				fmt.Fprintf(stderr, "job %s is %s\n", id, info.GetStatus())
+				return 0
+			}
+			fmt.Fprintln(stderr, jobSummary(info, ""))
+			return jobExitCode(info)
+		}
+		needID = true
+	case "cancel":
+		run = func(c *clientCtx, id string) int {
+			st, err := c.cli.Cancel(c.ctx, id)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			fmt.Fprintf(stdout, "job %s: %s\n", id, st)
+			return 0
+		}
+		needID = true
+	case "fetch":
+		out := fl.String("out", "", "")
+		run = func(c *clientCtx, id string) int {
+			info, err := c.cli.Get(c.ctx, id)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			if !isTerminal(info.GetStatus()) {
+				return fail(stderr, fmt.Errorf("job %s is still %s; outputs are available once it ends", id, info.GetStatus()))
+			}
+			if len(info.GetOutputs()) == 0 {
+				fmt.Fprintf(stderr, "job %s has no outputs\n", id)
+				return 0
+			}
+			dir := *out
+			if dir == "" {
+				dir = "./" + id + "-out"
+			}
+			if err := c.cli.FetchOutputs(c.ctx, info, dir); err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			fmt.Fprintf(stdout, "%d file(s) -> %s\n", len(info.GetOutputs()), dir)
+			return 0
+		}
+		needID = true
+	case "-h", "--help", "help":
+		fmt.Fprint(stdout, jobsUsage)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "gpurun: jobs: unknown command %q\n%s", sub, jobsUsage)
+		return 2
+	}
+	if needID {
+		pos, ok, code := parseInterspersed(fl, rest)
+		if !ok {
+			return code
+		}
+		if len(pos) != 1 {
+			return usageErr(stderr, fmt.Sprintf("jobs %s: want exactly one job ID", sub))
+		}
+		return withClient(&cf, stdout, stderr, func(c *clientCtx) int { return run(c, pos[0]) })
+	}
+	return 2
+}
+
+func usageErr(stderr io.Writer, msg string) int {
+	fmt.Fprintf(stderr, "gpurun: %s\n", msg)
+	return 2
+}
+
+func parseStatuses(s string) ([]pb.JobStatus, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var out []pb.JobStatus
+	for _, p := range strings.Split(s, ",") {
+		v, ok := pb.JobStatus_value[strings.ToUpper(strings.TrimSpace(p))]
+		if !ok || v == 0 {
+			return nil, fmt.Errorf("unknown status %q (queued, offered, staging, running, uploading, succeeded, failed, canceled)", p)
+		}
+		out = append(out, pb.JobStatus(v))
+	}
+	return out, nil
+}
+
+func printJSON(stdout, stderr io.Writer, m proto.Message) int {
+	b, err := protojson.MarshalOptions{Multiline: true, Indent: "  "}.Marshal(m)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	fmt.Fprintln(stdout, string(b))
+	return 0
+}
+
+func jobsMessage(jobs []*pb.JobInfo) proto.Message { return &pb.ListResponse{Jobs: jobs} }
+
+func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
+	if len(jobs) == 0 {
+		fmt.Fprintln(w, "no jobs")
+		return
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tNAME\tSTATUS\tWORKER\tSUBMITTED\tRUNTIME\tEXIT")
+	for _, j := range jobs {
+		st := j.GetStatus().String()
+		if j.GetStatus() == pb.JobStatus_QUEUED && j.GetQueuePosition() > 0 {
+			st = fmt.Sprintf("QUEUED #%d", j.GetQueuePosition())
+		}
+		sub, runtime, exit := "-", "-", "-"
+		if t, ok := tsTime(j.GetCreated()); ok {
+			sub = humanDuration(now.Sub(t)) + " ago"
+		}
+		if s, ok := tsTime(j.GetStarted()); ok {
+			end := now
+			if f, ok := tsTime(j.GetFinished()); ok {
+				end = f
+			}
+			runtime = humanDuration(end.Sub(s))
+		}
+		if isTerminal(j.GetStatus()) {
+			exit = fmt.Sprint(j.GetExitCode())
+			if r := j.GetReason(); r != "" && r != "ok" {
+				exit += " (" + r + ")"
+			}
+		}
+		worker := j.GetWorkerName()
+		if worker == "" {
+			worker = "-"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.GetJobId(), dash(j.GetSpec().GetName()), st, worker, sub, runtime, exit)
+	}
+	tw.Flush()
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func printJobDetail(w io.Writer, j *pb.JobInfo) {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	row := func(k string, v any) { fmt.Fprintf(tw, "%s:\t%v\n", k, v) }
+	row("id", j.GetJobId())
+	row("name", dash(j.GetSpec().GetName()))
+	st := j.GetStatus().String()
+	if j.GetQueuePosition() > 0 {
+		st += fmt.Sprintf(" (position %d)", j.GetQueuePosition())
+	}
+	row("status", st)
+	if isTerminal(j.GetStatus()) {
+		row("exit code", j.GetExitCode())
+		row("reason", dash(j.GetReason()))
+	}
+	if e := j.GetError(); e != "" {
+		row("error", e)
+	}
+	row("worker", dash(j.GetWorkerName()))
+	row("attempts", j.GetAttempts())
+	for _, t := range []struct {
+		k string
+		v *timestamppb.Timestamp
+	}{{"created", j.GetCreated()}, {"started", j.GetStarted()}, {"finished", j.GetFinished()}} {
+		if tm, ok := tsTime(t.v); ok {
+			row(t.k, tm.Local().Format(time.RFC3339))
+		}
+	}
+	if s, ok := tsTime(j.GetStarted()); ok {
+		end := time.Now()
+		if f, ok := tsTime(j.GetFinished()); ok {
+			end = f
+		}
+		row("runtime", humanDuration(end.Sub(s)))
+	}
+	if sp := j.GetSpec(); sp != nil {
+		row("package", fmt.Sprintf("%s (%s)", shortDigest(sp.GetPackage().GetDigest()), humanSize(sp.GetPackage().GetSize())))
+		if len(sp.GetArgs()) > 0 {
+			row("args", fmt.Sprintf("%q", sp.GetArgs()))
+		}
+		row("inputs", len(sp.GetInputs()))
+		if len(sp.GetParams()) > 0 {
+			row("params", kvString(sp.GetParams()))
+		}
+		if len(sp.GetLabels()) > 0 {
+			row("labels", kvString(sp.GetLabels()))
+		}
+		if sp.GetSubmitter() != "" {
+			row("submitter", sp.GetSubmitter())
+		}
+		if r := sp.GetRequirements(); r != nil && (r.GetGpu() || r.GetWorker() != "") {
+			row("requires", fmt.Sprintf("gpu=%v worker=%s", r.GetGpu(), dash(r.GetWorker())))
+		}
+	}
+	row("last event seq", j.GetLastEventSeq())
+	tw.Flush()
+	if len(j.GetOutputs()) > 0 {
+		fmt.Fprintln(w, "outputs:")
+		for _, o := range j.GetOutputs() {
+			fmt.Fprintf(w, "  %s (%s)\n", o.GetPath(), humanSize(o.GetBlob().GetSize()))
+		}
+	}
+}
+
+func shortDigest(d string) string {
+	if len(d) > len("sha256:")+12 {
+		return d[:len("sha256:")+12]
+	}
+	return d
+}
+
+func kvString(m map[string]string) string {
+	var parts []string
+	for _, k := range sortedKeys(m) {
+		parts = append(parts, k+"="+m[k])
+	}
+	return strings.Join(parts, " ")
+}
+
+func cmdWorkers(args []string, stdout, stderr io.Writer) int {
+	var cf connFlags
+	fl := newFlagSet("workers", stderr, workersUsage)
+	cf.bind(fl)
+	asJSON := fl.Bool("json", false, "")
+	if ok, code := parseFlags(fl, args); !ok {
+		return code
+	}
+	if fl.NArg() != 0 {
+		return usageErr(stderr, "workers takes no arguments")
+	}
+	return withClient(&cf, stdout, stderr, func(c *clientCtx) int {
+		ws, err := c.cli.Workers(c.ctx)
+		if err != nil {
+			return fail(stderr, rpcErr(err, &cf))
+		}
+		if *asJSON {
+			return printJSON(stdout, stderr, &pb.WorkersResponse{Workers: ws})
+		}
+		printWorkerTable(stdout, ws, time.Now())
+		return 0
+	})
+}
+
+func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
+	if len(ws) == 0 {
+		fmt.Fprintln(w, "no workers have registered")
+		return
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tID\tSTATE\tGPU\tCPUS\tMEMORY\tFREE MEM\tJOBS\tVERSION\tLABELS\tSEEN")
+	for _, x := range ws {
+		c := x.GetCaps()
+		state := "offline"
+		if x.GetConnected() {
+			state = "connected"
+		}
+		gpuName := "-"
+		if g := c.GetGpu(); g != nil && g.GetName() != "" {
+			gpuName = g.GetName()
+		}
+		seen := "-"
+		if x.GetConnected() {
+			if t, ok := tsTime(x.GetConnectedSince()); ok {
+				seen = "up " + humanDuration(now.Sub(t))
+			}
+		} else if t, ok := tsTime(x.GetLastSeen()); ok {
+			seen = humanDuration(now.Sub(t)) + " ago"
+		}
+		id := x.GetWorkerId()
+		if len(id) > 8 {
+			id = id[:8]
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d/%d\t%s\t%s\t%s\n",
+			dash(x.GetName()), dash(id), state, gpuName, c.GetTotal().GetCpuCores(),
+			humanSize(c.GetTotal().GetMemoryBytes()), humanSize(c.GetAvailable().GetMemoryBytes()),
+			len(x.GetRunningJobIds()), c.GetMaxConcurrentJobs(), dash(c.GetVersion()), dash(kvString(c.GetLabels())), seen)
+	}
+	tw.Flush()
+}

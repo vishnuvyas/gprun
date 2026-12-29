@@ -1,0 +1,1 @@
+{"name":"matmul","version":"0.1.0","entry":"main.wasm","args":["-n","1024"],"limits":{"max_memory_pages":16384,"timeout_seconds":120}}

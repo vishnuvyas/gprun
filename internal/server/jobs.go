@@ -1,0 +1,676 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"gpurun/internal/blobs"
+	"gpurun/internal/pb"
+)
+
+// Submission limits.
+const (
+	maxNameLen      = 256
+	maxInputs       = 10000
+	maxPathLen      = 1024
+	maxArgs         = 1024
+	maxArgsBytes    = 256 << 10
+	maxParams       = 1024
+	maxParamsBytes  = 256 << 10
+	maxLabels       = 128
+	maxLabelsBytes  = 32 << 10
+	maxFieldLen     = 256
+	maxEventJSON    = 1 << 20
+	maxListLimit    = 10000
+	defaultListSize = 100
+)
+
+// job is the in-memory state of one job. All fields are guarded by Server.mu.
+type job struct {
+	id          string
+	spec        *pb.JobSpec // resolved (defaults applied)
+	status      pb.JobStatus
+	created     time.Time
+	started     time.Time
+	finished    time.Time
+	workerID    string
+	workerName  string
+	attempt     uint32 // attempt number of the current (or next) offer; unique per offer after a loss
+	offered     bool   // at least one offer was made
+	lost        int    // attempts abandoned because the worker was lost while RUNNING/UPLOADING
+	maxAttempts int
+	exitCode    int32
+	reason      string
+	errMsg      string
+	outputs     []*pb.OutputFile
+	cancelReq   bool
+	orphaned    bool
+	orphanUntil time.Time
+	cooldown    map[string]time.Time
+	log         *eventLog
+	notify      chan struct{}
+	dir         string
+}
+
+func isTerminal(st pb.JobStatus) bool {
+	return st == pb.JobStatus_SUCCEEDED || st == pb.JobStatus_FAILED || st == pb.JobStatus_CANCELED
+}
+
+func isActive(st pb.JobStatus) bool {
+	return st >= pb.JobStatus_OFFERED && st <= pb.JobStatus_UPLOADING
+}
+
+func jobLess(a, b *job) bool {
+	if a.created.Equal(b.created) {
+		return a.id < b.id
+	}
+	return a.created.Before(b.created)
+}
+
+// ---- queue ----
+
+func (s *Server) insertQueue(j *job) {
+	i := sort.Search(len(s.queue), func(i int) bool { return !jobLess(s.queue[i], j) })
+	s.queue = append(s.queue, nil)
+	copy(s.queue[i+1:], s.queue[i:])
+	s.queue[i] = j
+}
+
+func (s *Server) queueIndex(j *job) int {
+	i := sort.Search(len(s.queue), func(i int) bool { return !jobLess(s.queue[i], j) })
+	if i < len(s.queue) && s.queue[i] == j {
+		return i
+	}
+	for k, q := range s.queue {
+		if q == j {
+			return k
+		}
+	}
+	return -1
+}
+
+func (s *Server) removeQueue(j *job) {
+	if i := s.queueIndex(j); i >= 0 {
+		s.queue = append(s.queue[:i], s.queue[i+1:]...)
+	}
+}
+
+// ---- persistence ----
+
+type jobRecord struct {
+	Info        json.RawMessage `json:"info"`
+	WorkerID    string          `json:"worker_id,omitempty"`
+	Attempt     uint32          `json:"attempt"`
+	Offered     bool            `json:"offered,omitempty"`
+	Lost        int             `json:"lost,omitempty"`
+	MaxAttempts int             `json:"max_attempts"`
+	CancelReq   bool            `json:"cancel_requested,omitempty"`
+}
+
+func (s *Server) jobsDir() string { return filepath.Join(s.cfg.DataDir, "jobs") }
+
+func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
+	info := &pb.JobInfo{
+		JobId:         j.id,
+		Spec:          j.spec,
+		Status:        j.status,
+		WorkerName:    j.workerName,
+		Created:       timestamppb.New(j.created),
+		ExitCode:      j.exitCode,
+		Reason:        j.reason,
+		Error:         j.errMsg,
+		Outputs:       j.outputs,
+		QueuePosition: qpos,
+		LastEventSeq:  j.log.count(),
+	}
+	if j.offered {
+		info.Attempts = j.attempt
+	}
+	if !j.started.IsZero() {
+		info.Started = timestamppb.New(j.started)
+	}
+	if !j.finished.IsZero() {
+		info.Finished = timestamppb.New(j.finished)
+	}
+	return info
+}
+
+func (s *Server) persistLocked(j *job) {
+	if s.closed {
+		return
+	}
+	j.log.sync()
+	raw, err := protojson.Marshal(s.infoLocked(j, 0))
+	if err != nil {
+		s.log.Error("marshal job", "job", j.id, "err", err)
+		return
+	}
+	rec := jobRecord{Info: raw, WorkerID: j.workerID, Attempt: j.attempt, Offered: j.offered, Lost: j.lost,
+		MaxAttempts: j.maxAttempts, CancelReq: j.cancelReq}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		s.log.Error("marshal job record", "job", j.id, "err", err)
+		return
+	}
+	if err := atomicWrite(filepath.Join(j.dir, "job.json"), b); err != nil {
+		s.log.Error("persist job", "job", j.id, "err", err)
+	}
+}
+
+// atomicWrite writes path via temp file + fsync + rename + directory fsync.
+func atomicWrite(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// ---- events ----
+
+type stateEvent struct {
+	Type          string `json:"type"`
+	Status        string `json:"status"`
+	Worker        string `json:"worker,omitempty"`
+	Attempt       uint32 `json:"attempt"`
+	Reason        string `json:"reason,omitempty"`
+	ExitCode      *int32 `json:"exit_code,omitempty"`
+	EventsDropped uint64 `json:"events_dropped,omitempty"`
+	Time          string `json:"time"`
+}
+
+func (s *Server) appendEventLocked(j *job, attempt uint32, js []byte) {
+	if s.closed {
+		return
+	}
+	if _, err := j.log.append(attempt, js); err != nil {
+		s.log.Error("append event", "job", j.id, "err", err)
+		return
+	}
+	close(j.notify)
+	j.notify = make(chan struct{})
+}
+
+func (s *Server) emitStateLocked(j *job, reason string, extra func(*stateEvent)) {
+	ev := stateEvent{Type: "job_state", Status: j.status.String(), Worker: j.workerName, Attempt: j.attempt,
+		Reason: reason, Time: s.now().UTC().Format(time.RFC3339Nano)}
+	if !j.offered {
+		ev.Attempt = 0
+	}
+	if extra != nil {
+		extra(&ev)
+	}
+	js, _ := json.Marshal(ev)
+	s.appendEventLocked(j, ev.Attempt, js)
+}
+
+// setStatusLocked changes a job's status, emits the job_state event, persists, logs and wakes the scheduler.
+func (s *Server) setStatusLocked(j *job, st pb.JobStatus, reason string, extra func(*stateEvent)) {
+	old := j.status
+	if old == pb.JobStatus_QUEUED && st != pb.JobStatus_QUEUED {
+		s.removeQueue(j)
+	}
+	j.status = st
+	if st == pb.JobStatus_QUEUED && old != pb.JobStatus_QUEUED {
+		s.insertQueue(j)
+	}
+	if isTerminal(st) {
+		j.finished = s.now()
+		j.orphaned = false
+		delete(s.orphans, j)
+	}
+	s.emitStateLocked(j, reason, extra)
+	s.persistLocked(j)
+	if isTerminal(st) {
+		j.log.closeWriters()
+	}
+	s.log.Info("job state", "job", j.id, "from", old.String(), "to", st.String(), "worker", j.workerName,
+		"attempt", j.attempt, "reason", reason)
+	s.wake()
+}
+
+// requeueLocked sends a job back to QUEUED. bump allocates a fresh attempt number (the previous
+// attempt may still be alive on a disconnected worker); the attempt budget is untouched.
+func (s *Server) requeueLocked(j *job, reason string, bump bool) {
+	if w := s.workers[j.workerID]; w != nil {
+		delete(w.running, j.id)
+	}
+	j.workerID, j.workerName = "", ""
+	j.started = time.Time{}
+	j.orphaned = false
+	delete(s.orphans, j)
+	if bump {
+		j.attempt++
+		j.cooldown = nil
+	}
+	s.setStatusLocked(j, pb.JobStatus_QUEUED, reason, nil)
+}
+
+func (s *Server) finishCanceledLocked(j *job, reason string) {
+	if w := s.workers[j.workerID]; w != nil {
+		delete(w.running, j.id)
+	}
+	j.reason = "canceled"
+	j.errMsg = reason
+	s.setStatusLocked(j, pb.JobStatus_CANCELED, reason, nil)
+}
+
+// ---- validation ----
+
+func validRelPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("empty path")
+	}
+	if len(p) > maxPathLen {
+		return fmt.Errorf("path %q too long", truncate(p, 40))
+	}
+	if strings.ContainsRune(p, 0) {
+		return fmt.Errorf("path contains NUL")
+	}
+	if strings.HasPrefix(p, "/") {
+		return fmt.Errorf("path %q is absolute", p)
+	}
+	for _, c := range strings.Split(p, "/") {
+		switch c {
+		case "", ".", "..":
+			return fmt.Errorf("path %q has an invalid component %q", p, c)
+		}
+	}
+	return nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+// checkPaths validates a set of relative file paths for duplicates and file/directory conflicts.
+func checkPaths(what string, paths []string) error {
+	files := make(map[string]bool, len(paths))
+	dirs := map[string]bool{}
+	for _, p := range paths {
+		if err := validRelPath(p); err != nil {
+			return fmt.Errorf("%s: %v", what, err)
+		}
+		if files[p] {
+			return fmt.Errorf("%s: duplicate path %q", what, p)
+		}
+		files[p] = true
+	}
+	for p := range files {
+		for i := 0; i < len(p); i++ {
+			if p[i] == '/' {
+				dirs[p[:i]] = true
+			}
+		}
+	}
+	for d := range dirs {
+		if files[d] {
+			return fmt.Errorf("%s: path %q is both a file and a directory", what, d)
+		}
+	}
+	return nil
+}
+
+func checkStringMap(what string, m map[string]string, maxN, maxBytes int) error {
+	if len(m) > maxN {
+		return fmt.Errorf("too many %s (max %d)", what, maxN)
+	}
+	total := 0
+	for k, v := range m {
+		if k == "" {
+			return fmt.Errorf("empty %s key", what)
+		}
+		if len(k) > maxFieldLen {
+			return fmt.Errorf("%s key too long", what)
+		}
+		total += len(k) + len(v)
+	}
+	if total > maxBytes {
+		return fmt.Errorf("%s too large (max %d bytes)", what, maxBytes)
+	}
+	return nil
+}
+
+func (s *Server) validateSpec(spec *pb.JobSpec) error {
+	if spec == nil {
+		return fmt.Errorf("missing spec")
+	}
+	if len(spec.Name) > maxNameLen {
+		return fmt.Errorf("name too long (max %d)", maxNameLen)
+	}
+	if len(spec.Submitter) > maxFieldLen {
+		return fmt.Errorf("submitter too long")
+	}
+	if spec.Package == nil || !blobs.ValidDigest(spec.Package.Digest) {
+		return fmt.Errorf("package: missing or malformed digest")
+	}
+	if len(spec.Args) > maxArgs {
+		return fmt.Errorf("too many args (max %d)", maxArgs)
+	}
+	n := 0
+	for _, a := range spec.Args {
+		n += len(a)
+	}
+	if n > maxArgsBytes {
+		return fmt.Errorf("args too large (max %d bytes)", maxArgsBytes)
+	}
+	if err := checkStringMap("params", spec.Params, maxParams, maxParamsBytes); err != nil {
+		return err
+	}
+	if err := checkStringMap("labels", spec.Labels, maxLabels, maxLabelsBytes); err != nil {
+		return err
+	}
+	if len(spec.Inputs) > maxInputs {
+		return fmt.Errorf("too many inputs (max %d)", maxInputs)
+	}
+	paths := make([]string, 0, len(spec.Inputs))
+	for _, in := range spec.Inputs {
+		if in == nil || in.Blob == nil || !blobs.ValidDigest(in.Blob.Digest) {
+			return fmt.Errorf("input %q: missing or malformed digest", in.GetPath())
+		}
+		paths = append(paths, in.Path)
+	}
+	if err := checkPaths("inputs", paths); err != nil {
+		return err
+	}
+	if r := spec.Requirements; r != nil {
+		if len(r.Worker) > maxFieldLen {
+			return fmt.Errorf("requirements.worker too long")
+		}
+		if err := checkStringMap("requirements.labels", r.Labels, maxLabels, maxLabelsBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) checkBlobs(spec *pb.JobSpec) error {
+	refs := []*pb.BlobRef{spec.Package}
+	for _, in := range spec.Inputs {
+		refs = append(refs, in.Blob)
+	}
+	var missing []string
+	for _, r := range refs {
+		size, err := s.tstore.Stat(r.Digest)
+		if err != nil {
+			missing = append(missing, r.Digest)
+			continue
+		}
+		s.tstore.touch(r.Digest)
+		if r.Size != 0 && uint64(size) != r.Size {
+			return status.Errorf(codes.InvalidArgument, "blob %s has size %d, spec says %d", r.Digest, size, r.Size)
+		}
+	}
+	if len(missing) > 0 {
+		if len(missing) > 5 {
+			missing = append(missing[:5], "...")
+		}
+		return status.Errorf(codes.FailedPrecondition, "blobs not in the server store (upload with Blobs.Put first): %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func newJobID(now time.Time) string {
+	var b [3]byte
+	rand.Read(b[:])
+	return now.UTC().Format("20060102-150405") + "-" + hex.EncodeToString(b[:])
+}
+
+// ---- Jobs service ----
+
+type jobsSvc struct {
+	pb.UnimplementedJobsServer
+	s *Server
+}
+
+func (j *jobsSvc) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
+	return j.s.submit(req)
+}
+func (j *jobsSvc) Get(ctx context.Context, req *pb.JobRef) (*pb.JobInfo, error) { return j.s.get(req) }
+func (j *jobsSvc) List(ctx context.Context, req *pb.ListRequest) (*pb.ListResponse, error) {
+	return j.s.list(req)
+}
+func (j *jobsSvc) Cancel(ctx context.Context, req *pb.JobRef) (*pb.CancelResponse, error) {
+	return j.s.cancel(req)
+}
+func (j *jobsSvc) Workers(ctx context.Context, req *pb.WorkersRequest) (*pb.WorkersResponse, error) {
+	return j.s.workersInfo(), nil
+}
+func (j *jobsSvc) Watch(req *pb.WatchRequest, stream pb.Jobs_WatchServer) error {
+	return j.s.watch(req, stream)
+}
+
+func (s *Server) submit(req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
+	if err := s.validateSpec(req.GetSpec()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	spec := proto.Clone(req.Spec).(*pb.JobSpec)
+	if err := s.checkBlobs(spec); err != nil {
+		return nil, err
+	}
+	if spec.Limits == nil {
+		spec.Limits = &pb.JobLimits{}
+	}
+	if spec.Limits.MaxOutputBytes == 0 {
+		spec.Limits.MaxOutputBytes = s.cfg.DefaultMaxOutputBytes
+	}
+	if spec.Limits.MaxAttempts == 0 {
+		spec.Limits.MaxAttempts = uint32(s.cfg.MaxAttempts)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return nil, status.Error(codes.Unavailable, "server is shutting down")
+	}
+	now := s.now()
+	var id string
+	for {
+		id = newJobID(now)
+		if _, dup := s.jobs[id]; !dup {
+			break
+		}
+	}
+	dir := filepath.Join(s.jobsDir(), id)
+	lg, err := openEventLog(dir)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "create job: %v", err)
+	}
+	j := &job{id: id, spec: spec, created: now, attempt: 1, maxAttempts: int(spec.Limits.MaxAttempts),
+		log: lg, notify: make(chan struct{}), dir: dir}
+	s.jobs[id] = j
+	s.order = append(s.order, j)
+	s.setStatusLocked(j, pb.JobStatus_QUEUED, "submitted", nil)
+	return &pb.SubmitResponse{JobId: id}, nil
+}
+
+func (s *Server) get(req *pb.JobRef) (*pb.JobInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j := s.jobs[req.GetJobId()]
+	if j == nil {
+		return nil, status.Errorf(codes.NotFound, "job %q not found", req.GetJobId())
+	}
+	return s.infoLocked(j, s.qposLocked(j)), nil
+}
+
+func (s *Server) qposLocked(j *job) uint32 {
+	if j.status != pb.JobStatus_QUEUED {
+		return 0
+	}
+	if i := s.queueIndex(j); i >= 0 {
+		return uint32(i + 1)
+	}
+	return 0
+}
+
+func (s *Server) list(req *pb.ListRequest) (*pb.ListResponse, error) {
+	limit := int(req.GetLimit())
+	if limit == 0 {
+		limit = defaultListSize
+	}
+	if limit > maxListLimit {
+		limit = maxListLimit
+	}
+	want := map[pb.JobStatus]bool{}
+	for _, st := range req.GetStatuses() {
+		want[st] = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resp := &pb.ListResponse{}
+	for i := len(s.order) - 1; i >= 0 && len(resp.Jobs) < limit; i-- {
+		j := s.order[i]
+		if len(want) > 0 && !want[j.status] {
+			continue
+		}
+		if p := req.GetNamePrefix(); p != "" && !strings.HasPrefix(j.spec.Name, p) {
+			continue
+		}
+		resp.Jobs = append(resp.Jobs, s.infoLocked(j, s.qposLocked(j)))
+	}
+	return resp, nil
+}
+
+func (s *Server) cancel(req *pb.JobRef) (*pb.CancelResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j := s.jobs[req.GetJobId()]
+	if j == nil {
+		return nil, status.Errorf(codes.NotFound, "job %q not found", req.GetJobId())
+	}
+	switch {
+	case isTerminal(j.status):
+	case j.status == pb.JobStatus_QUEUED:
+		s.finishCanceledLocked(j, "canceled by request")
+	default:
+		j.cancelReq = true
+		s.persistLocked(j)
+		if w := s.workers[j.workerID]; w != nil && w.sess != nil && !j.orphaned {
+			s.send(w.sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Cancel{Cancel: &pb.Cancel{
+				JobId: j.id, Attempt: j.attempt, Reason: "canceled by request"}}})
+		}
+		s.log.Info("cancel requested", "job", j.id, "status", j.status.String())
+	}
+	return &pb.CancelResponse{Status: j.status}, nil
+}
+
+func (s *Server) workersInfo() *pb.WorkersResponse {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	resp := &pb.WorkersResponse{}
+	for _, w := range s.workers {
+		wi := &pb.WorkerInfo{WorkerId: w.id, Name: w.name, Connected: w.sess != nil}
+		if w.caps != nil {
+			c := proto.Clone(w.caps).(*pb.Capabilities)
+			if w.avail != nil {
+				c.Available = proto.Clone(w.avail).(*pb.Resources)
+			}
+			wi.Caps = c
+		}
+		if !w.connectedSince.IsZero() {
+			wi.ConnectedSince = timestamppb.New(w.connectedSince)
+		}
+		if !w.lastSeen.IsZero() {
+			wi.LastSeen = timestamppb.New(w.lastSeen)
+		}
+		for id := range w.running {
+			wi.RunningJobIds = append(wi.RunningJobIds, id)
+		}
+		sort.Strings(wi.RunningJobIds)
+		resp.Workers = append(resp.Workers, wi)
+	}
+	sort.Slice(resp.Workers, func(a, b int) bool {
+		x, y := resp.Workers[a], resp.Workers[b]
+		if x.Name != y.Name {
+			return x.Name < y.Name
+		}
+		return x.WorkerId < y.WorkerId
+	})
+	return resp
+}
+
+func (s *Server) watch(req *pb.WatchRequest, stream pb.Jobs_WatchServer) error {
+	s.mu.Lock()
+	j := s.jobs[req.GetJobId()]
+	s.mu.Unlock()
+	if j == nil {
+		return status.Errorf(codes.NotFound, "job %q not found", req.GetJobId())
+	}
+	ctx := stream.Context()
+	after := req.GetFromSeq()
+	for {
+		s.mu.Lock()
+		ch := j.notify
+		terminal := isTerminal(j.status)
+		s.mu.Unlock()
+
+		last, err := j.log.read(after, func(seq uint64, attempt uint32, js []byte) error {
+			return stream.Send(&pb.JobEvent{JobId: j.id, Attempt: attempt, Seq: seq, Json: js})
+		})
+		after = last
+		if err != nil {
+			if ctx.Err() != nil {
+				return status.FromContextError(ctx.Err()).Err()
+			}
+			if os.IsNotExist(err) {
+				return status.Errorf(codes.NotFound, "job %q was deleted", j.id)
+			}
+			return status.Errorf(codes.Internal, "read events: %v", err)
+		}
+		if !req.GetFollow() {
+			return nil
+		}
+		if terminal && after >= j.log.count() {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case <-s.closingCh:
+			return status.Error(codes.Unavailable, "server is shutting down")
+		}
+	}
+}

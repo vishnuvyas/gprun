@@ -1,0 +1,1 @@
+{"name":"mlp","version":"0.1.0","entry":"main.wasm","args":[],"limits":{"max_memory_pages":16384,"timeout_seconds":120}}

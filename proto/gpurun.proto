@@ -1,0 +1,347 @@
+syntax = "proto3";
+
+package gpurun.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "gpurun/internal/pb";
+
+// =====================================================================================
+// gpurun distributed protocol (see DIST.md for the full semantics).
+//
+//   Coordinator.Session  worker <-> server, one long-lived bidirectional stream:
+//                        capabilities, job offers, state, live events, results.
+//   Jobs                 submitter -> server: submit / inspect / watch / cancel.
+//   Blobs                content-addressed data (packages, inputs, outputs), moved on
+//                        their own HTTP/2 streams so big transfers never block the
+//                        control stream.
+//
+// Auth: every RPC carries `authorization: Bearer <token>` metadata. Coordinator needs the
+// worker token; Jobs the submit token; Blobs either.
+// =====================================================================================
+
+// ---------- shared ----------
+
+// BlobRef names immutable bytes by content. digest is "sha256:<64 lowercase hex>".
+message BlobRef {
+  string digest = 1;
+  uint64 size = 2;
+}
+
+// BlobChunk is one piece of a blob in a Get or Put stream.
+//   Put: the first chunk sets digest and total_size; chunks are sequential (offset = bytes so
+//        far); the last chunk has eof=true (it may also carry data). The server verifies the
+//        sha256 and size of the whole stream and rejects a mismatch with INVALID_ARGUMENT.
+//   Get: the server sets digest and total_size on the first chunk it sends.
+// Chunks are at most 1 MiB; senders should use 256 KiB.
+message BlobChunk {
+  string digest = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool eof = 4;
+  uint64 total_size = 5;
+}
+
+message GPUInfo {
+  string name = 1;         // e.g. "Apple M4"
+  string vendor = 2;
+  string backend = 3;      // "metal", "vulkan", ...
+  string device_type = 4;  // "integrated-gpu", "discrete-gpu", "cpu", ...
+  string driver = 5;
+  uint64 max_buffer_size = 6;
+  uint64 max_storage_binding_size = 7;
+  uint32 max_invocations_per_workgroup = 8;
+}
+
+message Resources {
+  uint32 cpu_cores = 1;
+  uint64 memory_bytes = 2;
+  uint64 disk_free_bytes = 3;  // free space where the worker stages jobs
+}
+
+// Capabilities is what a worker announces about itself and can offer.
+message Capabilities {
+  string hostname = 1;
+  string os = 2;
+  string arch = 3;
+  Resources total = 4;
+  Resources available = 5;   // at the time of the message
+  GPUInfo gpu = 6;           // unset: CPU-only worker
+  uint32 max_concurrent_jobs = 7;
+  string version = 8;        // gpurun version
+  uint32 abi_version = 9;    // guest ABI version this worker implements
+  map<string, string> labels = 10;
+}
+
+// ---------- jobs ----------
+
+message InputFile {
+  string path = 1;  // relative path under /in in the guest; no "..", not absolute
+  BlobRef blob = 2;
+}
+
+message OutputFile {
+  string path = 1;  // relative path under /out
+  BlobRef blob = 2;
+}
+
+message Requirements {
+  bool gpu = 1;                    // needs a GPU worker
+  uint64 min_memory_bytes = 2;     // available memory
+  uint32 min_cpu_cores = 3;
+  uint64 min_gpu_buffer_bytes = 4;  // GPUInfo.max_buffer_size
+  uint32 min_abi_version = 5;
+  string worker = 6;               // pin to a worker by name or id; empty = any
+  map<string, string> labels = 7;  // every pair must match the worker's labels
+}
+
+// JobLimits override the package manifest's limits when non-zero.
+message JobLimits {
+  uint32 timeout_seconds = 1;            // overall cap; 0 = manifest value (0 = unlimited)
+  uint32 heartbeat_timeout_seconds = 2;  // liveness limit; 0 = manifest value
+  uint64 max_output_bytes = 3;           // 0 = server default
+  uint32 max_attempts = 4;               // times a job may be (re)started after worker loss; 0 = server default
+}
+
+message JobSpec {
+  string name = 1;
+  BlobRef package = 2;               // a gpurun package tar (see SPEC.md)
+  repeated string args = 3;          // appended after the manifest's args
+  repeated InputFile inputs = 4;     // appear read-only under /in
+  map<string, string> params = 5;    // appear in /job/spec.json
+  Requirements requirements = 6;
+  JobLimits limits = 7;
+  string submitter = 8;
+  map<string, string> labels = 9;    // free-form, for listing
+}
+
+// Server-side job status.
+enum JobStatus {
+  JOB_STATUS_UNSPECIFIED = 0;
+  QUEUED = 1;     // waiting for a suitable worker
+  OFFERED = 2;    // offered to a worker, not yet acknowledged
+  STAGING = 3;    // worker is fetching blobs / preparing the guest filesystem
+  RUNNING = 4;
+  UPLOADING = 5;  // finished; worker is uploading outputs
+  SUCCEEDED = 6;  // terminal: exit code 0
+  FAILED = 7;     // terminal: non-zero exit, trap, timeout, stall, gpu error, worker lost, ...
+  CANCELED = 8;   // terminal
+}
+
+// Worker-side phase, reported in JobState and Hello.
+enum JobPhase {
+  JOB_PHASE_UNSPECIFIED = 0;
+  PHASE_STAGING = 1;
+  PHASE_RUNNING = 2;
+  PHASE_UPLOADING = 3;
+}
+
+// JobEvent is one line of a job's telemetry: the JSON events of the run log (run_start,
+// guest_log, guest_output, host_heartbeat, ..., see SPEC.md) plus server events
+// ({"type":"job_state",...}).
+message JobEvent {
+  string job_id = 1;
+  uint32 attempt = 2;
+  uint64 seq = 3;   // worker->server: per attempt. server->watcher: per job, gapless, from 1
+  bytes json = 4;   // one JSON object, no trailing newline
+}
+
+message JobInfo {
+  string job_id = 1;
+  JobSpec spec = 2;
+  JobStatus status = 3;
+  string worker_name = 4;
+  google.protobuf.Timestamp created = 5;
+  google.protobuf.Timestamp started = 6;
+  google.protobuf.Timestamp finished = 7;
+  int32 exit_code = 8;
+  string reason = 9;   // runner reason: ok, guest_exit, guest_trap, timeout, heartbeat_timeout,
+                       // gpu_error, output_limit, canceled, worker_lost, host_error, ...
+  string error = 10;
+  repeated OutputFile outputs = 11;
+  uint32 attempts = 12;  // attempts started so far
+  uint32 queue_position = 13;  // 1-based while QUEUED, else 0
+  uint64 last_event_seq = 14;
+}
+
+// ---------- Jobs service (submitters) ----------
+
+service Jobs {
+  // Submit validates that every referenced blob (package + inputs) is already in the
+  // server's store (upload them with Blobs.Put) and queues the job.
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  rpc Get(JobRef) returns (JobInfo);
+  rpc List(ListRequest) returns (ListResponse);
+  // Watch replays persisted events with seq > from_seq, then (follow=true) streams live ones
+  // until the job reaches a terminal status, then ends. follow=false ends after the replay.
+  rpc Watch(WatchRequest) returns (stream JobEvent);
+  rpc Cancel(JobRef) returns (CancelResponse);
+  rpc Workers(WorkersRequest) returns (WorkersResponse);
+}
+
+message SubmitRequest { JobSpec spec = 1; }
+message SubmitResponse { string job_id = 1; }
+message JobRef { string job_id = 1; }
+message ListRequest {
+  repeated JobStatus statuses = 1;  // empty = all
+  uint32 limit = 2;                 // 0 = 100; newest first
+  string name_prefix = 3;
+}
+message ListResponse { repeated JobInfo jobs = 1; }
+message WatchRequest {
+  string job_id = 1;
+  uint64 from_seq = 2;
+  bool follow = 3;
+}
+message CancelResponse { JobStatus status = 1; }  // status after the cancel request
+message WorkersRequest {}
+message WorkerInfo {
+  string worker_id = 1;
+  string name = 2;
+  Capabilities caps = 3;
+  bool connected = 4;
+  google.protobuf.Timestamp connected_since = 5;
+  google.protobuf.Timestamp last_seen = 6;
+  repeated string running_job_ids = 7;
+}
+message WorkersResponse { repeated WorkerInfo workers = 1; }
+
+// ---------- Blobs service ----------
+
+service Blobs {
+  // Has reports which of the digests are NOT in the store.
+  rpc Has(HasRequest) returns (HasResponse);
+  // Get streams a blob from `offset` (resume support).
+  rpc Get(GetRequest) returns (stream BlobChunk);
+  // Put stores a blob from a chunk stream; verified against its digest. Idempotent.
+  rpc Put(stream BlobChunk) returns (BlobRef);
+}
+
+message HasRequest { repeated string digests = 1; }
+message HasResponse { repeated string missing = 1; }
+message GetRequest {
+  string digest = 1;
+  uint64 offset = 2;
+}
+
+// ---------- Coordinator service (workers) ----------
+
+service Coordinator {
+  // Session is the worker's single long-lived stream. The worker dials out (so it works
+  // behind NAT), sends Hello first, and the server answers Welcome or Reject.
+  rpc Session(stream WorkerMessage) returns (stream ServerMessage);
+}
+
+message WorkerMessage {
+  oneof msg {
+    Hello hello = 1;
+    Status status = 2;
+    JobAck job_ack = 3;
+    JobState job_state = 4;
+    JobEvent event = 5;
+    JobResult result = 6;
+    Goodbye goodbye = 7;
+  }
+}
+
+message Hello {
+  string worker_id = 1;  // stable across restarts (persisted by the worker)
+  string name = 2;
+  Capabilities caps = 3;
+  // Jobs this worker is still handling from a previous session (reattach after a reconnect).
+  repeated RunningJob running = 4;
+  // Jobs that finished while disconnected whose result the server has not acknowledged.
+  repeated string unacked_results = 5;  // "<job_id>/<attempt>"
+}
+
+message RunningJob {
+  string job_id = 1;
+  uint32 attempt = 2;
+  JobPhase phase = 3;
+}
+
+// Status is sent every Welcome.status_interval_s (it doubles as the application heartbeat).
+message Status {
+  Resources available = 1;
+  uint32 running_jobs = 2;
+  double load1 = 3;
+}
+
+message JobAck {
+  string job_id = 1;
+  uint32 attempt = 2;
+  bool accepted = 3;
+  string reason = 4;  // when rejected
+}
+
+message JobState {
+  string job_id = 1;
+  uint32 attempt = 2;
+  JobPhase phase = 3;
+}
+
+message JobResult {
+  string job_id = 1;
+  uint32 attempt = 2;
+  int32 exit_code = 3;
+  string reason = 4;
+  string error = 5;
+  uint64 elapsed_ms = 6;
+  repeated OutputFile outputs = 7;  // all already uploaded via Blobs.Put
+  bool outputs_partial = 8;         // job did not finish cleanly; these are whatever was in /out
+  uint64 events_dropped = 9;        // live events dropped under backpressure (the worker's local log has them)
+}
+
+message Goodbye {
+  string reason = 1;
+}
+
+message ServerMessage {
+  oneof msg {
+    Welcome welcome = 1;
+    Reject reject = 2;
+    JobOffer offer = 3;
+    Cancel cancel = 4;
+    ResultAck result_ack = 5;
+    Ping ping = 6;
+    Drain drain = 7;
+  }
+}
+
+message Welcome {
+  string session_id = 1;
+  uint32 status_interval_s = 2;  // how often the worker must send Status
+  string server_version = 3;
+}
+
+message Reject {
+  string reason = 1;
+  uint32 retry_after_s = 2;
+}
+
+message JobOffer {
+  string job_id = 1;
+  uint32 attempt = 2;  // 1-based
+  JobSpec spec = 3;
+}
+
+message Cancel {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string reason = 3;
+}
+
+// ResultAck: accepted=true means the server has recorded the result and the worker may discard
+// its spooled copy. accepted=false with missing_digests means output blobs are not in the
+// server's store: re-upload them and send the JobResult again.
+message ResultAck {
+  string job_id = 1;
+  uint32 attempt = 2;
+  bool accepted = 3;
+  repeated string missing_digests = 4;
+}
+
+message Ping { google.protobuf.Timestamp time = 1; }
+
+// Drain: finish running jobs, accept no new ones, then disconnect.
+message Drain { string reason = 1; }

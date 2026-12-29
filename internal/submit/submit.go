@@ -1,0 +1,244 @@
+// Package submit is the submitter-side client library for a gpurun server (DIST.md): it
+// uploads packages and inputs as content-addressed blobs, submits jobs, watches their events,
+// and downloads their outputs safely.
+package submit
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+
+	"gpurun/internal/pb"
+	"gpurun/internal/rpcauth"
+)
+
+// Options configure Dial.
+type Options struct {
+	Addr     string      // host:port
+	Token    string      // submit token ("" = send none)
+	TLS      *tls.Config // nil with Insecure=false: system-roots TLS
+	Insecure bool        // plaintext transport; must be explicit
+	// DialOptions are appended to the dial options (tests: bufconn dialer).
+	DialOptions []grpc.DialOption
+}
+
+// Client talks to the Jobs and Blobs services of one server. Safe for concurrent use.
+type Client struct {
+	conn  *grpc.ClientConn
+	jobs  pb.JobsClient
+	blobs pb.BlobsClient
+
+	// OnUpload, if set, is called after each UploadFile/UploadBytes with whether the bytes had
+	// to be sent (false: the server already had the blob).
+	OnUpload func(name string, ref *pb.BlobRef, uploaded bool)
+	// OnProgress, if set, is called during an upload/download with bytes done so far.
+	OnProgress func(name string, done, total uint64)
+}
+
+// Retry tuning (variables so tests can shrink them).
+var (
+	retryMax     = 6
+	retryInitial = 200 * time.Millisecond
+	retryCap     = 5 * time.Second
+)
+
+// Dial creates a client. Connections are established lazily by gRPC.
+func Dial(ctx context.Context, o Options) (*Client, error) {
+	if o.Addr == "" && len(o.DialOptions) == 0 {
+		return nil, errors.New("submit: server address is required")
+	}
+	var creds credentials.TransportCredentials
+	if o.Insecure {
+		creds = insecure.NewCredentials()
+	} else {
+		cfg := o.TLS
+		if cfg == nil {
+			cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		creds = credentials.NewTLS(cfg)
+	}
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 20 * time.Second, PermitWithoutStream: true}),
+	}
+	if o.Token != "" {
+		opts = append(opts, grpc.WithPerRPCCredentials(rpcauth.ClientCreds(o.Token, !o.Insecure)))
+	}
+	opts = append(opts, o.DialOptions...)
+	conn, err := grpc.NewClient(o.Addr, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("submit: dial %s: %w", o.Addr, err)
+	}
+	return New(conn), nil
+}
+
+// New wraps an existing connection (the caller's Close closes it).
+func New(conn *grpc.ClientConn) *Client {
+	return &Client{conn: conn, jobs: pb.NewJobsClient(conn), blobs: pb.NewBlobsClient(conn)}
+}
+
+// Close closes the connection.
+func (c *Client) Close() error { return c.conn.Close() }
+
+// Submit queues a job; every blob it references must already be uploaded.
+// It is not retried (it is not idempotent).
+func (c *Client) Submit(ctx context.Context, spec *pb.JobSpec) (string, error) {
+	r, err := c.jobs.Submit(ctx, &pb.SubmitRequest{Spec: spec})
+	if err != nil {
+		return "", err
+	}
+	return r.GetJobId(), nil
+}
+
+// Get returns one job.
+func (c *Client) Get(ctx context.Context, jobID string) (*pb.JobInfo, error) {
+	var out *pb.JobInfo
+	err := retry(ctx, func() (err error) {
+		out, err = c.jobs.Get(ctx, &pb.JobRef{JobId: jobID})
+		return err
+	})
+	return out, err
+}
+
+// List returns jobs, newest first.
+func (c *Client) List(ctx context.Context, statuses []pb.JobStatus, limit uint32, namePrefix string) ([]*pb.JobInfo, error) {
+	var out *pb.ListResponse
+	err := retry(ctx, func() (err error) {
+		out, err = c.jobs.List(ctx, &pb.ListRequest{Statuses: statuses, Limit: limit, NamePrefix: namePrefix})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.GetJobs(), nil
+}
+
+// Cancel requests cancellation and returns the status after the request.
+func (c *Client) Cancel(ctx context.Context, jobID string) (pb.JobStatus, error) {
+	r, err := c.jobs.Cancel(ctx, &pb.JobRef{JobId: jobID})
+	if err != nil {
+		return 0, err
+	}
+	return r.GetStatus(), nil
+}
+
+// Workers lists registered workers.
+func (c *Client) Workers(ctx context.Context) ([]*pb.WorkerInfo, error) {
+	var out *pb.WorkersResponse
+	err := retry(ctx, func() (err error) {
+		out, err = c.jobs.Workers(ctx, &pb.WorkersRequest{})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.GetWorkers(), nil
+}
+
+// Watch replays the job's events with seq > fromSeq, then (follow) streams live ones until the
+// job is terminal. fn is called once per event in order; returning an error stops the watch
+// with that error. A broken stream (UNAVAILABLE) is resumed from the last delivered seq.
+func (c *Client) Watch(ctx context.Context, jobID string, fromSeq uint64, follow bool, fn func(*pb.JobEvent) error) error {
+	last := fromSeq
+	fails := 0
+	for {
+		progressed, err := c.watchOnce(ctx, jobID, &last, follow, fn)
+		if err == nil {
+			return nil
+		}
+		var cbErr callbackError
+		if errors.As(err, &cbErr) {
+			return cbErr.err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if status.Code(err) != codes.Unavailable {
+			return err
+		}
+		if progressed {
+			fails = 0
+		}
+		fails++
+		if fails > retryMax {
+			return err
+		}
+		if err := sleepCtx(ctx, backoff(fails)); err != nil {
+			return err
+		}
+	}
+}
+
+type callbackError struct{ err error }
+
+func (e callbackError) Error() string { return e.err.Error() }
+
+func (c *Client) watchOnce(ctx context.Context, jobID string, last *uint64, follow bool, fn func(*pb.JobEvent) error) (progressed bool, err error) {
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	st, err := c.jobs.Watch(sctx, &pb.WatchRequest{JobId: jobID, FromSeq: *last, Follow: follow})
+	if err != nil {
+		return false, err
+	}
+	for {
+		ev, err := st.Recv()
+		if errors.Is(err, io.EOF) {
+			return progressed, nil
+		}
+		if err != nil {
+			return progressed, err
+		}
+		if ev.GetSeq() != 0 && ev.GetSeq() <= *last {
+			continue // already delivered before a resume
+		}
+		if ev.GetSeq() > *last {
+			*last = ev.GetSeq()
+		}
+		progressed = true
+		if err := fn(ev); err != nil {
+			return progressed, callbackError{err}
+		}
+	}
+}
+
+// retry runs fn, retrying UNAVAILABLE with exponential backoff.
+func retry(ctx context.Context, fn func() error) error {
+	var err error
+	for i := 0; ; i++ {
+		if err = fn(); err == nil || status.Code(err) != codes.Unavailable || i >= retryMax {
+			return err
+		}
+		if e := sleepCtx(ctx, backoff(i+1)); e != nil {
+			return e
+		}
+	}
+}
+
+func backoff(n int) time.Duration {
+	d := retryInitial << (n - 1)
+	if d > retryCap || d <= 0 {
+		d = retryCap
+	}
+	return d
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}

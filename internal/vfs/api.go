@@ -1,0 +1,110 @@
+// Package vfs builds the guest's virtual filesystem (DIST.md §2): /in (inputs), /out (results),
+// /tmp, and the synthesized /job/spec.json and /node/info.json, as WASI mounts for the runner.
+// The package itself is mounted at /pkg by the runner; Layout.FS adds the rest.
+package vfs
+
+import (
+	"time"
+
+	"github.com/tetratelabs/wazero"
+
+	"gpurun/internal/blobs"
+)
+
+// Limits mirrors the per-job limits shown to the guest.
+type Limits struct {
+	TimeoutSeconds          uint32 `json:"timeout_seconds"`
+	HeartbeatTimeoutSeconds uint32 `json:"heartbeat_timeout_seconds"`
+	MaxOutputBytes          uint64 `json:"max_output_bytes"`
+}
+
+// JobDoc is the content of /job/spec.json (JSON, indented, trailing newline).
+type JobDoc struct {
+	JobID     string            `json:"job_id"` // "local" for gpurun run
+	Name      string            `json:"name"`
+	Attempt   int               `json:"attempt"`
+	Args      []string          `json:"args"`
+	Params    map[string]string `json:"params"`
+	Labels    map[string]string `json:"labels"`
+	Submitter string            `json:"submitter"`
+	Limits    Limits            `json:"limits"`
+	Inputs    []string          `json:"inputs"` // paths under /in, sorted
+}
+
+// GPUDoc describes the GPU in NodeDoc.
+type GPUDoc struct {
+	Name                       string `json:"name"`
+	Vendor                     string `json:"vendor"`
+	Backend                    string `json:"backend"`
+	DeviceType                 string `json:"device_type"`
+	Driver                     string `json:"driver"`
+	MaxBufferSize              uint64 `json:"max_buffer_size"`
+	MaxStorageBindingSize      uint64 `json:"max_storage_binding_size"`
+	MaxInvocationsPerWorkgroup uint32 `json:"max_invocations_per_workgroup"`
+}
+
+// NodeDoc is the content of /node/info.json.
+type NodeDoc struct {
+	Name        string            `json:"name"`
+	Hostname    string            `json:"hostname"`
+	OS          string            `json:"os"`
+	Arch        string            `json:"arch"`
+	CPUCores    uint32            `json:"cpu_cores"`
+	MemoryBytes uint64            `json:"memory_bytes"`
+	GPU         *GPUDoc           `json:"gpu"` // null when CPU-only
+	ABIVersion  uint32            `json:"abi_version"`
+	Version     string            `json:"version"`
+	Labels      map[string]string `json:"labels"`
+}
+
+// Input is one input file to stage: a blob from Spec.Store placed at /in/<Path>.
+type Input struct {
+	Path   string // relative, slash-separated, validated (no "", ".", "..", absolute, NUL, backslash)
+	Digest string
+}
+
+// Spec describes the filesystem to prepare for one run.
+type Spec struct {
+	// Dir is a fresh scratch directory owned by the Layout: it creates Dir/in, Dir/out, Dir/tmp
+	// (unless Local* are set) and Close removes everything it created.
+	Dir    string
+	Job    JobDoc
+	Node   NodeDoc
+	Inputs []Input     // remote mode: staged from Store with hardlinks (copy fallback)
+	Store  blobs.Store // required when Inputs is non-empty
+
+	// Local mode (gpurun run --in/--out): existing directories used as /in (read-only) and
+	// /out (read-write) instead of staging. Either may be empty (then /in is an empty dir
+	// and /out is created under Dir). Inputs must be empty in local mode.
+	LocalIn  string
+	LocalOut string
+}
+
+// Output is one collected result file.
+type Output struct {
+	Path   string // relative to /out, slash-separated
+	Size   int64
+	Digest string
+	Abs    string // absolute path on the host
+}
+
+// CollectLimits bound what Collect accepts.
+type CollectLimits struct {
+	MaxBytes uint64 // total size; 0 = unlimited
+	MaxFiles int    // 0 = 100000
+}
+
+// Layout is a prepared guest filesystem. Implemented by the vfs owner (see stub.go).
+//
+//	func Prepare(s Spec) (*Layout, error)
+//	func (l *Layout) FS(fc wazero.FSConfig) wazero.FSConfig      // matches runner.Config.FS
+//	func (l *Layout) OutDir() string                             // host path of /out
+//	func (l *Layout) Collect(lim CollectLimits) ([]Output, error)
+//	func (l *Layout) WatchOutput(ctx, maxBytes, every, onExceed) // polls /out size until ctx is done
+//	func (l *Layout) Close() error
+//
+// Collect walks /out (sorted), hashing each regular file; symlinks, devices, sockets, names with
+// invalid UTF-8 / NUL / backslash, and limit overruns are errors (ErrOutput).
+
+var _ = time.Second
+var _ wazero.FSConfig

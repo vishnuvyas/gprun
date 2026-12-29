@@ -53,13 +53,13 @@ func TestPathValidation(t *testing.T) {
 	d := st.add([]byte("x"))
 	bad := []string{"", ".", "..", "/abs", "a/../b", "a//b", "a/", "./a", "a\\b", "a\x00b", "\xff", "a/./b", "../x"}
 	for _, p := range bad {
-		_, err := Prepare(Spec{Dir: t.TempDir(), Inputs: []Input{{p, d}}, Store: st})
+		_, err := Prepare(Spec{Dir: t.TempDir(), Inputs: []Input{{Path: p, Digest: d}}, Store: st})
 		if err == nil {
 			t.Errorf("path %q accepted", p)
 		}
 	}
 	for _, p := range []string{"a", "a/b.txt", "é/日本.txt", "..a", "a..b/c"} {
-		l, err := Prepare(Spec{Dir: t.TempDir(), Inputs: []Input{{p, d}}, Store: st})
+		l, err := Prepare(Spec{Dir: t.TempDir(), Inputs: []Input{{Path: p, Digest: d}}, Store: st})
 		if err != nil {
 			t.Errorf("path %q rejected: %v", p, err)
 			continue
@@ -72,13 +72,13 @@ func TestPrepareErrors(t *testing.T) {
 	st := newFake()
 	d := st.add([]byte("x"))
 	cases := map[string]Spec{
-		"dup":        {Inputs: []Input{{"a", d}, {"a", d}}, Store: st},
-		"file/dir":   {Inputs: []Input{{"a", d}, {"a/b", d}}, Store: st},
-		"dir/file":   {Inputs: []Input{{"a/b", d}, {"a", d}}, Store: st},
-		"nostore":    {Inputs: []Input{{"a", d}}},
-		"baddigest":  {Inputs: []Input{{"a", "sha256:zz"}}, Store: st},
-		"missing":    {Inputs: []Input{{"a", blobs.DigestBytes([]byte("nope"))}}, Store: st},
-		"local+in":   {Inputs: []Input{{"a", d}}, Store: st, LocalOut: "x"},
+		"dup":        {Inputs: []Input{{Path: "a", Digest: d}, {Path: "a", Digest: d}}, Store: st},
+		"file/dir":   {Inputs: []Input{{Path: "a", Digest: d}, {Path: "a/b", Digest: d}}, Store: st},
+		"dir/file":   {Inputs: []Input{{Path: "a/b", Digest: d}, {Path: "a", Digest: d}}, Store: st},
+		"nostore":    {Inputs: []Input{{Path: "a", Digest: d}}},
+		"baddigest":  {Inputs: []Input{{Path: "a", Digest: "sha256:zz"}}, Store: st},
+		"missing":    {Inputs: []Input{{Path: "a", Digest: blobs.DigestBytes([]byte("nope"))}}, Store: st},
+		"local+in":   {Inputs: []Input{{Path: "a", Digest: d}}, Store: st, LocalOut: "x"},
 		"no dir":     {},
 		"localin no": {LocalIn: "/definitely/not/here"},
 	}
@@ -96,7 +96,7 @@ func TestPrepareErrors(t *testing.T) {
 	}
 	// failed Prepare cleans up after itself.
 	dir := t.TempDir()
-	_, err := Prepare(Spec{Dir: dir, Inputs: []Input{{"a", d}, {"b", blobs.DigestBytes([]byte("nope"))}}, Store: st})
+	_, err := Prepare(Spec{Dir: dir, Inputs: []Input{{Path: "a", Digest: d}, {Path: "b", Digest: blobs.DigestBytes([]byte("nope"))}}, Store: st})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -113,7 +113,7 @@ func TestStageAndDocs(t *testing.T) {
 		Dir:    dir,
 		Job:    JobDoc{JobID: "j1", Name: "n", Args: []string{"a"}},
 		Node:   NodeDoc{Name: "w", GPU: nil},
-		Inputs: []Input{{"z/two.txt", d2}, {"a.txt", d1}},
+		Inputs: []Input{{Path: "z/two.txt", Digest: d2}, {Path: "a.txt", Digest: d1}},
 		Store:  st,
 	})
 	if err != nil {
@@ -337,9 +337,11 @@ func TestWatchOutput(t *testing.T) {
 
 const guestPath = "testdata/guest/main.go"
 
-func buildGuestPackage(t *testing.T) *pkg.Package {
+func buildGuestPackage(t *testing.T) *pkg.Package { return buildGuestPackageFrom(t, guestPath) }
+
+func buildGuestPackageFrom(t *testing.T, path string) *pkg.Package {
 	t.Helper()
-	src, err := filepath.Abs(guestPath)
+	src, err := filepath.Abs(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +378,7 @@ func TestEndToEndGuest(t *testing.T) {
 		Dir:    filepath.Join(hostDir, "job"),
 		Job:    JobDoc{JobID: "job-42", Name: "e2e", Attempt: 1, Params: map[string]string{"k": "v"}},
 		Node:   NodeDoc{Name: "node-x", OS: "testos", CPUCores: 7},
-		Inputs: []Input{{"data/x.txt", dig}},
+		Inputs: []Input{{Path: "data/x.txt", Digest: dig}},
 		Store:  st,
 	})
 	if err != nil {

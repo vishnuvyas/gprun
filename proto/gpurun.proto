@@ -71,13 +71,45 @@ message Capabilities {
   string version = 8;        // gpurun version
   uint32 abi_version = 9;    // guest ABI version this worker implements
   map<string, string> labels = 10;
+  // Shared file shares this worker can read, by LOGICAL name (e.g. "lab-nfs") -> read-only flag.
+  // Never a host path: the worker maps names to local mount points privately (`--share NAME=PATH`).
+  map<string, bool> shares = 11;
 }
 
 // ---------- jobs ----------
 
+// SharedPath locates a file on a shared file share (NFS/SMB/...) that both the submitter side and
+// the worker can see. root is a LOGICAL share name ([A-Za-z0-9._-], at most 64 chars), never a host
+// path; each worker maps names to its own mount point. path is relative to that root (same rules
+// as InputFile.path).
+message SharedPath {
+  string root = 1;
+  string path = 2;
+}
+
+// VerifyPolicy says how a worker checks a shared input before using it (see DIST.md §9).
+enum VerifyPolicy {
+  VERIFY_AUTO = 0;  // full sha256 on first use of (root, path, size, mtime, inode), then stat-check only
+  VERIFY_FULL = 1;  // always hash the whole file (needs a digest)
+  VERIFY_STAT = 2;  // exists, regular file, size matches when known
+  VERIFY_NONE = 3;  // trust the path
+}
+
+// InputFile is one file under /in. The worker picks the source per input, in this order:
+//   1. local cache: `blob` is already in its blob cache (no transfer);
+//   2. shared:      `shared` is set and the worker advertises that root and the file passes
+//                   verification (no transfer, no copy);
+//   3. stream:      fetch `blob` from the server (Blobs.Get) and cache it by digest.
+// At least one of blob/shared must be set. `blob` is the integrity reference (digest + size) and,
+// when the submitter uploaded it, the fallback if the share is unavailable. With `shared` set the
+// blob need NOT be in the server's store (then the job only runs on workers that advertise the
+// root). `blob` may be omitted for a shared input when the submitter cannot read the file (no
+// digest, so verification is limited to STAT/NONE).
 message InputFile {
   string path = 1;  // relative path under /in in the guest; no "..", not absolute
   BlobRef blob = 2;
+  SharedPath shared = 3;
+  VerifyPolicy verify = 4;  // only meaningful with `shared`
 }
 
 message OutputFile {
@@ -162,6 +194,7 @@ message JobInfo {
   uint32 attempts = 12;  // attempts started so far
   uint32 queue_position = 13;  // 1-based while QUEUED, else 0
   uint64 last_event_seq = 14;
+  string queue_reason = 15;  // while QUEUED: why it is still waiting, when known (e.g. missing share)
 }
 
 // ---------- Jobs service (submitters) ----------

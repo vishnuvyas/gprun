@@ -57,10 +57,25 @@ type NodeDoc struct {
 	Labels      map[string]string `json:"labels"`
 }
 
-// Input is one input file to stage: a blob from Spec.Store placed at /in/<Path>.
+// Input is one input file to stage at /in/<Path>: a blob from Spec.Store, or (Source set) a file
+// that already exists on the host, typically on a shared file share.
 type Input struct {
 	Path   string // relative, slash-separated, validated (no "", ".", "..", absolute, NUL, backslash)
-	Digest string
+	Digest string // blob digest; ignored when Source is set
+
+	// Source, if set, is the absolute host path of a regular file (the caller has already resolved
+	// and verified it, e.g. shares.Set.Resolve). It is exposed at /in/<Path> without copying: a
+	// symlink in the staged directory (the guest mount is read-only, so the guest can neither write
+	// through it nor create links of its own); if the symlink cannot be created the file is copied
+	// and Layout.Staged reports mode "copy". The share itself is never written to.
+	Source string
+}
+
+// StagedInput reports how one input was placed in /in.
+type StagedInput struct {
+	Path  string
+	Mode  string // "link" (hardlink from the blob store), "copy", or "symlink" (Source)
+	Bytes int64  // bytes copied (copy mode), else 0
 }
 
 // Spec describes the filesystem to prepare for one run.

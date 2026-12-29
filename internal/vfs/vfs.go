@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -34,6 +35,8 @@ type Layout struct {
 	created      []string // paths removed by Close
 	closeOnce    sync.Once
 	closeErr     error
+	// Staged describes how each remote-mode input was placed (same order as Spec.Inputs).
+	Staged []StagedInput
 }
 
 // ValidatePath checks an input path: relative, slash-separated, no empty/"."/".." elements,
@@ -86,7 +89,11 @@ func Prepare(s Spec) (ret *Layout, err error) {
 		if err := ValidatePath(in.Path); err != nil {
 			return nil, fmt.Errorf("vfs: input %q: %w", in.Path, err)
 		}
-		if !blobs.ValidDigest(in.Digest) {
+		if in.Source != "" {
+			if !filepath.IsAbs(in.Source) {
+				return nil, fmt.Errorf("vfs: input %q: source must be an absolute path", in.Path)
+			}
+		} else if !blobs.ValidDigest(in.Digest) {
 			return nil, fmt.Errorf("vfs: input %q: %w", in.Path, blobs.ErrBadDigest)
 		}
 		if seen[in.Path] {
@@ -104,8 +111,10 @@ func Prepare(s Spec) (ret *Layout, err error) {
 			return nil, fmt.Errorf("vfs: input %q is both a file and a directory", n)
 		}
 	}
-	if len(s.Inputs) > 0 && s.Store == nil {
-		return nil, errors.New("vfs: Store is required when Inputs is non-empty")
+	for _, in := range s.Inputs {
+		if in.Source == "" && s.Store == nil {
+			return nil, errors.New("vfs: Store is required for blob inputs")
+		}
 	}
 	if local && s.LocalIn != "" {
 		names = listInputFiles(s.LocalIn) // local mode: /job/spec.json lists what is really in /in
@@ -197,11 +206,54 @@ func Prepare(s Spec) (ret *Layout, err error) {
 		if err = os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return nil, fmt.Errorf("vfs: %w", err)
 		}
+		if in.Source != "" {
+			st, serr := stageSource(in.Source, dst)
+			if serr != nil {
+				err = fmt.Errorf("vfs: staging input %q: %w", in.Path, serr)
+				return nil, err
+			}
+			st.Path = in.Path
+			l.Staged = append(l.Staged, st)
+			continue
+		}
 		if err = s.Store.Link(in.Digest, dst); err != nil {
 			return nil, fmt.Errorf("vfs: staging input %q: %w", in.Path, err)
 		}
+		l.Staged = append(l.Staged, StagedInput{Path: in.Path, Mode: "link"})
 	}
 	return l, nil
+}
+
+// stageSource exposes the host file src at dst without writing to src: a symlink, else a copy.
+func stageSource(src, dst string) (StagedInput, error) {
+	if err := os.Symlink(src, dst); err == nil {
+		return StagedInput{Mode: "symlink"}, nil
+	}
+	n, err := copyReadOnly(src, dst)
+	if err != nil {
+		return StagedInput{}, err
+	}
+	return StagedInput{Mode: "copy", Bytes: n}, nil
+}
+
+func copyReadOnly(src, dst string) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o444)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(dst)
+	}
+	return n, err
 }
 
 func absDir(p string) (string, error) {
@@ -221,8 +273,12 @@ func absDir(p string) (string, error) {
 
 // FS adds the guest mounts to fc. Matches runner.Config.FS.
 func (l *Layout) FS(fc wazero.FSConfig) wazero.FSConfig {
+	// /in is an fs.FS-backed mount, which is read-only by construction. (wazero's
+	// WithReadOnlyDirMount rejects O_WRONLY/O_RDWR but still lets a guest open with
+	// O_RDONLY|O_TRUNC and fchmod; with hardlinked cache blobs or symlinked share files that
+	// would modify the underlying file.)
 	return fc.
-		WithReadOnlyDirMount(l.in, "/in").
+		WithFSMount(os.DirFS(l.in), "/in").
 		WithDirMount(l.out, "/out").
 		WithDirMount(l.tmp, "/tmp").
 		WithFSMount(fstest.MapFS{"spec.json": {Data: l.jobJSON, Mode: 0o444}}, "/job").

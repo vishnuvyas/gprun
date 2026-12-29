@@ -347,6 +347,12 @@ func dedupeValid(digests []string) ([]string, error) {
 
 // DownloadAll fetches the missing ones of digests with up to `parallel` concurrent Gets.
 func DownloadAll(ctx context.Context, c pb.BlobsClient, store Store, digests []string, parallel int) error {
+	return DownloadAllReport(ctx, c, store, digests, parallel, nil)
+}
+
+// DownloadAllReport is DownloadAll that calls done(digest, bytes, elapsed) after each blob it had
+// to fetch (blobs already in store are not reported and cause no Blobs.Get call).
+func DownloadAllReport(ctx context.Context, c pb.BlobsClient, store Store, digests []string, parallel int, done func(digest string, size int64, elapsed time.Duration)) error {
 	ds, err := dedupeValid(digests)
 	if err != nil {
 		return err
@@ -358,7 +364,15 @@ func DownloadAll(ctx context.Context, c pb.BlobsClient, store Store, digests []s
 		}
 	}
 	return runParallel(ctx, parallel, need, func(ctx context.Context, d string) error {
-		return Download(ctx, c, store, d)
+		start := time.Now()
+		if err := Download(ctx, c, store, d); err != nil {
+			return err
+		}
+		if done != nil {
+			size, _ := store.Stat(d)
+			done(d, size, time.Since(start))
+		}
+		return nil
 	})
 }
 

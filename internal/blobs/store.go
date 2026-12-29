@@ -45,6 +45,8 @@ type store struct {
 	total   int64
 	seq     uint64
 	writers map[string]bool // digests with an active Writer
+
+	mmu sync.Mutex // serializes manifest recomputation
 }
 
 // PartialSizer is implemented by stores that can report an in-progress (resumable) upload size.
@@ -64,7 +66,7 @@ func Open(dir string) (Store, error) {
 		return nil, err
 	}
 	s := &store{dir: abs, idx: map[string]*entry{}, writers: map[string]bool{}}
-	for _, d := range []string{s.dir, s.blobRoot(), s.partialDir(), s.tmpDir()} {
+	for _, d := range []string{s.dir, s.blobRoot(), s.partialDir(), s.tmpDir(), s.manifestDir()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
 		}
@@ -75,7 +77,11 @@ func Open(dir string) (Store, error) {
 	return s, nil
 }
 
-func (s *store) blobRoot() string   { return filepath.Join(s.dir, "sha256") }
+func (s *store) blobRoot() string    { return filepath.Join(s.dir, "sha256") }
+func (s *store) manifestDir() string { return filepath.Join(s.dir, "manifest") }
+func (s *store) manifestPath(digest string) string {
+	return filepath.Join(s.manifestDir(), hexOf(digest))
+}
 func (s *store) partialDir() string { return filepath.Join(s.dir, "partial") }
 func (s *store) tmpDir() string     { return filepath.Join(s.dir, "tmp") }
 
@@ -131,6 +137,14 @@ func (s *store) scan() error {
 		s.seq++
 		s.idx[f.digest] = &entry{size: f.size, seq: s.seq, persisted: f.mtime}
 		s.total += f.size
+	}
+	// manifests of blobs that are gone
+	if ms, err := os.ReadDir(s.manifestDir()); err == nil {
+		for _, m := range ms {
+			if d := Prefix + m.Name(); !ValidDigest(d) || s.idx[d] == nil {
+				os.Remove(filepath.Join(s.manifestDir(), m.Name()))
+			}
+		}
 	}
 	// stale temp files
 	tmps, _ := os.ReadDir(s.tmpDir())
@@ -214,7 +228,7 @@ func (s *store) forget(digest string) {
 }
 
 // publish moves the fully written, verified file src into the store as digest. src is consumed.
-func (s *store) publish(digest, src string, size int64) error {
+func (s *store) publish(digest, src string, size int64, hashes []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.idx[digest]; ok {
@@ -231,6 +245,9 @@ func (s *store) publish(digest, src string, size int64) error {
 		os.Remove(src)
 		return err
 	}
+	if hashes != nil && int64(len(hashes)) == 32*Granules(size) {
+		s.writeManifest(digest, hashes) // best effort: Manifest() recomputes a missing one
+	}
 	if err := os.Rename(src, dst); err != nil {
 		os.Remove(src)
 		return err
@@ -241,6 +258,130 @@ func (s *store) publish(digest, src string, size int64) error {
 	return nil
 }
 
+func (s *store) writeManifest(digest string, hashes []byte) error {
+	tmp, err := os.CreateTemp(s.tmpDir(), "mf-*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(hashes)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), s.manifestPath(digest))
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
+}
+
+// Adopt implements Store.
+func (s *store) Adopt(digest, src string) error {
+	if !ValidDigest(digest) {
+		return ErrBadDigest
+	}
+	st, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("blobs: adopt %s: not a regular file", src)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.idx[digest]; ok {
+		s.touchLocked(digest)
+		return nil // already there; the caller keeps (and removes) src
+	}
+	dst := s.blobPath(digest)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(src, 0o444); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	s.seq++
+	s.idx[digest] = &entry{size: st.Size(), seq: s.seq, persisted: time.Now()}
+	s.total += st.Size()
+	return nil
+}
+
+// granuleHasher computes the Granule-wise manifest of a byte stream.
+type granuleHasher struct {
+	cur hash.Hash
+	n   int
+	out []byte
+}
+
+func newGranuleHasher() *granuleHasher { return &granuleHasher{cur: sha256.New()} }
+
+func (g *granuleHasher) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		k := Granule - g.n
+		if k > len(p) {
+			k = len(p)
+		}
+		g.cur.Write(p[:k])
+		g.n += k
+		p = p[k:]
+		if g.n == Granule {
+			g.out = g.cur.Sum(g.out)
+			g.cur.Reset()
+			g.n = 0
+		}
+	}
+	return total, nil
+}
+
+func (g *granuleHasher) Sum() []byte {
+	if g.n > 0 {
+		return g.cur.Sum(append([]byte(nil), g.out...))
+	}
+	return append([]byte(nil), g.out...)
+}
+
+// Manifest implements Store.
+func (s *store) Manifest(digest string) (Manifest, error) {
+	size, err := s.Stat(digest)
+	if err != nil {
+		return Manifest{}, err
+	}
+	want := 32 * Granules(size)
+	if b, err := os.ReadFile(s.manifestPath(digest)); err == nil && int64(len(b)) == want {
+		return Manifest{Size: size, Hashes: b}, nil
+	}
+	s.mmu.Lock() // one recomputation at a time
+	defer s.mmu.Unlock()
+	if b, err := os.ReadFile(s.manifestPath(digest)); err == nil && int64(len(b)) == want {
+		return Manifest{Size: size, Hashes: b}, nil
+	}
+	f, err := os.Open(s.blobPath(digest))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			s.forget(digest)
+			return Manifest{}, ErrNotFound
+		}
+		return Manifest{}, err
+	}
+	defer f.Close()
+	gh := newGranuleHasher()
+	n, err := io.CopyBuffer(gh, struct{ io.Reader }{f}, make([]byte, 256<<10))
+	if err != nil {
+		return Manifest{}, err
+	}
+	if n != size {
+		return Manifest{}, fmt.Errorf("blobs: %s is %d bytes on disk, index says %d", digest, n, size)
+	}
+	hashes := gh.Sum()
+	s.writeManifest(digest, hashes)
+	return Manifest{Size: size, Hashes: hashes}, nil
+}
+
 func (s *store) Put(r io.Reader) (string, int64, error) {
 	f, err := os.CreateTemp(s.tmpDir(), "put-*")
 	if err != nil {
@@ -248,7 +389,8 @@ func (s *store) Put(r io.Reader) (string, int64, error) {
 	}
 	name := f.Name()
 	h := sha256.New()
-	n, err := io.CopyBuffer(io.MultiWriter(f, h), struct{ io.Reader }{r}, make([]byte, 128<<10))
+	gh := newGranuleHasher()
+	n, err := io.CopyBuffer(io.MultiWriter(f, h, gh), struct{ io.Reader }{r}, make([]byte, 128<<10))
 	if err == nil {
 		err = f.Sync()
 	}
@@ -260,7 +402,7 @@ func (s *store) Put(r io.Reader) (string, int64, error) {
 		return "", 0, err
 	}
 	digest := Prefix + hex.EncodeToString(h.Sum(nil))
-	if err := s.publish(digest, name, n); err != nil {
+	if err := s.publish(digest, name, n, gh.Sum()); err != nil {
 		return "", 0, err
 	}
 	return digest, n, nil
@@ -351,6 +493,7 @@ func (s *store) removeLocked(digest string) error {
 	if err := os.Remove(s.blobPath(digest)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	os.Remove(s.manifestPath(digest))
 	s.total -= e.size
 	delete(s.idx, digest)
 	return nil
@@ -440,6 +583,7 @@ type writer struct {
 	f      *os.File
 	off    int64
 	h      hash.Hash // running hash; nil when resumed (re-hash at Commit)
+	gh     *granuleHasher
 	closed bool
 }
 
@@ -494,6 +638,7 @@ func (s *store) openWriter(digest string, size int64) (*writer, error) {
 	w := &writer{s: s, digest: digest, size: size, f: f, off: off}
 	if off == 0 {
 		w.h = sha256.New()
+		w.gh = newGranuleHasher()
 	}
 	return w, nil
 }
@@ -519,6 +664,7 @@ func (w *writer) Write(p []byte) (int, error) {
 	w.off += int64(n)
 	if w.h != nil {
 		w.h.Write(p[:n])
+		w.gh.Write(p[:n])
 	}
 	return n, err
 }
@@ -542,14 +688,14 @@ func (w *writer) Commit() error {
 		w.discard()
 		return fmt.Errorf("%w: have %d bytes, want %d", ErrDigestMismatch, w.off, w.size)
 	}
-	h := w.h
+	h, gh := w.h, w.gh
 	if h == nil {
-		h = sha256.New()
+		h, gh = sha256.New(), newGranuleHasher()
 		if _, err := w.f.Seek(0, io.SeekStart); err != nil {
 			w.discard()
 			return err
 		}
-		if _, err := io.Copy(h, w.f); err != nil {
+		if _, err := io.Copy(io.MultiWriter(h, gh), w.f); err != nil {
 			w.discard()
 			return err
 		}
@@ -563,7 +709,7 @@ func (w *writer) Commit() error {
 		return err
 	}
 	w.finish()
-	return w.s.publish(w.digest, w.s.partialPath(w.digest), w.size)
+	return w.s.publish(w.digest, w.s.partialPath(w.digest), w.size, gh.Sum())
 }
 
 func (w *writer) Abort() error {

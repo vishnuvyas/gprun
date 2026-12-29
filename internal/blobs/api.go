@@ -48,7 +48,27 @@ type Store interface {
 	// GC evicts least-recently-used blobs not in protect until TotalSize() <= maxBytes.
 	// It returns how many blobs were removed.
 	GC(maxBytes int64, protect map[string]bool) (int, error)
+	// Manifest returns the per-granule sha256 hashes of a stored blob (ErrNotFound if absent). They
+	// are computed while the blob is written and kept beside it; a blob stored without them is
+	// hashed once on first request.
+	Manifest(digest string) (Manifest, error)
+	// Adopt moves the regular file src, whose content the caller has already verified to be the blob
+	// `digest`, into the store (rename; src is consumed on success and left alone on error).
+	Adopt(digest, src string) error
 }
+
+// Granule is the unit of the per-blob hash manifest (DIST.md section 10).
+const Granule = 1 << 20
+
+// Manifest is the sha256 of each consecutive Granule-sized piece of a blob (the last may be
+// shorter), concatenated: len(Hashes) == 32 * ceil(Size/Granule).
+type Manifest struct {
+	Size   int64
+	Hashes []byte
+}
+
+// Granules is the number of granules of a blob of `size` bytes.
+func Granules(size int64) int64 { return (size + Granule - 1) / Granule }
 
 // Writer assembles one blob. Not safe for concurrent use.
 type Writer interface {

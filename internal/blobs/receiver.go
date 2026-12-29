@@ -1,6 +1,7 @@
 package blobs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -131,10 +132,20 @@ func (r *Receiver) Close() {
 	r.done = true
 }
 
-// Send streams blob `digest` from `offset` to send() in ChunkSize pieces; the first chunk carries
-// digest and total_size, the last has eof=true. An empty blob (or offset == size) yields one
+// Send streams blob `digest` from `offset` to the end to send() in ChunkSize pieces; the first chunk
+// carries digest and total_size, the last has eof=true. An empty blob (or offset == size) yields one
 // empty eof chunk. offset > size is an error; a missing blob is ErrNotFound.
 func Send(store Store, digest string, offset uint64, send func(*pb.BlobChunk) error) error {
+	return SendRange(store, digest, offset, 0, send)
+}
+
+// ErrRange is returned (wrapped) for a byte range that lies beyond the blob.
+var ErrRange = errors.New("blobs: range out of bounds")
+
+// SendRange is Send for the bytes [offset, offset+length) (length 0 = to the end). Only that range
+// is read from the store. The last chunk of the range has eof=true; total_size on the first chunk is
+// always the whole blob's size.
+func SendRange(store Store, digest string, offset, length uint64, send func(*pb.BlobChunk) error) error {
 	if !ValidDigest(digest) {
 		return ErrBadDigest
 	}
@@ -142,8 +153,13 @@ func Send(store Store, digest string, offset uint64, send func(*pb.BlobChunk) er
 	if err != nil {
 		return err
 	}
-	if offset > uint64(size) {
-		return fmt.Errorf("blobs: offset %d beyond size %d", offset, size)
+	total := uint64(size)
+	if offset > total || length > total-offset {
+		return fmt.Errorf("%w: offset %d length %d, blob is %d bytes", ErrRange, offset, length, total)
+	}
+	end := total
+	if length > 0 {
+		end = offset + length
 	}
 	f, err := store.Open(digest)
 	if err != nil {
@@ -153,10 +169,10 @@ func Send(store Store, digest string, offset uint64, send func(*pb.BlobChunk) er
 	if _, err := f.Seek(int64(offset), io.SeekStart); err != nil {
 		return err
 	}
-	pos, total := offset, uint64(size)
+	pos := offset
 	first := true
 	for {
-		n := total - pos
+		n := end - pos
 		if n > ChunkSize {
 			n = ChunkSize
 		}
@@ -164,7 +180,7 @@ func Send(store Store, digest string, offset uint64, send func(*pb.BlobChunk) er
 		if _, err := io.ReadFull(f, buf); err != nil {
 			return fmt.Errorf("blobs: read %s at %d: %w", digest, pos, err)
 		}
-		c := &pb.BlobChunk{Offset: pos, Data: buf, Eof: pos+n == total}
+		c := &pb.BlobChunk{Offset: pos, Data: buf, Eof: pos+n == end}
 		if first {
 			c.Digest, c.TotalSize = digest, total
 			first = false

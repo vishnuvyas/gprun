@@ -105,11 +105,23 @@ enum VerifyPolicy {
 // blob need NOT be in the server's store (then the job only runs on workers that advertise the
 // root). `blob` may be omitted for a shared input when the submitter cannot read the file (no
 // digest, so verification is limited to STAT/NONE).
+//
+// Lazy mode (DIST.md §10): a stream-sourced input can be exposed as a regular file of the right
+// size whose bytes are fetched from the server on first access (Blobs.Get ranges) instead of being
+// downloaded before the guest starts. Cache hits and shared files are never lazy.
 message InputFile {
   string path = 1;  // relative path under /in in the guest; no "..", not absolute
   BlobRef blob = 2;
   SharedPath shared = 3;
   VerifyPolicy verify = 4;  // only meaningful with `shared`
+  LazyMode lazy = 5;        // only meaningful with `blob` (needs blob.size)
+}
+
+// LazyMode says whether a worker may serve a stream-sourced input lazily.
+enum LazyMode {
+  LAZY_AUTO = 0;  // the worker decides (its --lazy-min-size policy; default: never lazy)
+  LAZY_ON = 1;    // lazy if the worker can; otherwise (old worker, lazy disabled) it streams normally
+  LAZY_OFF = 2;   // always download fully before the guest starts
 }
 
 message OutputFile {
@@ -245,17 +257,43 @@ message WorkersResponse { repeated WorkerInfo workers = 1; }
 service Blobs {
   // Has reports which of the digests are NOT in the store.
   rpc Has(HasRequest) returns (HasResponse);
-  // Get streams a blob from `offset` (resume support).
+  // Get streams a blob from `offset` (resume support), or the byte range [offset, offset+length)
+  // when length > 0 (lazy inputs). The server reads only that range from its store.
   rpc Get(GetRequest) returns (stream BlobChunk);
+  // Manifest returns the per-granule sha256 hashes of a blob (DIST.md §10): the worker verifies
+  // each fetched block against them without having the whole blob.
+  rpc Manifest(ManifestRequest) returns (ManifestResponse);
   // Put stores a blob from a chunk stream; verified against its digest. Idempotent.
   rpc Put(stream BlobChunk) returns (BlobRef);
 }
 
 message HasRequest { repeated string digests = 1; }
 message HasResponse { repeated string missing = 1; }
+// GetRequest: length 0 means "to the end of the blob" (the original behaviour). With length > 0 the
+// server sends exactly [offset, offset+length) and the last chunk has eof=true; offset+length beyond
+// the blob size is INVALID_ARGUMENT (never a short read). Chunks of a range response keep the
+// BlobChunk layout (the first carries digest and total_size = the whole blob's size).
 message GetRequest {
   string digest = 1;
   uint64 offset = 2;
+  uint64 length = 3;
+}
+
+// ManifestRequest asks for granule hashes [first, first+max) (max 0 = server default, capped).
+message ManifestRequest {
+  string digest = 1;
+  uint64 first = 2;
+  uint32 max = 3;
+}
+
+// ManifestResponse: hashes is the concatenation of 32-byte sha256 values of consecutive granules
+// of `granule` bytes (the last granule may be shorter); `total` is the number of granules.
+message ManifestResponse {
+  uint64 size = 1;
+  uint32 granule = 2;
+  uint64 total = 3;
+  uint64 first = 4;
+  bytes hashes = 5;
 }
 
 // ---------- Coordinator service (workers) ----------

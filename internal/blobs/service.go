@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -25,7 +26,25 @@ import (
 type Service struct {
 	pb.UnimplementedBlobsServer
 	Store Store
+
+	gets, rangeGets, manifests, bytesSent atomic.Uint64
 }
+
+// ServiceStats are cumulative counters of what the service has served (tests, observability).
+type ServiceStats struct {
+	Gets      uint64 // Get calls that started streaming (ranged or not)
+	RangeGets uint64 // of which with length > 0
+	Manifests uint64 // Manifest calls
+	BytesSent uint64 // blob bytes sent by Get
+}
+
+// Stats returns the counters.
+func (s *Service) Stats() ServiceStats {
+	return ServiceStats{s.gets.Load(), s.rangeGets.Load(), s.manifests.Load(), s.bytesSent.Load()}
+}
+
+// MaxManifestPage bounds one Manifest response (granules).
+const MaxManifestPage = 1 << 16
 
 // BusyWait bounds how long Put waits for a concurrent upload of the same digest.
 var BusyWait = 30 * time.Second
@@ -80,14 +99,53 @@ func (s *Service) Get(req *pb.GetRequest, stream pb.Blobs_GetServer) error {
 	if req.GetOffset() > uint64(size) {
 		return status.Errorf(codes.InvalidArgument, "offset %d beyond size %d", req.GetOffset(), size)
 	}
+	if req.GetLength() > uint64(size)-req.GetOffset() {
+		return status.Errorf(codes.InvalidArgument, "range [%d, +%d) beyond size %d", req.GetOffset(), req.GetLength(), size)
+	}
 	ctx := stream.Context()
-	err = Send(s.Store, d, req.GetOffset(), func(c *pb.BlobChunk) error {
+	s.gets.Add(1)
+	if req.GetLength() > 0 {
+		s.rangeGets.Add(1)
+	}
+	err = SendRange(s.Store, d, req.GetOffset(), req.GetLength(), func(c *pb.BlobChunk) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return stream.Send(c)
+		if err := stream.Send(c); err != nil {
+			return err
+		}
+		s.bytesSent.Add(uint64(len(c.Data)))
+		return nil
 	})
 	return toStatus(ctx, err)
+}
+
+func (s *Service) Manifest(ctx context.Context, req *pb.ManifestRequest) (*pb.ManifestResponse, error) {
+	d := req.GetDigest()
+	if !ValidDigest(d) {
+		return nil, status.Errorf(codes.InvalidArgument, "malformed digest %q", d)
+	}
+	m, err := s.Store.Manifest(d)
+	if err != nil {
+		return nil, toStatus(ctx, err)
+	}
+	s.manifests.Add(1)
+	total := uint64(len(m.Hashes) / 32)
+	first := req.GetFirst()
+	if first > total {
+		return nil, status.Errorf(codes.InvalidArgument, "first granule %d beyond %d", first, total)
+	}
+	n := uint64(req.GetMax())
+	if n == 0 || n > MaxManifestPage {
+		n = MaxManifestPage
+	}
+	if n > total-first {
+		n = total - first
+	}
+	return &pb.ManifestResponse{
+		Size: uint64(m.Size), Granule: Granule, Total: total, First: first,
+		Hashes: m.Hashes[first*32 : (first+n)*32],
+	}, nil
 }
 
 func (s *Service) Put(stream pb.Blobs_PutServer) error {

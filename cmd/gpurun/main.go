@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 
 const usage = `usage:
   gpurun pack <dir> <out.tar>
-  gpurun run  [--in DIR] [--out DIR] [--param k=v]... [--log-dir DIR] [--no-log] [--log-keep-weeks N] [--no-output-log] [--allow-sleep] [--heartbeat DUR] [--heartbeat-timeout DUR] <pkg.tar> [-- args...]
+  gpurun run  [--in DIR] [--out DIR] [--param k=v]... [--log-dir DIR] [--no-log] [--log-keep-weeks N] [--wasm-cache DIR|off] [--no-output-log] [--allow-sleep] [--heartbeat DUR] [--heartbeat-timeout DUR] <pkg.tar> [-- args...]
   gpurun info <pkg.tar>
   gpurun logs [--dir DIR] [--type T,...] [--level L] [<file>|latest]
 
@@ -129,6 +130,7 @@ func cmdRunArgs(args []string, stdout, stderr io.Writer) int {
 	fl := flag.NewFlagSet("run", flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	logDir := fl.String("log-dir", "", "directory for the event log (default ~/.gpurun/logs)")
+	wasmCache := fl.String("wasm-cache", "", "directory for the compiled-wasm cache (default ~/.gpurun/wasm-cache; \"off\" disables)")
 	noLog := fl.Bool("no-log", false, "do not record an event log")
 	keepWeeks := fl.Int("log-keep-weeks", events.DefaultKeepWeeks, "weekly log directories to keep, counting the current week (0 = keep all)")
 	allowSleep := fl.Bool("allow-sleep", false, "do not keep the Mac awake while the job runs (default: hold a caffeinate assertion)")
@@ -151,10 +153,11 @@ func cmdRunArgs(args []string, stdout, stderr io.Writer) int {
 	if len(extra) > 0 && extra[0] == "--" {
 		extra = extra[1:]
 	}
-	return cmdRun(path, extra, runOptions{LogDir: *logDir, NoLog: *noLog, Heartbeat: *hb, HeartbeatTimeout: *hbTimeout, NoOutputCapture: *noOut, AllowSleep: *allowSleep, KeepWeeks: *keepWeeks, In: *inDir, Out: *outDir, Params: params}, stdout, stderr)
+	return cmdRun(path, extra, runOptions{WasmCache: *wasmCache, LogDir: *logDir, NoLog: *noLog, Heartbeat: *hb, HeartbeatTimeout: *hbTimeout, NoOutputCapture: *noOut, AllowSleep: *allowSleep, KeepWeeks: *keepWeeks, In: *inDir, Out: *outDir, Params: params}, stdout, stderr)
 }
 
 type runOptions struct {
+	WasmCache string // compiled-wasm cache dir ("" = default, "off" = none)
 	LogDir    string
 	NoLog     bool
 	Heartbeat time.Duration
@@ -224,7 +227,21 @@ func cmdRun(path string, extra []string, opts runOptions, stdout, stderr io.Writ
 	}
 	defer lfs.Close()
 
-	code, err := runner.Run(ctx, p, dev, runner.Config{Rec: rec, Heartbeat: opts.Heartbeat, HeartbeatTimeout: opts.HeartbeatTimeout, NoOutputCapture: opts.NoOutputCapture, SleepPrevented: sleepPrevented, LogsPruned: pruned, FS: lfs.FS}, stdout, stderr, extra)
+	cacheDir := opts.WasmCache
+	if cacheDir == "" {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			cacheDir = filepath.Join(home, ".gpurun", "wasm-cache")
+		}
+	}
+	wcache, cerr := runner.OpenCompilationCache(cacheDir)
+	if cerr != nil {
+		fmt.Fprintf(stderr, "gpurun: warning: %v (continuing without)\n", cerr)
+	}
+	if wcache != nil {
+		defer wcache.Close(context.Background())
+	}
+
+	code, err := runner.Run(ctx, p, dev, runner.Config{CompilationCache: wcache, Rec: rec, Heartbeat: opts.Heartbeat, HeartbeatTimeout: opts.HeartbeatTimeout, NoOutputCapture: opts.NoOutputCapture, SleepPrevented: sleepPrevented, LogsPruned: pruned, FS: lfs.FS}, stdout, stderr, extra)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "gpurun: %v\n", err)
 	}

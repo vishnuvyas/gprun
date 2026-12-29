@@ -518,9 +518,10 @@ func (w *worker) process(j *job) *pb.JobResult {
 	}()
 	start := time.Now()
 	code, runErr := runner.Run(runCtx, &p2, w.devOrNil(), runner.Config{
-		Rec:       rec,
-		FS:        layout.FS,
-		ForceExit: func(c int) { w.onForceExit(j, c) },
+		Rec:              rec,
+		CompilationCache: w.wasmCache,
+		FS:               layout.FS,
+		ForceExit:        func(c int) { w.onForceExit(j, c) },
 	}, io.Discard, io.Discard, spec.Args)
 	elapsed := time.Since(start)
 	runCancel()

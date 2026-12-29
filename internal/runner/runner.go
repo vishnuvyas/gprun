@@ -69,6 +69,22 @@ type Config struct {
 	// NoOutputCapture stops the guest's stdout/stderr from being recorded in the event log
 	// (it is still passed through to the terminal). Capture is on whenever Rec is set.
 	NoOutputCapture bool
+	// CompilationCache, if set, persists wazero's compiled native code so repeat runs of the
+	// same wasm skip the (hundreds of ms) compile. Nil compiles every run. The caller owns it.
+	CompilationCache wazero.CompilationCache
+}
+
+// OpenCompilationCache opens an on-disk wazero compilation cache in dir ("" or "off" returns
+// nil, meaning no caching). Failure is non-fatal: it returns nil and the error for a warning.
+func OpenCompilationCache(dir string) (wazero.CompilationCache, error) {
+	if dir == "" || dir == "off" {
+		return nil, nil
+	}
+	c, err := wazero.NewCompilationCacheWithDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("wasm compilation cache %s: %w", dir, err)
+	}
+	return c, nil
 }
 
 // RunPackage runs p to completion with default settings (no telemetry, no extra mounts). dev may be nil (no gpu module). It does NOT
@@ -274,6 +290,9 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 	rcfg := wazero.NewRuntimeConfigCompiler().
 		WithMemoryLimitPages(uint32(lim.MaxMemoryPages)).
 		WithCloseOnContextDone(true)
+	if cfg.CompilationCache != nil {
+		rcfg = rcfg.WithCompilationCache(cfg.CompilationCache)
+	}
 	rt := wazero.NewRuntimeWithConfig(ctx, rcfg)
 	defer rt.Close(context.Background())
 

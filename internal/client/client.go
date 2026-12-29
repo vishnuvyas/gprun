@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
+	"gpurun/internal/runner"
 
 	"gpurun/internal/blobs"
 	"gpurun/internal/events"
@@ -59,6 +60,7 @@ type worker struct {
 	name string
 
 	workDir, jobsDir, logsDir, spoolDir string
+	wasmCache                           wazero.CompilationCache // shared by all jobs; nil = off
 	spool                               spool
 
 	dev    gpu.Device // nil: CPU-only worker (a *lockedDevice otherwise)
@@ -208,6 +210,11 @@ func newWorker(cfg Config) (*worker, error) {
 	if w.store, err = blobs.Open(filepath.Join(w.workDir, "blobs")); err != nil {
 		return nil, fmt.Errorf("client: blob store: %w", err)
 	}
+	if c, err := runner.OpenCompilationCache(filepath.Join(w.workDir, "wasm-cache")); err != nil {
+		log.Warn("compiled-wasm cache disabled", "err", err)
+	} else {
+		w.wasmCache = c
+	}
 	if n, err := events.Prune(w.logsDir, logKeepWeeks, time.Now()); err != nil {
 		log.Warn("pruning old run logs", "err", err)
 	} else if n > 0 {
@@ -251,6 +258,9 @@ func newWorker(cfg Config) (*worker, error) {
 func (w *worker) close() {
 	w.bgStop()
 	w.wg.Wait()
+	if w.wasmCache != nil {
+		w.wasmCache.Close(context.Background())
+	}
 	if w.conn != nil {
 		w.conn.Close()
 	}

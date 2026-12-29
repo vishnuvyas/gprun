@@ -32,6 +32,7 @@ import (
 	"gpurun/internal/node"
 	"gpurun/internal/pb"
 	"gpurun/internal/rpcauth"
+	"gpurun/internal/shares"
 )
 
 const (
@@ -63,12 +64,14 @@ type worker struct {
 	wasmCache                           wazero.CompilationCache // shared by all jobs; nil = off
 	spool                               spool
 
-	dev    gpu.Device // nil: CPU-only worker (a *lockedDevice otherwise)
-	rawDev gpu.Device
-	store  blobs.Store
-	blobsC pb.BlobsClient
-	coord  pb.CoordinatorClient
-	conn   *grpc.ClientConn
+	dev      gpu.Device // nil: CPU-only worker (a *lockedDevice otherwise)
+	rawDev   gpu.Device
+	store    blobs.Store
+	shares   *shares.Set   // configured shared file shares (never nil after newWorker)
+	shareIdx *shares.Index // verification results for shared inputs
+	blobsC   pb.BlobsClient
+	coord    pb.CoordinatorClient
+	conn     *grpc.ClientConn
 
 	bg     context.Context // cancelled when Run returns; bounds every background goroutine
 	bgStop context.CancelFunc
@@ -210,6 +213,10 @@ func newWorker(cfg Config) (*worker, error) {
 	if w.store, err = blobs.Open(filepath.Join(w.workDir, "blobs")); err != nil {
 		return nil, fmt.Errorf("client: blob store: %w", err)
 	}
+	if w.shares, err = shares.New(cfg.Shares); err != nil {
+		return nil, fmt.Errorf("client: %w", err)
+	}
+	w.shareIdx = shares.OpenIndex(filepath.Join(w.workDir, "shares-index.json"))
 	if c, err := runner.OpenCompilationCache(filepath.Join(w.workDir, "wasm-cache")); err != nil {
 		log.Warn("compiled-wasm cache disabled", "err", err)
 	} else {
@@ -619,6 +626,12 @@ func (w *worker) capabilities() *pb.Capabilities {
 	}
 	if w.dev == nil {
 		c.Gpu = nil
+	}
+	if names := w.shares.Names(); len(names) > 0 {
+		c.Shares = map[string]bool{}
+		for _, n := range names {
+			c.Shares[n] = true // read-only: the worker never writes to a share
+		}
 	}
 	return c
 }

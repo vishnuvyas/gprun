@@ -27,6 +27,10 @@ type Config struct {
 	FinishJobs bool              // on shutdown wait for running jobs instead of cancelling them
 	NoGPU      bool              // CPU-only worker: never create a device
 
+	// Shares maps LOGICAL share names to local directories (`--share NAME=/path`). Inputs that
+	// point at a share are read in place, read-only; only the names are announced to the server.
+	Shares map[string]string
+
 	// NewDevice creates the GPU device used by jobs (called once per process, reused by every
 	// job). Default gpu.NewWGPU. Tests pass a func returning gpu.NewFake().
 	NewDevice func() (gpu.Device, error)

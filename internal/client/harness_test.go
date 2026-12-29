@@ -168,7 +168,38 @@ type fakeServer struct {
 	missingOnce    bool // first result: drop its blobs from the store and ask for them again
 
 	sessions chan *srvSession
+	gets     map[string]int // Blobs.Get calls per digest (guarded by mu)
 	pb.UnimplementedCoordinatorServer
+}
+
+// countingBlobs is the real Blobs service that records every Get.
+type countingBlobs struct {
+	*blobs.Service
+	f *fakeServer
+}
+
+func (c *countingBlobs) Get(req *pb.GetRequest, st pb.Blobs_GetServer) error {
+	c.f.mu.Lock()
+	if c.f.gets == nil {
+		c.f.gets = map[string]int{}
+	}
+	c.f.gets[req.Digest]++
+	c.f.mu.Unlock()
+	return c.Service.Get(req, st)
+}
+
+// getCount is the number of Blobs.Get calls seen for digest ("" = all digests).
+func (f *fakeServer) getCount(digest string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if digest != "" {
+		return f.gets[digest]
+	}
+	n := 0
+	for _, v := range f.gets {
+		n += v
+	}
+	return n
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -202,7 +233,7 @@ func (f *fakeServer) start() {
 		return h(s, ss)
 	}))
 	pb.RegisterCoordinatorServer(srv, f)
-	pb.RegisterBlobsServer(srv, &blobs.Service{Store: f.store})
+	pb.RegisterBlobsServer(srv, &countingBlobs{Service: &blobs.Service{Store: f.store}, f: f})
 	f.mu.Lock()
 	f.lis, f.srv = lis, srv
 	f.mu.Unlock()

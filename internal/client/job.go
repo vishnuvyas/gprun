@@ -25,6 +25,7 @@ import (
 	"gpurun/internal/pb"
 	"gpurun/internal/pkg"
 	"gpurun/internal/runner"
+	"gpurun/internal/shares"
 	"gpurun/internal/vfs"
 )
 
@@ -199,14 +200,11 @@ func (w *worker) checkSpec(spec *pb.JobSpec) ([]string, string) {
 	files := map[string]bool{}
 	dirs := map[string]bool{}
 	for _, in := range spec.Inputs {
-		if in == nil || in.Blob == nil {
-			return nil, "input without a blob"
+		if in == nil || (in.Blob == nil && in.Shared == nil) {
+			return nil, "input without a blob or shared path"
 		}
 		if err := vfs.ValidatePath(in.Path); err != nil {
 			return nil, fmt.Sprintf("invalid input path %q: %v", in.Path, err)
-		}
-		if !blobs.ValidDigest(in.Blob.Digest) {
-			return nil, fmt.Sprintf("invalid digest for input %q", in.Path)
 		}
 		if files[in.Path] {
 			return nil, fmt.Sprintf("duplicate input path %q", in.Path)
@@ -216,9 +214,33 @@ func (w *worker) checkSpec(spec *pb.JobSpec) ([]string, string) {
 		for i := 1; i < len(parts); i++ {
 			dirs[strings.Join(parts[:i], "/")] = true
 		}
-		digests = append(digests, in.Blob.Digest)
-		if !w.store.Has(in.Blob.Digest) {
-			need += in.Blob.Size
+		haveShare := false
+		if sh := in.Shared; sh != nil {
+			if err := shares.ValidName(sh.Root); err != nil {
+				return nil, fmt.Sprintf("input %q: %v", in.Path, err)
+			}
+			if err := vfs.ValidatePath(sh.Path); err != nil {
+				return nil, fmt.Sprintf("invalid shared path %q for input %q: %v", sh.Path, in.Path, err)
+			}
+			if _, ok := pb.VerifyPolicy_name[int32(in.Verify)]; !ok {
+				return nil, fmt.Sprintf("input %q: unknown verify policy %d", in.Path, in.Verify)
+			}
+			if in.Verify == pb.VerifyPolicy_VERIFY_FULL && in.Blob.GetDigest() == "" {
+				return nil, fmt.Sprintf("input %q: verify=full needs a digest", in.Path)
+			}
+			haveShare = w.shares.Has(sh.Root)
+			if !haveShare && in.Blob == nil {
+				return nil, fmt.Sprintf("input %q needs share %q, which this worker does not have", in.Path, sh.Root)
+			}
+		}
+		if in.Blob != nil {
+			if !blobs.ValidDigest(in.Blob.Digest) {
+				return nil, fmt.Sprintf("invalid digest for input %q", in.Path)
+			}
+			digests = append(digests, in.Blob.Digest)
+			if !haveShare && !w.store.Has(in.Blob.Digest) {
+				need += in.Blob.Size
+			}
 		}
 	}
 	for f := range files {
@@ -388,13 +410,14 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// download fetches the job's blobs, retrying transient failures while the job is live.
-func (w *worker) download(j *job) error {
+// download fetches the given blobs (those missing from the cache), retrying transient failures
+// while the job is live. report, if non-nil, is called per fetched blob.
+func (w *worker) download(j *job, digests []string, report func(string, int64, time.Duration)) error {
 	backoff := stageBackoffMin
 	fails := 0
 	for {
 		w.stageMu.RLock()
-		err := blobs.DownloadAll(j.workCtx, w.blobsC, w.store, j.digests, downloadParallel)
+		err := blobs.DownloadAllReport(j.workCtx, w.blobsC, w.store, digests, downloadParallel, report)
 		w.stageMu.RUnlock()
 		if err == nil {
 			return nil
@@ -427,7 +450,15 @@ func (w *worker) process(j *job) *pb.JobResult {
 	spec := j.spec
 	w.sendState(j, pb.JobPhase_PHASE_STAGING)
 
-	if err := w.download(j); err != nil {
+	// Negotiate each input's source (cache, shared, stream), then fetch what must be streamed.
+	plans, err := w.planInputs(j)
+	if err != nil {
+		if j.workCtx.Err() != nil {
+			return w.canceledResult(j)
+		}
+		return w.failure(j, "host_error", err, true)
+	}
+	if err := w.fetchStream(j, plans); err != nil {
 		if j.workCtx.Err() != nil {
 			return w.canceledResult(j)
 		}
@@ -457,10 +488,6 @@ func (w *worker) process(j *job) *pb.JobResult {
 		maxOut = DefaultMaxOutputBytes
 	}
 
-	var inputs []vfs.Input
-	for _, in := range spec.Inputs {
-		inputs = append(inputs, vfs.Input{Path: in.Path, Digest: in.Blob.Digest})
-	}
 	w.stageMu.RLock()
 	layout, err := vfs.Prepare(vfs.Spec{
 		Dir: j.dir,
@@ -473,7 +500,7 @@ func (w *worker) process(j *job) *pb.JobResult {
 			},
 		},
 		Node:   w.nodeDoc(),
-		Inputs: inputs,
+		Inputs: vfsInputs(plans),
 		Store:  w.store,
 	})
 	w.stageMu.RUnlock()
@@ -484,6 +511,11 @@ func (w *worker) process(j *job) *pb.JobResult {
 		layout.Close()
 		os.RemoveAll(j.dir)
 	}()
+	for i, st := range layout.Staged {
+		if i < len(plans) {
+			plans[i].staged = st.Mode
+		}
+	}
 	if j.workCtx.Err() != nil {
 		return w.canceledResult(j)
 	}
@@ -502,6 +534,7 @@ func (w *worker) process(j *job) *pb.JobResult {
 			}
 			j.q.push(line)
 		})
+		w.emitInputSources(j, rec, plans)
 	}
 
 	w.sendState(j, pb.JobPhase_PHASE_RUNNING)

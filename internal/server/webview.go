@@ -537,17 +537,20 @@ func (s *Server) JobDetail(id string) (*api.JobDetail, *pb.JobSpec, bool) {
 }
 
 // WorkerJobs is GET /api/v1/workers/{id}/jobs: the worker's history from the store, newest first.
-func (s *Server) WorkerJobs(f store.WorkerJobsFilter) ([]api.JobRow, int, error) {
+//
+// created holds each row's exact submit time (rows only carry milliseconds), for building cursors.
+func (s *Server) WorkerJobs(f store.WorkerJobsFilter) (rows []api.JobRow, created []time.Time, total int, err error) {
 	page, err := s.db.QueryWorkerJobs(f)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	now := s.now()
-	rows := make([]api.JobRow, 0, len(page.Records))
+	rows = make([]api.JobRow, 0, len(page.Records))
 	for _, rec := range page.Records {
 		rows = append(rows, api.RowFromInfo(rec.Info, rec.Spec, rec.WorkerID, now))
+		created = append(created, rec.Info.GetCreated().AsTime())
 	}
-	return rows, page.Total, nil
+	return rows, created, page.Total, nil
 }
 
 // ResolveWorkerID maps a worker id or unambiguous name to its id.

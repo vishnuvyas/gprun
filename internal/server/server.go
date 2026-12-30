@@ -186,6 +186,24 @@ func (s *Server) GRPCOptions() []grpc.ServerOption {
 	return opts
 }
 
+// Tokens returns every configured token with its roles, the view token included (it grants nothing
+// on the gRPC services: GRPCOptions leaves it out). Empty with AllowNoAuth.
+func (s *Server) Tokens() rpcauth.Tokens {
+	toks := rpcauth.Tokens{}
+	if s.cfg.AllowNoAuth {
+		return toks
+	}
+	toks[s.cfg.WorkerToken] |= rpcauth.RoleWorker
+	toks[s.cfg.SubmitToken] |= rpcauth.RoleSubmit
+	if s.cfg.ViewToken != "" {
+		toks[s.cfg.ViewToken] |= rpcauth.RoleView
+	}
+	return toks
+}
+
+// NoAuth reports whether the server runs without tokens (Config.AllowNoAuth).
+func (s *Server) NoAuth() bool { return s.cfg.AllowNoAuth }
+
 // Serve serves on lis until ctx is done, then stops gracefully (hard stop after a short timeout).
 func (s *Server) Serve(ctx context.Context, lis net.Listener) error {
 	gs := grpc.NewServer(s.GRPCOptions()...)

@@ -66,6 +66,15 @@ without saying so in the commit message and the final report.
     address (DNS rebinding) and requests with `Sec-Fetch-Site: cross-site`.
   * Live streams end when the session expires (`event: end`, reason `session expired`).
 
+## 3.1 Session handling in the UI (integration)
+
+* On start the UI calls `GET /api/v1/session` BEFORE any other API call: if `auth_required && !authenticated` it goes to `#/login` without
+  further requests (no 401 console noise) and live updates stay OFF; otherwise it starts them and shows "Log out" when `auth_required`.
+* A 401 from any API call, or an SSE error followed by a session check that says "not authenticated" (EventSource cannot see the
+  status), stops live updates and sends the user to `#/login`. A server restart looks exactly like this (the signing key is per process).
+* The stream's `event: resync` makes every view refetch what it shows; `event: end` closes the stream and the client reconnects after 3 s
+  (which finds out whether the session is still valid). While the server is unreachable a banner ("SERVER UNREACHABLE ...") says so in words.
+
 ## 4. API (JSON, `/api/v1`, UTF-8; times are RFC 3339 UTC strings; durations are float seconds;
 sizes are integer bytes; ids are strings). Unknown fields must be ignored by clients; absent
 values are `null`. Errors: `{"error":{"code":"not_found","message":"..."}}` with the HTTP status.
@@ -129,6 +138,10 @@ cursor is only valid with the same `sort`/filters it came from. Error codes: `ba
   queue_wait_s,duration_s,worker:{id,name}|null,exit_code,reason,error,
   cpu_slots,gpu:bool,input_bytes,output_bytes,progress:null|0..1,eta:{remaining_s,start_in_s,basis,confidence}|null,
   checkpoints:int,migrations:int}`
+  Integration note on `eta`: `remaining_s` is clamped at 0 once a running job has run longer than its estimate (the estimator
+  has no better number); the UI says "past its estimate", never "0 ms left". `start_in_s` below 1 s is shown as "starts imminently
+  (estimate)": a queued job can have `start_in_s` 0 and still wait for slots held for a job ahead of it. `queue_reason` is authoritative;
+  it can be long and names the job holding the slots.
 * `GET /api/v1/jobs/{id}` -> `{job:JobRow, spec:{args,params,inputs:[{path,size,source}],limits,requirements},
   attempts:[{attempt,worker,started_at,ended_at,reason,resumed_from_checkpoint,exit_code}],
   metrics:{gpu_seconds,dispatches,bytes_uploaded,bytes_downloaded,peak_memory_bytes,...any known},
@@ -136,8 +149,9 @@ cursor is only valid with the same `sort`/filters it came from. Error codes: `ba
   As built: `spec.limits` is `{timeout_s,heartbeat_timeout_s,max_output_bytes,max_attempts,max_checkpoint_bytes}` (null =
   the package's or server's default), `spec.requirements` is `{gpu,cpu_slots,min_memory_bytes,min_cpu_cores,min_gpu_buffer_bytes,min_abi_version,worker,labels}`,
   `spec.inputs[].source` is `server` (a blob the server holds) or `shared` (a file on a shared file share; `shared` = `root:path`),
-  at most 1000 inputs are listed (`inputs_total` has the count). `attempts[].reason` is the attempt's end reason
-  (`migrated`, `worker_lost`, `succeeded`, ...), `resumed_from_checkpoint` the checkpoint seq it started from, `exit_code`
+  at most 1000 inputs are listed (`inputs_total` has the count). `attempts[].worker` is the worker NAME (a string, null if none) and `attempts[].worker_id` its id (integration: the UI had expected
+  an `{id,name}` object like `JobRow.worker`; the UI now accepts both, the server keeps the string + `worker_id`). `attempts[].reason` is the attempt's end reason
+  (`migrated`, `worker_lost`, `succeeded`, ...), `resumed_from_checkpoint` the checkpoint seq it started from (a number or null; 0 is a valid seq), `exit_code`
   only for the last attempt of a finished job. `events` is the lifecycle subset of the job's event stream (everything
   except guest output/log lines and heartbeats; `seq` is the 0-based line index, shared with `/log`): the first 100 and the last
   300, `events_truncated` says more exist, `events_total` counts all stored events. `metrics`: the four keys are always

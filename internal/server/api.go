@@ -10,7 +10,10 @@ import (
 
 // Config configures a Server. Zero values take the documented defaults.
 type Config struct {
-	DataDir string // required: blobs/, jobs/, state live here
+	DataDir string // required: the database (gpurun.db) or jobs/, and blobs/, live here
+
+	Store  string // "sqlite" (default) or "files" (deprecated)
+	DBPath string // SQLite file; default <DataDir>/gpurun.db
 
 	WorkerToken string // required unless AllowNoAuth
 	SubmitToken string // required unless AllowNoAuth

@@ -5,9 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -15,13 +14,13 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"gpurun/internal/blobs"
 	"gpurun/internal/pb"
 	"gpurun/internal/shares"
+	"gpurun/internal/store"
 )
 
 // Submission limits.
@@ -65,9 +64,9 @@ type job struct {
 	slots       *pb.SlotAssignment // what the job holds on its worker, as the worker reported it
 	cooldown    map[string]time.Time
 	roots       *shareRoots // lazily computed (see sharesFor)
-	log         *eventLog
+	priority    int32       // queue priority (higher first); starts as spec.priority, changed by SetPriority
+	events      uint64      // number of events stored for the job (== seq of the last one)
 	notify      chan struct{}
-	dir         string
 }
 
 func isTerminal(st pb.JobStatus) bool {
@@ -115,40 +114,27 @@ func (s *Server) removeQueue(j *job) {
 
 // ---- persistence ----
 
-type jobRecord struct {
-	Info        json.RawMessage `json:"info"`
-	WorkerID    string          `json:"worker_id,omitempty"`
-	Attempt     uint32          `json:"attempt"`
-	Offered     bool            `json:"offered,omitempty"`
-	Lost        int             `json:"lost,omitempty"`
-	MaxAttempts int             `json:"max_attempts"`
-	CancelReq   bool            `json:"cancel_requested,omitempty"`
-}
-
-func (s *Server) jobsDir() string { return filepath.Join(s.cfg.DataDir, "jobs") }
-
-func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
+// baseInfoLocked is the persisted/API view of a job without the per-request parts (queue
+// position and reason).
+func (s *Server) baseInfoLocked(j *job) *pb.JobInfo {
 	info := &pb.JobInfo{
-		JobId:         j.id,
-		Spec:          j.spec,
-		Status:        j.status,
-		WorkerName:    j.workerName,
-		Created:       timestamppb.New(j.created),
-		ExitCode:      j.exitCode,
-		Reason:        j.reason,
-		Error:         j.errMsg,
-		Outputs:       j.outputs,
-		QueuePosition: qpos,
-		LastEventSeq:  j.log.count(),
+		JobId:        j.id,
+		Spec:         j.spec,
+		Status:       j.status,
+		WorkerName:   j.workerName,
+		Created:      timestamppb.New(j.created),
+		ExitCode:     j.exitCode,
+		Reason:       j.reason,
+		Error:        j.errMsg,
+		Outputs:      j.outputs,
+		LastEventSeq: j.events,
+		Priority:     j.priority,
 	}
 	if j.offered {
 		info.Attempts = j.attempt
 	}
 	if isActive(j.status) || isTerminal(j.status) {
 		info.Slots = j.slots
-	}
-	if j.status == pb.JobStatus_QUEUED {
-		info.QueueReason = s.queueReasonLocked(j)
 	}
 	if !j.started.IsZero() {
 		info.Started = timestamppb.New(j.started)
@@ -159,57 +145,32 @@ func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
 	return info
 }
 
-func (s *Server) persistLocked(j *job) {
-	if s.closed {
-		return
+func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
+	info := s.baseInfoLocked(j)
+	info.QueuePosition = qpos
+	if j.status == pb.JobStatus_QUEUED {
+		info.QueueReason = s.queueReasonLocked(j)
 	}
-	j.log.sync()
-	raw, err := protojson.Marshal(s.infoLocked(j, 0))
-	if err != nil {
-		s.log.Error("marshal job", "job", j.id, "err", err)
-		return
-	}
-	rec := jobRecord{Info: raw, WorkerID: j.workerID, Attempt: j.attempt, Offered: j.offered, Lost: j.lost,
-		MaxAttempts: j.maxAttempts, CancelReq: j.cancelReq}
-	b, err := json.Marshal(rec)
-	if err != nil {
-		s.log.Error("marshal job record", "job", j.id, "err", err)
-		return
-	}
-	if err := atomicWrite(filepath.Join(j.dir, "job.json"), b); err != nil {
-		s.log.Error("persist job", "job", j.id, "err", err)
-	}
+	return info
 }
 
-// atomicWrite writes path via temp file + fsync + rename + directory fsync.
-func atomicWrite(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
+// recordLocked is the store record of a job.
+func (s *Server) recordLocked(j *job) *store.JobRecord {
+	info := s.baseInfoLocked(j)
+	info.Spec = nil
+	return &store.JobRecord{Info: info, Spec: j.spec, WorkerID: j.workerID, Attempt: j.attempt, Offered: j.offered,
+		Lost: j.lost, MaxAttempts: j.maxAttempts, CancelReq: j.cancelReq}
+}
+
+// persistLocked writes the job's record (durably: it returns after the store committed it). The
+// error is logged; callers that must not lose the write (Submit) also look at it.
+func (s *Server) persistLocked(j *job) error {
+	if s.closed {
+		return nil
 	}
-	tmp := f.Name()
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
+	if err := s.db.PutJob(s.recordLocked(j)); err != nil {
+		s.log.Error("persist job", "job", j.id, "err", err)
 		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if d, err := os.Open(dir); err == nil {
-		d.Sync()
-		d.Close()
 	}
 	return nil
 }
@@ -231,10 +192,12 @@ func (s *Server) appendEventLocked(j *job, attempt uint32, js []byte) {
 	if s.closed {
 		return
 	}
-	if _, err := j.log.append(attempt, js); err != nil {
+	seq, err := s.db.AppendEvent(j.id, attempt, js)
+	if err != nil {
 		s.log.Error("append event", "job", j.id, "err", err)
 		return
 	}
+	j.events = seq
 	close(j.notify)
 	j.notify = make(chan struct{})
 }
@@ -253,7 +216,7 @@ func (s *Server) emitStateLocked(j *job, reason string, extra func(*stateEvent))
 }
 
 // setStatusLocked changes a job's status, emits the job_state event, persists, logs and wakes the scheduler.
-func (s *Server) setStatusLocked(j *job, st pb.JobStatus, reason string, extra func(*stateEvent)) {
+func (s *Server) setStatusLocked(j *job, st pb.JobStatus, reason string, extra func(*stateEvent)) error {
 	old := j.status
 	if old == pb.JobStatus_QUEUED && st != pb.JobStatus_QUEUED {
 		s.removeQueue(j)
@@ -268,13 +231,11 @@ func (s *Server) setStatusLocked(j *job, st pb.JobStatus, reason string, extra f
 		delete(s.orphans, j)
 	}
 	s.emitStateLocked(j, reason, extra)
-	s.persistLocked(j)
-	if isTerminal(st) {
-		j.log.closeWriters()
-	}
+	err := s.persistLocked(j)
 	s.log.Info("job state", "job", j.id, "from", old.String(), "to", st.String(), "worker", j.workerName,
 		"attempt", j.attempt, "reason", reason)
 	s.wake()
+	return err
 }
 
 // requeueLocked sends a job back to QUEUED. bump allocates a fresh attempt number (the previous
@@ -578,16 +539,18 @@ func (s *Server) submit(req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
 			break
 		}
 	}
-	dir := filepath.Join(s.jobsDir(), id)
-	lg, err := openEventLog(dir)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "create job: %v", err)
-	}
 	j := &job{id: id, spec: spec, created: now, attempt: 1, maxAttempts: int(spec.Limits.MaxAttempts),
-		log: lg, notify: make(chan struct{}), dir: dir}
+		priority: spec.Priority, notify: make(chan struct{})}
 	s.jobs[id] = j
 	s.order = append(s.order, j)
-	s.setStatusLocked(j, pb.JobStatus_QUEUED, "submitted", nil)
+	if err := s.setStatusLocked(j, pb.JobStatus_QUEUED, "submitted", nil); err != nil {
+		// Not durable: do not acknowledge a job that a crash would forget.
+		s.removeQueue(j)
+		delete(s.jobs, id)
+		s.order = s.order[:len(s.order)-1]
+		s.db.DeleteJobs([]string{id})
+		return nil, status.Errorf(codes.Internal, "store job: %v", err)
+	}
 	return &pb.SubmitResponse{JobId: id}, nil
 }
 
@@ -713,17 +676,18 @@ func (s *Server) watch(req *pb.WatchRequest, stream pb.Jobs_WatchServer) error {
 		s.mu.Lock()
 		ch := j.notify
 		terminal := isTerminal(j.status)
+		total := j.events
 		s.mu.Unlock()
 
-		last, err := j.log.read(after, func(seq uint64, attempt uint32, js []byte) error {
-			return stream.Send(&pb.JobEvent{JobId: j.id, Attempt: attempt, Seq: seq, Json: js})
+		last, err := s.db.ReadEvents(j.id, after, func(ev store.Event) error {
+			return stream.Send(&pb.JobEvent{JobId: j.id, Attempt: ev.Attempt, Seq: ev.Seq, Json: ev.JSON})
 		})
 		after = last
 		if err != nil {
 			if ctx.Err() != nil {
 				return status.FromContextError(ctx.Err()).Err()
 			}
-			if os.IsNotExist(err) {
+			if errors.Is(err, store.ErrNotFound) {
 				return status.Errorf(codes.NotFound, "job %q was deleted", j.id)
 			}
 			return status.Errorf(codes.Internal, "read events: %v", err)
@@ -731,7 +695,7 @@ func (s *Server) watch(req *pb.WatchRequest, stream pb.Jobs_WatchServer) error {
 		if !req.GetFollow() {
 			return nil
 		}
-		if terminal && after >= j.log.count() {
+		if terminal && after >= total {
 			return nil
 		}
 		select {

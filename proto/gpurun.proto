@@ -181,6 +181,10 @@ message JobSpec {
   JobLimits limits = 7;
   string submitter = 8;
   map<string, string> labels = 9;    // free-form, for listing
+  // Queue priority, higher runs first (default 0, may be negative). Among equal priorities the
+  // queue is FIFO by submit time. Changeable later with Jobs.SetPriority. (Field numbers 20+ are
+  // used for this feature so concurrent additions to the message do not collide.)
+  int32 priority = 20;
 }
 
 // Server-side job status.
@@ -232,6 +236,9 @@ message JobInfo {
   uint64 last_event_seq = 14;
   string queue_reason = 15;  // while QUEUED: why it is still waiting, when known (e.g. missing share, no free slots)
   SlotAssignment slots = 16;  // slots the job holds on its worker (set from OFFERED on)
+  // Current queue priority (JobSpec.priority at submit, then whatever Jobs.SetPriority set).
+  // spec.priority is the value at submit time only.
+  int32 priority = 40;
 }
 
 // ---------- Jobs service (submitters) ----------
@@ -247,6 +254,11 @@ service Jobs {
   // until the job reaches a terminal status, then ends. follow=false ends after the replay.
   rpc Watch(WatchRequest) returns (stream JobEvent);
   rpc Cancel(JobRef) returns (CancelResponse);
+  // SetPriority changes a job's priority. A QUEUED job is re-ordered at once. For a job that is
+  // running (or offered/staging/uploading) only the stored priority changes: it applies if the job
+  // is re-queued after a failure. FAILED_PRECONDITION for a finished job. Every change is recorded
+  // as a {"type":"priority_changed",...} event in the job's event stream.
+  rpc SetPriority(SetPriorityRequest) returns (SetPriorityResponse);
   rpc Workers(WorkersRequest) returns (WorkersResponse);
 }
 
@@ -265,6 +277,24 @@ message WatchRequest {
   bool follow = 3;
 }
 message CancelResponse { JobStatus status = 1; }  // status after the cancel request
+
+enum PriorityMode {
+  PRIORITY_SET = 0;     // priority = value
+  PRIORITY_ADD = 1;     // priority = current + value (value may be negative)
+  PRIORITY_TOP = 2;     // one above the highest priority among QUEUED jobs (value ignored)
+  PRIORITY_BOTTOM = 3;  // one below the lowest priority among QUEUED jobs (value ignored)
+}
+message SetPriorityRequest {
+  string job_id = 1;
+  PriorityMode mode = 2;
+  int32 value = 3;
+}
+message SetPriorityResponse {
+  int32 old_priority = 1;
+  int32 new_priority = 2;
+  JobStatus status = 3;
+  uint32 queue_position = 4;  // 1-based while QUEUED, else 0
+}
 message WorkersRequest {}
 message WorkerInfo {
   string worker_id = 1;

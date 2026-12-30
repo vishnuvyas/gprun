@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,17 +17,18 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/protobuf/encoding/protojson"
 
 	"gpurun/internal/blobs"
 	"gpurun/internal/pb"
 	"gpurun/internal/rpcauth"
+	"gpurun/internal/store"
 )
 
 const (
 	maxMsgSize     = 16 << 20
 	blobUnusedFor  = 7 * 24 * time.Hour
 	retentionEvery = 24 * time.Hour
+	retentionBatch = 500 // jobs deleted per store transaction
 )
 
 // Server is the gpurun coordination server.
@@ -37,6 +37,7 @@ type Server struct {
 	log *slog.Logger
 	now func() time.Time
 
+	db      store.Store // job records, event logs, blob use (internal/store)
 	store   blobs.Store
 	tstore  *trackStore
 	blobSvc *blobs.Service
@@ -62,7 +63,7 @@ type Server struct {
 
 	bmu       sync.Mutex
 	blobUse   map[string]time.Time
-	blobDirty bool
+	blobDirty map[string]struct{} // digests whose last-use time is not yet in the store
 }
 
 // New opens (and recovers) the state under cfg.DataDir and starts the scheduler and maintenance loops.
@@ -88,6 +89,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.DefaultMaxOutputBytes == 0 {
 		cfg.DefaultMaxOutputBytes = 4 << 30
 	}
+	if cfg.Store == "" {
+		cfg.Store = StoreFiles // the SQLite backend becomes the default in a later commit
+	}
 	if cfg.KeepWeeks < 0 {
 		cfg.KeepWeeks = 0
 	}
@@ -101,24 +105,32 @@ func New(cfg Config) (*Server, error) {
 		cfg: cfg, log: cfg.Logger, now: cfg.Now,
 		jobs: map[string]*job{}, workers: map[string]*worker{}, orphans: map[*job]struct{}{},
 		sessions: map[*session]struct{}{}, wakeCh: make(chan struct{}, 1), closingCh: make(chan struct{}),
-		blobUse: map[string]time.Time{},
+		blobUse: map[string]time.Time{}, blobDirty: map[string]struct{}{},
 	}
-	if err := os.MkdirAll(s.jobsDir(), 0o755); err != nil {
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "state"), 0o755); err != nil {
-		return nil, err
-	}
-	store, err := blobs.Open(filepath.Join(cfg.DataDir, "blobs"))
+	db, err := openStore(cfg, s.log)
 	if err != nil {
-		return nil, fmt.Errorf("server: open blob store: %w", err)
-	}
-	s.store = store
-	s.tstore = &trackStore{Store: store, s: s}
-	s.blobSvc = &blobs.Service{Store: s.tstore}
-	s.loadBlobUse()
-	if err := s.loadJobs(); err != nil {
 		return nil, err
+	}
+	s.db = db
+	fail := func(err error) (*Server, error) {
+		db.Close()
+		return nil, err
+	}
+	bs, err := blobs.Open(filepath.Join(cfg.DataDir, "blobs"))
+	if err != nil {
+		return fail(fmt.Errorf("server: open blob store: %w", err))
+	}
+	s.store = bs
+	s.tstore = &trackStore{Store: bs, s: s}
+	s.blobSvc = &blobs.Service{Store: s.tstore}
+	if err := s.loadBlobUse(); err != nil {
+		return fail(err)
+	}
+	if err := s.loadJobs(); err != nil {
+		return fail(err)
 	}
 	s.retain() // startup retention pass
 	s.wg.Add(2)
@@ -202,12 +214,13 @@ func (s *Server) Close() error {
 	s.shutdown()
 	s.wg.Wait()
 	s.mu.Lock()
-	for _, j := range s.jobs {
-		j.log.closeWriters()
-	}
 	s.closed = true
 	s.mu.Unlock()
-	return s.flushBlobUse()
+	err := s.flushBlobUse()
+	if cerr := s.db.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 func (s *Server) tickInterval() time.Duration {
@@ -286,39 +299,18 @@ func (s *Server) tick() {
 // ---- recovery ----
 
 func (s *Server) loadJobs() error {
-	ents, err := os.ReadDir(s.jobsDir())
+	recs, err := s.db.LoadJobs()
 	if err != nil {
-		return err
+		return fmt.Errorf("server: load jobs: %w", err)
 	}
 	var loaded []*job
-	for _, e := range ents {
-		if !e.IsDir() {
-			continue
-		}
-		dir := filepath.Join(s.jobsDir(), e.Name())
-		raw, err := os.ReadFile(filepath.Join(dir, "job.json"))
-		if err != nil {
-			s.log.Warn("skipping job dir without job.json", "dir", dir, "err", err)
-			continue
-		}
-		var rec jobRecord
-		info := &pb.JobInfo{}
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			s.log.Warn("skipping corrupt job record", "dir", dir, "err", err)
-			continue
-		}
-		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(rec.Info, info); err != nil || info.Spec == nil {
-			s.log.Warn("skipping corrupt job info", "dir", dir, "err", err)
-			continue
-		}
-		lg, err := openEventLog(dir)
-		if err != nil {
-			return fmt.Errorf("server: open event log for %s: %w", e.Name(), err)
-		}
-		j := &job{id: info.JobId, spec: info.Spec, status: info.Status, workerID: rec.WorkerID, workerName: info.WorkerName,
+	for _, rec := range recs {
+		info := rec.Info
+		j := &job{id: info.JobId, spec: rec.Spec, status: info.Status, workerID: rec.WorkerID, workerName: info.WorkerName,
 			attempt: rec.Attempt, offered: rec.Offered, lost: rec.Lost, maxAttempts: rec.MaxAttempts,
 			exitCode: info.ExitCode, reason: info.Reason, errMsg: info.Error, outputs: info.Outputs,
-			cancelReq: rec.CancelReq, slots: info.Slots, log: lg, notify: make(chan struct{}), dir: dir}
+			cancelReq: rec.CancelReq, slots: info.Slots, priority: info.Priority, events: rec.Events,
+			notify: make(chan struct{})}
 		if info.Created != nil {
 			j.created = info.Created.AsTime()
 		}
@@ -377,7 +369,7 @@ type trackStore struct {
 func (t *trackStore) touch(d string) {
 	t.s.bmu.Lock()
 	t.s.blobUse[d] = t.s.now()
-	t.s.blobDirty = true
+	t.s.blobDirty[d] = struct{}{}
 	t.s.bmu.Unlock()
 }
 
@@ -421,18 +413,13 @@ func (t *trackStore) NewWriter(d string, size int64) (blobs.Writer, error) {
 	return w, err
 }
 
-func (s *Server) blobUsePath() string { return filepath.Join(s.cfg.DataDir, "state", "bloblast.json") }
-
-func (s *Server) loadBlobUse() {
+func (s *Server) loadBlobUse() error {
 	now := s.now()
-	if b, err := os.ReadFile(s.blobUsePath()); err == nil {
-		m := map[string]int64{}
-		if json.Unmarshal(b, &m) == nil {
-			for d, ns := range m {
-				s.blobUse[d] = time.Unix(0, ns)
-			}
-		}
+	m, err := s.db.LoadBlobUse()
+	if err != nil {
+		return fmt.Errorf("server: load blob use: %w", err)
 	}
+	s.blobUse = m
 	// Best effort: pick up blobs on disk we have never heard of (first seen = now).
 	filepath.WalkDir(filepath.Join(s.cfg.DataDir, "blobs"), func(p string, e os.DirEntry, err error) error {
 		if err != nil || e.IsDir() {
@@ -446,27 +433,38 @@ func (s *Server) loadBlobUse() {
 		if blobs.ValidDigest(d) {
 			if _, ok := s.blobUse[d]; !ok {
 				s.blobUse[d] = now
-				s.blobDirty = true
+				s.blobDirty[d] = struct{}{}
 			}
 		}
 		return nil
 	})
+	return nil
 }
 
+// flushBlobUse writes the last-use times that changed since the previous flush.
 func (s *Server) flushBlobUse() error {
 	s.bmu.Lock()
-	if !s.blobDirty {
+	if len(s.blobDirty) == 0 {
 		s.bmu.Unlock()
 		return nil
 	}
-	m := make(map[string]int64, len(s.blobUse))
-	for d, t := range s.blobUse {
-		m[d] = t.UnixNano()
+	m := make(map[string]time.Time, len(s.blobDirty))
+	for d := range s.blobDirty {
+		if t, ok := s.blobUse[d]; ok {
+			m[d] = t
+		}
 	}
-	s.blobDirty = false
+	s.blobDirty = map[string]struct{}{}
 	s.bmu.Unlock()
-	b, _ := json.Marshal(m)
-	return atomicWrite(s.blobUsePath(), b)
+	if err := s.db.TouchBlobs(m); err != nil {
+		s.bmu.Lock()
+		for d := range m {
+			s.blobDirty[d] = struct{}{}
+		}
+		s.bmu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // ---- retention ----
@@ -479,35 +477,42 @@ func (s *Server) retain() {
 	s.lastRetention = now
 	s.retainMu.Unlock()
 
-	s.mu.Lock()
 	if s.cfg.KeepWeeks > 0 {
 		cutoff := now.Add(-time.Duration(s.cfg.KeepWeeks) * 7 * 24 * time.Hour)
-		kept := s.order[:0:0]
-		for _, j := range s.order {
-			if isTerminal(j.status) && !j.finished.IsZero() && j.finished.Before(cutoff) {
-				j.log.closeWriters()
-				if err := os.RemoveAll(j.dir); err != nil {
-					s.log.Error("retention: remove job", "job", j.id, "err", err)
-				}
-				delete(s.jobs, j.id)
-				s.log.Info("retention: deleted job", "job", j.id, "finished", j.finished)
-				continue
+		// Finished jobs never change again, so the store can delete them without holding s.mu
+		// (the scheduler keeps running); the in-memory table is trimmed afterwards.
+		gone, err := s.db.PruneFinished(cutoff, retentionBatch)
+		if err != nil {
+			s.log.Error("retention: prune finished jobs", "err", err)
+		}
+		if len(gone) > 0 {
+			drop := make(map[string]bool, len(gone))
+			for _, id := range gone {
+				drop[id] = true
 			}
-			kept = append(kept, j)
+			s.mu.Lock()
+			kept := s.order[:0:0]
+			for _, j := range s.order {
+				if drop[j.id] {
+					delete(s.jobs, j.id)
+					continue
+				}
+				kept = append(kept, j)
+			}
+			s.order = kept
+			s.mu.Unlock()
+			s.log.Info("retention: deleted jobs", "count", len(gone))
 		}
-		s.order = kept
 	}
-	ref := map[string]bool{}
-	for _, j := range s.jobs {
-		ref[j.spec.GetPackage().GetDigest()] = true
-		for _, in := range j.spec.Inputs {
-			ref[in.Blob.GetDigest()] = true
-		}
-		for _, o := range j.outputs {
-			ref[o.Blob.GetDigest()] = true
-		}
+	refs, err := s.db.ReferencedDigests()
+	if err != nil {
+		s.log.Error("retention: list referenced blobs; skipping blob gc", "err", err)
+		return
 	}
-	s.mu.Unlock()
+	ref := make(map[string]bool, len(refs))
+	for _, d := range refs {
+		ref[d] = true
+	}
 
 	var stale []string
 	s.bmu.Lock()
@@ -517,6 +522,7 @@ func (s *Server) retain() {
 		}
 	}
 	s.bmu.Unlock()
+	var removed []string
 	for _, d := range stale {
 		// Re-check under the use lock so a concurrent touch wins.
 		s.bmu.Lock()
@@ -526,13 +532,19 @@ func (s *Server) retain() {
 			continue
 		}
 		delete(s.blobUse, d)
-		s.blobDirty = true
+		delete(s.blobDirty, d)
 		s.bmu.Unlock()
+		removed = append(removed, d)
 		if err := s.store.Remove(d); err != nil && !errors.Is(err, blobs.ErrNotFound) {
 			s.log.Error("blob gc", "digest", d, "err", err)
 			continue
 		}
 		s.log.Info("blob gc: removed", "digest", d)
+	}
+	if len(removed) > 0 {
+		if err := s.db.ForgetBlobs(removed); err != nil {
+			s.log.Error("blob gc: forget", "err", err)
+		}
 	}
 	s.flushBlobUse()
 }

@@ -85,7 +85,7 @@ export function createJobsTable({ root, path, caption, columns, prefix = "", def
   wrap.append(table);
   const pagerTop = h("div", { class: "pager" });
   const pager = h("div", { class: "pager" });
-  const section = h("div", { class: "table-section", "data-live-region": "table" }, filterForm, statusP, wrap, pager);
+  const section = h("div", { class: "table-section", "data-live-region": "table" }, filterForm, statusP, pagerTop, wrap, pager);
   root.append(section);
 
   const unsub = [];
@@ -198,17 +198,19 @@ export function createJobsTable({ root, path, caption, columns, prefix = "", def
   }
 
   function renderPager() {
-    clear(pager);
     const page = S.chain.length + 1;
     const total = data?.total;
     const pages = total != null ? Math.max(1, Math.ceil(total / S.size)) : null;
-    const prev = h("button", { type: "button", disabled: S.chain.length === 0 }, "Previous page");
-    const first = h("button", { type: "button", disabled: S.chain.length === 0 }, "First page");
-    const next = h("button", { type: "button", disabled: !data?.next_cursor }, "Next page");
-    prev.addEventListener("click", () => go(S.chain.slice(0, -1)));
-    first.addEventListener("click", () => go([]));
-    next.addEventListener("click", () => go(S.chain.concat(data.next_cursor)));
-    pager.append(first, prev, h("span", { class: "table-status", "aria-hidden": "true" }, `Page ${page}${pages ? " of " + pages : ""}`), next);
+    for (const box of [pagerTop, pager]) {
+      clear(box);
+      const prev = h("button", { type: "button", disabled: S.chain.length === 0 }, "Previous page");
+      const first = h("button", { type: "button", disabled: S.chain.length === 0 }, "First page");
+      const next = h("button", { type: "button", disabled: !data?.next_cursor }, "Next page");
+      prev.addEventListener("click", () => go(S.chain.slice(0, -1)));
+      first.addEventListener("click", () => go([]));
+      next.addEventListener("click", () => go(S.chain.concat(data.next_cursor)));
+      box.append(first, prev, h("span", { class: "page-label", "aria-hidden": "true" }, `Page ${page}${pages ? " of " + pages : ""}`), next);
+    }
   }
   function go(chain) {
     S.chain = chain; writeState(true);

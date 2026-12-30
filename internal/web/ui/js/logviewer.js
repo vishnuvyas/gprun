@@ -13,16 +13,20 @@ const pref = (k, d) => { try { const v = localStorage.getItem("gpurun.log." + k)
 const setPref = (k, v) => { try { localStorage.setItem("gpurun.log." + k, v ? "1" : "0"); } catch { /* ignore */ } };
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-class Heights { // Fenwick tree of row heights (wrap mode)
-  constructor(n, d) { this.d = d; this.resize(n); }
+class Heights { // Fenwick tree of row heights (wrap mode); unmeasured rows use an adaptive default estimate
+  constructor(n, d) { this.d = d; this.n = 0; this.hs = new Float64Array(0); this.meas = new Uint8Array(0); this.resize(n); }
   resize(n, keep = true) {
-    const old = keep ? this.hs : null;
-    this.n = n; this.hs = new Float64Array(n).fill(this.d);
-    if (old) this.hs.set(old.subarray(0, Math.min(old.length, n)));
-    this.fw = new Float64Array(n + 1);
+    const oh = keep ? this.hs : null, om = keep ? this.meas : null;
+    this.n = n; this.hs = new Float64Array(n).fill(this.d); this.meas = new Uint8Array(n);
+    if (oh) { const m = Math.min(oh.length, n); this.hs.set(oh.subarray(0, m)); this.meas.set(om.subarray(0, m)); }
+    this.rebuild();
+  }
+  rebuild() {
+    const n = this.n; this.fw = new Float64Array(n + 1);
     for (let i = 0; i < n; i++) { this.fw[i + 1] += this.hs[i]; const j = (i + 1) + ((i + 1) & -(i + 1)); if (j <= n) this.fw[j] += this.fw[i + 1]; }
   }
-  set(i, v) { const dlt = v - this.hs[i]; if (!dlt) return false; this.hs[i] = v; for (let j = i + 1; j <= this.n; j += j & -j) this.fw[j] += dlt; return true; }
+  setDefault(d) { this.d = d; for (let i = 0; i < this.n; i++) if (!this.meas[i]) this.hs[i] = d; this.rebuild(); }
+  set(i, v) { this.meas[i] = 1; const dlt = v - this.hs[i]; if (!dlt) return false; this.hs[i] = v; for (let j = i + 1; j <= this.n; j += j & -j) this.fw[j] += dlt; return true; }
   prefix(i) { let s = 0; for (let j = i; j > 0; j -= j & -j) s += this.fw[j]; return s; }
   total() { return this.prefix(this.n); }
   find(y) { // index of the row containing offset y
@@ -40,7 +44,7 @@ export function createLogViewer(opts) {
     view: null, wrap: pref("wrap", narrow), ts: pref("ts", !narrow), follow: Boolean(opts.follow), live: Boolean(opts.live),
     q: "", cs: false, rx: false, streams: { stdout: true, stderr: true, log: true, event: true }, only: false, ctx: 2,
     matches: [], matchSet: new Set(), cur: -1, searching: false, err: "", gen: 0, matcher: null,
-    pending: [], holdSearch: false, holdSel: false, ver: 0, rh: 20, expectTop: 0, newBelow: 0, es: null, destroyed: false, lastKey: "",
+    pending: [], holdSearch: false, holdSel: false, ver: 0, rh: 20, estH: 0, expectTop: 0, newBelow: 0, es: null, destroyed: false, lastKey: "",
   };
   let hi = null;
 
@@ -93,7 +97,7 @@ export function createLogViewer(opts) {
     S.cache.set(l.seq, rec);
     return rec;
   }
-  function resetHeights() { hi = S.wrap ? new Heights(viewLen(), S.rh) : null; }
+  function resetHeights() { hi = S.wrap ? new Heights(viewLen(), S.estH || S.rh) : null; }
   const allStreams = () => STREAMS.every((s) => S.streams[s]);
   const activeStreams = () => STREAMS.filter((s) => S.streams[s]);
   function lineMatches(rec) { const m = S.matcher; if (!m) return true; m.lastIndex = 0; return m.test(rec.text); }
@@ -201,7 +205,7 @@ export function createLogViewer(opts) {
   }
   function updateUI() {
     let t = "";
-    if (S.err) t = `Invalid regular expression: ${S.err}`;
+    if (S.err) t = `Invalid regular expression: ${S.err.replace(/^Invalid regular expression:\s*/, "")}`;
     else if (!S.q) t = "";
     else if (S.searching) t = "Searching…";
     else if (!S.matches.length) t = "No matches";
@@ -223,7 +227,9 @@ export function createLogViewer(opts) {
     S.cur = k;
     const idx = viewIndexOf(S.matches[k]);
     if (idx >= 0) { if (S.follow) setFollow(false, false); scrollToIndex(idx); }
-    S.ver++; render(); updateUI();
+    S.ver++; render();
+    if (S.wrap && idx >= 0) { scrollToIndex(idx); S.ver++; render(); scrollToIndex(idx); S.ver++; render(); }
+    updateUI();
     if (doAnnounce) announce(`Match ${k + 1} of ${S.matches.length}, line ${S.matches[k] + 1}`);
   }
   prevBtn.addEventListener("click", () => gotoMatch(S.cur - 1));
@@ -250,12 +256,18 @@ export function createLogViewer(opts) {
   }
   let raf = 0;
   const schedule = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); };
+  let settle = 0;
   scroller.addEventListener("scroll", () => {
     const user = Math.abs(scroller.scrollTop - S.expectTop) > 1;
     if (user && S.live) {
-      const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < S.rh * 2;
-      if (S.follow && !atBottom) setFollow(false, false);
-      else if (!S.follow && atBottom) { S.follow = true; followBtn.setAttribute("aria-pressed", "true"); S.newBelow = 0; updateStatus(); }
+      // Decide once the (possibly animated) user scroll has settled; tolerate lines that arrived during the animation.
+      clearTimeout(settle);
+      settle = setTimeout(() => {
+        const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < S.rh * 6;
+        if (S.follow && !atBottom) setFollow(false, false);
+        else if (!S.follow && atBottom) setFollow(true, false);
+      }, 120);
+      if (S.follow && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight > S.rh * 6) setFollow(false, false);
     }
     S.expectTop = scroller.scrollTop;
     schedule();
@@ -321,11 +333,16 @@ export function createLogViewer(opts) {
     rowsEl.style.transform = `translateY(${top}px)`;
     if (S.wrap && hi) { // measure and correct heights; keep what the user is looking at in place
       let delta = 0, changed = false; const topIdx = hi.find(st);
-      const kids = rowsEl.children;
+      const kids = rowsEl.children; let sum = 0;
+      const preTop = hi.prefix(topIdx);
       for (let k = 0; k < kids.length; k++) {
-        const i = first + k, hh = kids[k].offsetHeight; const before = hi.hs[i];
+        const i = first + k, hh = kids[k].offsetHeight; const before = hi.hs[i]; sum += hh;
         if (Math.abs(hh - before) > 0.5 && hi.set(i, hh)) { changed = true; if (i < topIdx) delta += hh - before; }
+        else hi.meas[i] = 1;
       }
+      const avg = kids.length ? sum / kids.length : 0;
+      if (avg && Math.abs(avg - hi.d) > 2) { S.estH = avg; hi.setDefault(avg); changed = true; }
+      delta = hi.prefix(topIdx) - preTop;
       if (changed) {
         spacer.style.height = `${hi.total()}px`;
         if (delta) { scroller.scrollTop = st + delta; S.expectTop = scroller.scrollTop; }

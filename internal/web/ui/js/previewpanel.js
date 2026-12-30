@@ -48,7 +48,11 @@ export function mountPreview(container, job, previewInfo) {
     else if (hadFocus === stopBtn && stopBtn.disabled && !playBtn.disabled) playBtn.focus();
     else if ((hadFocus === stopBtn || hadFocus === playBtn) && playBtn.disabled && stopBtn.disabled) { stateEl.setAttribute("tabindex", "-1"); stateEl.focus(); }
     if (s === "running" && prev !== "running") { started = started || Date.now(); clearInterval(timer); timer = setInterval(tick, 500); }
-    if (["stopped", "finished", "failed"].includes(s)) { clearInterval(timer); tick(); }
+    if (["stopped", "finished", "failed"].includes(s)) {
+      clearInterval(timer); tick();
+      const a = document.activeElement;
+      if (!playBtn.disabled && (a === stateEl || a === document.body || a === stopBtn)) playBtn.focus();
+    }
     if (s !== prev) announce(`Preview ${LABEL[s] || s}${text ? ": " + text : ""}`);
   }
   const tick = () => { if (started) elapsed.textContent = clock((Date.now() - started) / 1000); };

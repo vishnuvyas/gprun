@@ -1,0 +1,2 @@
+No third-party code is vendored in the shipped bundle (WEB.md section 2).
+Test-only tools (playwright-core, axe-core) are installed in a scratch directory outside the repo; see test/README.md.

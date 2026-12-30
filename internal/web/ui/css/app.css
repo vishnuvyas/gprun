@@ -141,7 +141,7 @@ tr[data-status="succeeded"] > :first-child { border-inline-start-width: 4px; }
 .card:focus-within { outline: 3px solid var(--focus); outline-offset: 2px; }
 .card .badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0 0 0.5rem; position: relative; }
 .card .reasons { margin: 0.25rem 0 0.5rem; padding-inline-start: 1.25rem; font-size: 0.9rem; }
-.card dl, dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 0.15rem 0.75rem; margin: 0.5rem 0; font-size: 0.9rem; }
+.card dl, dl.kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.15rem 0.75rem; margin: 0.5rem 0; font-size: 0.9rem; }
 .card dt, dl.kv dt { color: var(--fg-muted); font-weight: 600; }
 .card dd, dl.kv dd { margin: 0; }
 dl.kv { font-size: 1rem; }
@@ -383,4 +383,16 @@ details.hdr-more > summary { display: inline-flex; }
   .log-row .ln { width: auto; min-width: calc(var(--ln-digits) * 1ch + 1ch); }
   .log-row .stream { width: auto; padding-inline-end: 1ch; }
   .log-row .lvl { width: auto; padding-inline-end: 1ch; }
+}
+
+dd, code, .panel, .card { overflow-wrap: anywhere; min-width: 0; }
+.grid-2 > *, .cards > * { min-width: 0; }
+
+.brand { display: inline-flex; align-items: center; min-height: 2.75rem; }
+@media (max-width: 40rem) { .header-inner { padding-block: 0.1rem; } .site-nav a { min-height: 2.75rem; } }
+
+button.link-like { min-height: 2.75rem; padding: 0.1rem 0.5rem; }
+@media (max-width: 40rem) {
+  .stack td a, .current-jobs a, .card .badges a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  .current-jobs li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.5rem; }
 }

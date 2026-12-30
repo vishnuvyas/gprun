@@ -29,5 +29,17 @@ for (const theme of ["light", "dark", "hc"]) {
   const res = await p.evaluate(async () => (await axe.run(document)).violations.filter((x) => ["serious", "critical"].includes(x.impact)).map((x) => x.id));
   summary.push(`help dialog serious/critical=${res.length}`); bad += res.length; await ctx.close();
 }
+// empty / error states (real server only: UI_EMPTY_BASE = a fresh server, UI_EMPTY_TOKEN its view token)
+if (process.env.UI_EMPTY_BASE) {
+  for (const [name, hash, route] of [["empty-dashboard", "#/"], ["empty-queue", "#/jobs"], ["error-500", "#/", true], ["not-found-job", "#/jobs/nope", false]]) for (const theme of ["light", "dark", "hc"]) {
+    const base = name.startsWith("empty") ? process.env.UI_EMPTY_BASE : BASE;
+    const ctx = await b.newContext({ viewport: { width: 1280, height: 900 } }); const p = await ctx.newPage();
+    if (name.startsWith("empty")) { await ctx.request.post(`${base}/login`, { data: { token: process.env.UI_EMPTY_TOKEN } }); }
+    if (route) await p.route("**/api/v1/{summary,workers,jobs,jobs?*}", (r) => r.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: { code: "internal", message: "internal error" } }) }));
+    await p.goto(`${base}/${hash}`); await p.waitForSelector("main h1"); await sleep(1500); await setTheme(p, theme); await p.click("#pause-live"); await sleep(300); await p.evaluate(src);
+    const res = await p.evaluate(async () => (await axe.run(document, { runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"] } })).violations.filter((x) => ["serious", "critical"].includes(x.impact)).map((x) => x.id + " " + x.nodes[0].target.join(" ")));
+    summary.push(`${theme.padEnd(5)} ${name.padEnd(16)} serious/critical=${res.length} ${res.join("; ")}`); bad += res.length; total++; await ctx.close();
+  }
+}
 console.log(summary.join("\n")); console.log(bad ? `FAIL: ${bad} serious/critical violations` : `axe: ${total} view/theme combinations, zero serious/critical violations`);
 await b.close(); process.exit(bad ? 1 : 0);

@@ -1,0 +1,1 @@
+{"name":"logspam-with-a-deliberately-long-package-name-to-test-wrapping","version":"1.2.3","entry":"main.wasm","args":[],"limits":{"max_memory_pages":4096,"timeout_seconds":900}}

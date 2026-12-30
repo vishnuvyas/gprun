@@ -1,6 +1,8 @@
 # Dashboard UI tests (stream B)
 
-Everything here runs against the FIXTURE server (`fixtures/main.go`), not the real `gpurun serve`.
+Everything here runs against the FIXTURE server (`fixtures/main.go`) by default. With `UI_BASE=http://127.0.0.1:PORT UI_TOKEN=<view token>` the same scripts
+run against a REAL `gpurun serve` (see `internal/web/INTEGRATION.md`, `scripts/demo-dashboard.sh`); extra real-server scripts: `preview-real.mjs`,
+`flows-real.mjs`, `ops-real.mjs`, `tabs-real.mjs`, `states-real.mjs`. Real-data screenshots live in `screens/real/` (`contact-sheet-mobile.png` there).
 
 ## Setup (once)
 

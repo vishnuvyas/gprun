@@ -2,25 +2,26 @@
 // under Chrome's emulated achromatopsia (CDP Emulation.setEmulatedVisionDeficiency), plus dark and high-contrast themes
 // and a plain CSS grayscale(1) filter run. Usage: node test/screens.mjs [desktop|mobile|all]
 import fs from "node:fs"; import path from "node:path"; import { spawnSync } from "node:child_process";
-import { launch, pw, BASE, here, sleep, setTheme } from "./lib.mjs";
+import { launch, pw, BASE, here, sleep, setTheme, IDS } from "./lib.mjs";
 const which = process.argv[2] || "all";
-const OUT = path.join(here, "screens"), MOUT = path.join(OUT, "mobile");
+const SUB = process.env.SCREENS_SUBDIR || ""; // e.g. "real": screens/real/ and screens/real/mobile/
+const OUT = path.join(here, "screens", SUB), MOUT = path.join(OUT, "mobile");
 fs.mkdirSync(MOUT, { recursive: true });
 const scrollTo = (sel) => `(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (e) e.scrollIntoView({ block: "start" }); })()`;
 const byText = (tag, text) => `(() => { const e = [...document.querySelectorAll(${JSON.stringify(tag)})].find((x) => x.textContent.trim() === ${JSON.stringify(text)}); if (e) e.scrollIntoView({ block: "start" }); })()`;
 const play = async (p, state) => { await p.click("#preview-play"); await p.waitForFunction((s) => document.querySelector("#preview-state")?.textContent === s, state, { timeout: 15000 }); if (state === "RUNNING") await sleep(2200); };
-const searchLog = async (p) => { await p.fill(".log-search", "needle"); await p.waitForFunction(() => /Match 1 of/.test(document.querySelector(".log-count")?.textContent || ""), null, { timeout: 20000 }); await sleep(600); };
+const searchLog = async (p) => { await p.fill(".log-search", IDS.logTerm === "heartbeat" ? "needle" : IDS.logTerm); await p.waitForFunction(() => /Match 1 of/.test(document.querySelector(".log-count")?.textContent || ""), null, { timeout: 20000 }); await sleep(600); };
 const VIEWS = (mobile) => [
   { id: "01", name: "dashboard-top", hash: "#/" },
   { id: "02", name: "dashboard-workers", hash: "#/", scroll: scrollTo("#workers-h") },
   { id: "03", name: "dashboard-queue", hash: "#/", scroll: scrollTo("#queue-h") },
-  { id: "04", name: "worker-history", hash: "#/workers/w-7f3a1c", scroll: mobile ? scrollTo("#history-h") : scrollTo("#history-h") },
-  { id: "05", name: "queue-page2", hash: "#/jobs?size=25&c=bzoyNQ", scroll: scrollTo("main h1") },
-  { id: "06", name: "job-metrics", hash: "#/jobs/job-xss0000", scroll: byText("h2", "Metrics") },
-  { id: "07", name: "log-search", hash: "#/jobs/job-biglog0", before: searchLog, scroll: scrollTo(mobile ? ".log-status" : ".log-viewer") },
-  { id: "08", name: "preview-idle", hash: "#/jobs/job-xss0000", scroll: scrollTo("#preview-h") },
-  { id: "09", name: "preview-running", hash: "#/jobs/job-xss0000", before: (p) => play(p, "RUNNING"), scroll: scrollTo("#preview-h") },
-  { id: "10", name: "preview-failed", hash: "?stub=fail#/jobs/job-xss0000", before: (p) => play(p, "FAILED"), scroll: scrollTo("#preview-h") },
+  { id: "04", name: "worker-history", hash: `#/workers/${IDS.worker}`, scroll: mobile ? scrollTo("#history-h") : scrollTo("#history-h") },
+  { id: "05", name: "queue-page2", hash: "#/jobs?size=25", before: async (p) => { await p.locator("button:has-text('Next page')").first().click(); await sleep(1200); }, scroll: scrollTo("main h1") },
+  { id: "06", name: "job-metrics", hash: `#/jobs/${IDS.xss}`, scroll: byText("h2", "Metrics") },
+  { id: "07", name: "log-search", hash: `#/jobs/${IDS.biglog}`, before: searchLog, scroll: scrollTo(mobile ? ".log-status" : ".log-viewer") },
+  { id: "08", name: "preview-idle", hash: `#/jobs/${IDS.previewOk}`, scroll: scrollTo("#preview-h") },
+  { id: "09", name: "preview-running", hash: `#/jobs/${IDS.previewOk}`, before: (p) => play(p, "RUNNING"), scroll: scrollTo("#preview-h") },
+  { id: "10", name: "preview-failed", hash: `${IDS.stub ? "?stub=fail" : ""}#/jobs/${IDS.previewFail}`, before: (p) => play(p, "FAILED"), scroll: scrollTo("#preview-h") },
   { id: "11", name: "login", hash: "#/login" },
 ];
 async function shoot(ctx, v, label, themes, outDir, { achro = true, gray = false } = {}) {

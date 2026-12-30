@@ -1,7 +1,7 @@
 // Keyboard-only walkthrough (only page.keyboard is used to move/activate; no mouse, no direct DOM clicks):
 // skip link -> worker -> its job history -> a job -> log search (next/previous match) -> preview play/stop (stub)
 // -> queue -> page 2 -> a job. Prints the focus trail. Exit 1 on any failed expectation.
-import { launch, BASE, watchConsole, sleep } from "./lib.mjs";
+import { launch, BASE, watchConsole, sleep, IDS } from "./lib.mjs";
 const b = await launch(); const ctx = await b.newContext({ viewport: { width: 1280, height: 900 } }); const p = await ctx.newPage();
 const logs = []; watchConsole(p, logs);
 let fail = 0; const trail = [];
@@ -24,8 +24,8 @@ try {
   await p.keyboard.press("Enter"); await sleep(300);
   await expect(() => p.evaluate(() => document.activeElement?.closest("#workers") !== null), "Skip to workers moved focus into the workers section");
   // 2. open worker gpu-box-01
-  await tabTo(`(a) => a.tagName === "A" && a.textContent.trim() === "gpu-box-01"`, "worker link gpu-box-01");
-  await p.keyboard.press("Enter"); await p.waitForFunction(() => document.title.startsWith("Worker gpu-box-01")); await sleep(1200);
+  await tabTo(`(a) => a.tagName === "A" && a.textContent.trim() === ${JSON.stringify(IDS.workerName)}`, `worker link ${IDS.workerName}`);
+  await p.keyboard.press("Enter"); await p.waitForFunction((n) => document.title.startsWith("Worker " + n), IDS.workerName); await sleep(1200);
   await expect(() => p.evaluate(() => document.activeElement?.id === "page-title"), "worker page: focus moved to the heading");
   await expect(() => p.evaluate(() => document.querySelectorAll("#history tbody tr[data-id]").length > 10), "job history rows rendered");
   // 3. pagination inside the history (next page), then back to first and open a job
@@ -38,7 +38,7 @@ try {
   await p.keyboard.press("Enter"); await p.waitForFunction(() => document.title.startsWith("Job ")); await sleep(1500);
   // 4. log search with next/previous
   await tabTo(`(a) => a.classList && a.classList.contains("log-search")`, "log search field");
-  await p.keyboard.type("heartbeat"); await waitText(".log-count", /Match \d+ of \d+/);
+  await p.keyboard.type(IDS.keyTerm); await waitText(".log-count", /Match \d+ of \d+/);
   const cur = async () => { const m = (await p.textContent(".log-count")).match(/Match (\d+) of (\d+)/); return [Number(m[1]), Number(m[2])]; };
   const [n0, tot] = await cur(); const nx = (n) => (n % tot) + 1, pv = (n) => ((n - 2 + tot) % tot) + 1;
   const cnt1 = `Match ${n0} of ${tot}`;

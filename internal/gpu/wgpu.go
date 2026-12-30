@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cogentcore/webgpu/wgpu"
@@ -59,7 +60,8 @@ type wgpuDevice struct {
 	lastVerify  time.Time
 
 	lastErr string
-	dead    string // non-empty: the device failed an integrity check; every call returns ErrDevice
+	dead    string                 // non-empty: the device failed an integrity check; every call returns ErrDevice
+	deadMsg atomic.Pointer[string] // same as dead, readable from any goroutine (FailureReporter)
 	closed  bool
 }
 
@@ -232,6 +234,8 @@ func (d *wgpuDevice) guard() Errno {
 func (d *wgpuDevice) failDevice(format string, a ...any) Errno {
 	d.dead = "gpu device failed: " + fmt.Sprintf(format, a...)
 	d.lastErr = d.dead
+	msg := d.dead
+	d.deadMsg.Store(&msg)
 	return ErrDevice
 }
 
@@ -673,4 +677,12 @@ func (d *wgpuDevice) Close() {
 	if d.instance != nil {
 		d.instance.Release()
 	}
+}
+
+// Failed implements FailureReporter.
+func (d *wgpuDevice) Failed() (bool, string) {
+	if m := d.deadMsg.Load(); m != nil {
+		return true, *m
+	}
+	return false, ""
 }

@@ -39,6 +39,26 @@ func newAuthorizer(t Tokens) *authorizer {
 	return a
 }
 
+// Authorizer is the exported token checker the web dashboard shares with the gRPC interceptors.
+type Authorizer struct{ a *authorizer }
+
+// NewAuthorizer builds an Authorizer for the tokens.
+func NewAuthorizer(t Tokens) *Authorizer { return &Authorizer{a: newAuthorizer(t)} }
+
+// Roles returns the union of the roles of every token equal to tok, in constant time (see
+// authorizer): 0 when tok is not a known token.
+func (z *Authorizer) Roles(tok string) Role { return z.a.roles(tok) }
+
+// BearerToken extracts the token of an "Authorization: Bearer <token>" header value.
+func BearerToken(header string) (string, bool) {
+	if len(header) > len(Scheme) && strings.EqualFold(header[:len(Scheme)], Scheme) {
+		if tok := strings.TrimSpace(header[len(Scheme):]); tok != "" {
+			return tok, true
+		}
+	}
+	return "", false
+}
+
 // roles returns the union of the roles of every entry matching tok.
 func (a *authorizer) roles(tok string) Role {
 	h := sha256.Sum256([]byte(tok))

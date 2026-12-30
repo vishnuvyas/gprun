@@ -46,6 +46,9 @@ type worker struct {
 	drainForce   bool
 	drainTimeout time.Duration
 	drainSkip    map[string]string // job id -> why it cannot be migrated (left to finish)
+
+	health   *pb.Health // latest host sample from Status (nil: none yet, or an older worker)
+	healthAt time.Time  // when the server received it (the worker's clock is not trusted)
 }
 
 // noNewWork is true while the worker must not be offered jobs.
@@ -69,6 +72,7 @@ type session struct {
 	err      error
 	flush    bool
 	lastRecv atomic.Int64
+	helloID  string // worker_id of the Hello, for the dashboard's per-worker event list (may be invalid)
 }
 
 func (ss *session) close(err error, flush bool) {
@@ -201,6 +205,10 @@ func (s *Server) handleMsg(sess *session, m *pb.WorkerMessage) error {
 	w.lastSeen = s.now()
 	switch x := m.Msg.(type) {
 	case *pb.WorkerMessage_Status:
+		if h := x.Status.GetHealth(); h != nil {
+			w.health, w.healthAt = proto.Clone(h).(*pb.Health), s.now()
+		}
+		s.hub.markWorker(w.id)
 		if a := x.Status.GetAvailable(); a != nil {
 			if !proto.Equal(w.avail, a) {
 				w.avail = proto.Clone(a).(*pb.Resources)
@@ -244,6 +252,8 @@ func (s *Server) handleMsg(sess *session, m *pb.WorkerMessage) error {
 		s.appendEventLocked(j, ev.Attempt, ev.Json)
 	case *pb.WorkerMessage_Goodbye:
 		w.draining = true
+		s.workerEventLocked(w.id, "goodbye: "+orDefault(x.Goodbye.GetReason(), "worker is shutting down")+" (no new jobs)")
+		s.hub.markWorkers()
 		s.log.Info("worker goodbye", "worker", w.name, "id", w.id, "reason", x.Goodbye.GetReason())
 	case nil:
 		return violation("empty message")
@@ -314,6 +324,7 @@ func (s *Server) onJobAckLocked(w *worker, a *pb.JobAck) {
 	if a.Reason != "" {
 		reason += ": " + a.Reason
 	}
+	s.workerEventLocked(w.id, "rejected job "+j.id+": "+orDefault(a.Reason, "no reason given"))
 	s.requeueLocked(j, reason, false)
 	if j.cooldown == nil {
 		j.cooldown = map[string]time.Time{}
@@ -324,6 +335,9 @@ func (s *Server) onJobAckLocked(w *worker, a *pb.JobAck) {
 
 func (s *Server) rejectLocked(sess *session, reason string, retry uint32) {
 	s.log.Info("worker rejected", "session", sess.id, "reason", reason)
+	if id := sess.helloID; id != "" && len(id) <= maxWorkerIDLn && !strings.ContainsAny(id, "\x00\n") {
+		s.workerEventLocked(id, "connection rejected: "+reason)
+	}
 	s.send(sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Reject{Reject: &pb.Reject{Reason: reason, RetryAfterS: retry}}})
 	sess.close(nil, true)
 }
@@ -334,6 +348,7 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 	if sess.w != nil {
 		return violation("second Hello on a session")
 	}
+	sess.helloID = h.WorkerId
 	switch {
 	case s.closing:
 		s.rejectLocked(sess, "server is shutting down", 10)
@@ -363,6 +378,7 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 		w = &worker{id: h.WorkerId, running: map[string]*job{}}
 		s.workers[w.id] = w
 	}
+	replaced := w.sess != nil
 	if old := w.sess; old != nil {
 		s.log.Info("replacing live session", "worker", w.id, "old", old.id, "new", sess.id)
 		s.sessionLostLocked(old, "replaced by a new session")
@@ -389,6 +405,12 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 	s.send(sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Welcome{Welcome: &pb.Welcome{
 		SessionId: sess.id, StatusIntervalS: iv, ServerVersion: serverVersion}}})
 	cpuSlots, gpuSlots := w.slotTotals()
+	connMsg := fmt.Sprintf("connected (version %s, %d cpu slots, %d gpu slots, %d job(s) reattached)", orDefault(w.caps.GetVersion(), "unknown"), cpuSlots, gpuSlots, len(h.Running))
+	if replaced {
+		connMsg = "reconnected, replacing its previous session: " + connMsg[len("connected "):]
+	}
+	s.workerEventLocked(w.id, connMsg)
+	s.hub.markWorkers()
 	s.log.Info("worker connected", "worker", w.name, "id", w.id, "session", sess.id,
 		"running", len(h.Running), "unacked", len(h.UnackedResults), "cpu_slots", cpuSlots, "gpu_slots", gpuSlots)
 
@@ -477,6 +499,8 @@ func (s *Server) sessionLostLocked(sess *session, why string) {
 	}
 	w.sess = nil
 	w.draining = false
+	s.workerEventLocked(w.id, "disconnected: "+why)
+	s.hub.markWorkers()
 	s.log.Info("worker disconnected", "worker", w.name, "id", w.id, "why", why)
 	jobs := make([]*job, 0, len(w.running))
 	for _, j := range w.running {
@@ -650,4 +674,11 @@ func pause2(p pb.JobPhase) pb.JobPhase {
 		return p
 	}
 	return pb.JobPhase_PHASE_RUNNING
+}
+
+func orDefault(s, d string) string {
+	if s == "" {
+		return d
+	}
+	return s
 }

@@ -21,7 +21,7 @@ func run(args ...string) (code int, stdout, stderr string) {
 
 func clearEnv(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"GPURUN_SERVER", "GPURUN_TOKEN", "GPURUN_WORKER_TOKEN", "GPURUN_SUBMIT_TOKEN"} {
+	for _, k := range []string{"GPURUN_SERVER", "GPURUN_TOKEN", "GPURUN_WORKER_TOKEN", "GPURUN_SUBMIT_TOKEN", "GPURUN_VIEW_TOKEN"} {
 		t.Setenv(k, "")
 	}
 }

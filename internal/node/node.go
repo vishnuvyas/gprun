@@ -120,3 +120,23 @@ func diskFree(dir string) uint64 {
 	}
 	return 0
 }
+
+// diskSpace is the total and free (to unprivileged users) bytes of the filesystem holding dir, using the
+// nearest existing parent if dir does not exist yet; zeros when it cannot be determined.
+func diskSpace(dir string) (total, free uint64) {
+	if dir == "" {
+		dir = "."
+	}
+	for i := 0; i < 64; i++ {
+		var st unix.Statfs_t
+		if err := unix.Statfs(dir, &st); err == nil {
+			return uint64(st.Blocks) * uint64(st.Bsize), uint64(st.Bavail) * uint64(st.Bsize)
+		}
+		parent := parentDir(dir)
+		if parent == dir {
+			return 0, 0
+		}
+		dir = parent
+	}
+	return 0, 0
+}

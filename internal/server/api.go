@@ -22,6 +22,9 @@ type Config struct {
 	WorkerToken string // required unless AllowNoAuth
 	SubmitToken string // required unless AllowNoAuth
 	AllowNoAuth bool   // tests / loopback only: accept unauthenticated calls with every role
+	// ViewToken is an optional third token that may only view the web dashboard (it grants nothing
+	// on the gRPC services). The submit token may view as well; the worker token may not.
+	ViewToken string
 
 	TLS *tls.Config // nil = plaintext
 

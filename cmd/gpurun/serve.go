@@ -10,6 +10,7 @@ import (
 
 	"gpurun/internal/rpcauth"
 	"gpurun/internal/server"
+	"gpurun/internal/web"
 )
 
 const serveUsage = `usage: gpurun serve --data-dir DIR [flags]
@@ -35,12 +36,18 @@ const serveUsage = `usage: gpurun serve --data-dir DIR [flags]
   --sjf-tiebreak            among queued jobs of EQUAL priority offer the one with the shorter estimated runtime
                             first (unknown estimates stay FIFO behind known ones; a job that waited over 1h is not
                             overtaken any more). Default off: strict FIFO within a priority
+  --http-addr ADDR          live dashboard + JSON API (default 127.0.0.1:8080; see WEB.md, DIST.md section 17).
+                            A non-loopback address needs --tls-cert/--tls-key (or --allow-plaintext) and tokens
+  --no-http                 do not serve the dashboard
+  --view-token-file F       token that may only VIEW the dashboard (or $GPURUN_VIEW_TOKEN); the submit token may
+                            view too, the worker token may not
   --log-level L             debug|info|warn|error (default info)
 `
 
 type serveOpts struct {
-	listen string
-	cfg    server.Config
+	listen   string
+	cfg      server.Config
+	httpAddr string // "" = no dashboard
 }
 
 // isLoopbackListen reports whether a listen address binds loopback only.
@@ -78,6 +85,9 @@ func parseServe(args []string, stderr io.Writer) (*serveOpts, int) {
 	dbSync := fl.String("db-sync", "full", "")
 	histKeep := fl.Int("history-keep", 200, "")
 	sjf := fl.Bool("sjf-tiebreak", false, "")
+	httpAddr := fl.String("http-addr", "127.0.0.1:8080", "")
+	noHTTP := fl.Bool("no-http", false, "")
+	viewTok := fl.String("view-token-file", "", "")
 	if ok, code := parseFlags(fl, args); !ok {
 		return nil, code
 	}
@@ -101,12 +111,50 @@ func parseServe(args []string, stderr io.Writer) (*serveOpts, int) {
 	if *histKeep < 1 {
 		return nil, fail(stderr, wrapCmd("serve", usagef("--history-keep must be at least 1")))
 	}
+	if !*noHTTP {
+		if err := setupHTTP(opts, *httpAddr, *viewTok, *allowPlain, *noAuth); err != nil {
+			return nil, fail(stderr, wrapCmd("serve", err))
+		}
+	}
 	opts.cfg.HistoryKeep = *histKeep
 	opts.cfg.SJFTiebreak = *sjf
 	opts.cfg.Store = *storeKind
 	opts.cfg.DBPath = *dbPath
 	opts.cfg.DBSynchronous = strings.ToUpper(*dbSync)
 	return opts, 0
+}
+
+// setupHTTP validates the dashboard's flags and reads the optional view token. The rules mirror the gRPC
+// listener's (DIST.md section 3): a non-loopback address needs TLS (or --allow-plaintext) and tokens.
+func setupHTTP(opts *serveOpts, addr, viewTokFile string, allowPlain, noAuth bool) error {
+	if strings.TrimSpace(addr) == "" {
+		return usagef("--http-addr must not be empty (use --no-http to disable the dashboard)")
+	}
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		return usagef("--http-addr %q: %v", addr, err)
+	}
+	loop := isLoopbackListen(addr)
+	if noAuth && !loop {
+		return usagef("--insecure-no-auth only allows a loopback --http-addr such as 127.0.0.1:8080 (got %q); pass --no-http or a loopback address", addr)
+	}
+	if !loop && opts.cfg.TLS == nil && !allowPlain {
+		return usagef("refusing to serve the dashboard in plaintext on non-loopback address %q: pass --tls-cert/--tls-key (or --allow-plaintext on a trusted network, or --no-http)", addr)
+	}
+	if viewTokFile != "" || os.Getenv("GPURUN_VIEW_TOKEN") != "" {
+		if noAuth {
+			return usagef("--insecure-no-auth conflicts with a view token")
+		}
+		tok, err := resolveToken(viewTokFile, "GPURUN_VIEW_TOKEN", "view", "--view-token-file")
+		if err != nil {
+			return err
+		}
+		if tok == opts.cfg.WorkerToken {
+			return usagef("the view token must differ from the worker token (a worker token may not view the dashboard)")
+		}
+		opts.cfg.ViewToken = tok
+	}
+	opts.httpAddr = addr
+	return nil
 }
 
 func buildServe(nargs int, listen, dataDir, workerTokFile, submitTokFile, bothTokFile, cert, key string, keepWeeks int, grace time.Duration, maxAttempts int, maxOut uint64, noAuth, allowPlain bool, level string, stderr io.Writer) (*serveOpts, error) {
@@ -187,16 +235,51 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(stderr, fmt.Errorf("serve: %w", err))
 	}
+	var hlis net.Listener
+	if opts.httpAddr != "" {
+		if hlis, err = net.Listen("tcp", opts.httpAddr); err != nil {
+			lis.Close()
+			return fail(stderr, fmt.Errorf("serve: dashboard: %w (use --http-addr, or --no-http)", err))
+		}
+	}
 	srv, err := server.New(opts.cfg)
 	if err != nil {
 		lis.Close()
+		if hlis != nil {
+			hlis.Close()
+		}
 		return fail(stderr, fmt.Errorf("serve: %w", err))
 	}
 	defer srv.Close()
 	ctx, stop := signalContext()
 	defer stop()
 	opts.cfg.Logger.Info("gpurun server listening", "addr", lis.Addr().String(), "data_dir", opts.cfg.DataDir, "store", opts.cfg.Store, "tls", opts.cfg.TLS != nil, "version", version)
-	if err := srv.Serve(ctx, lis); err != nil {
+
+	var webDone chan error
+	if hlis != nil {
+		ws, err := web.New(web.Config{Server: srv, Tokens: srv.Tokens(), NoAuth: srv.NoAuth(), TLSConfig: opts.cfg.TLS,
+			Addr: hlis.Addr().String(), Logger: opts.cfg.Logger})
+		if err != nil {
+			lis.Close()
+			hlis.Close()
+			return fail(stderr, fmt.Errorf("serve: dashboard: %w", err))
+		}
+		scheme := "http"
+		if opts.cfg.TLS != nil {
+			scheme = "https"
+		}
+		opts.cfg.Logger.Info("dashboard listening", "url", scheme+"://"+hlis.Addr().String()+"/", "auth", !srv.NoAuth())
+		webDone = make(chan error, 1)
+		go func() { webDone <- ws.Serve(ctx, hlis) }()
+	}
+	err = srv.Serve(ctx, lis)
+	stop() // the dashboard ends with the gRPC server, whichever stopped first
+	if webDone != nil {
+		if werr := <-webDone; werr != nil && err == nil {
+			err = fmt.Errorf("dashboard: %w", werr)
+		}
+	}
+	if err != nil {
 		return fail(stderr, fmt.Errorf("serve: %w", err))
 	}
 	opts.cfg.Logger.Info("server stopped")

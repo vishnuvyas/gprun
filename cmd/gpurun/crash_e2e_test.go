@@ -37,7 +37,7 @@ func startServerProc(t *testing.T, dataDir, tokFile string) *serverProc {
 	}
 	addr := l.Addr().String()
 	l.Close()
-	args := []string{"serve", "--data-dir", dataDir, "--listen", addr, "--token-file", tokFile}
+	args := []string{"serve", "--data-dir", dataDir, "--listen", addr, "--token-file", tokFile, "--no-http"}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperServe$")
 	cmd.Env = append(os.Environ(), "GPURUN_HELPER_ARGS="+strings.Join(args, "\x1f"))
 	stderr, _ := cmd.StderrPipe()

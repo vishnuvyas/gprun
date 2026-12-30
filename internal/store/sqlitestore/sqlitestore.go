@@ -980,3 +980,158 @@ func dsnPlain(abs string) string {
 	q.Add("_pragma", "busy_timeout(5000)")
 	return (&url.URL{Scheme: "file", Path: abs, RawQuery: q.Encode()}).String()
 }
+
+// ---- per-worker history (the web dashboard, DIST.md section 17) ----
+
+// extraScan appends destinations to a scanner so scanJob can read extra columns of the same row.
+type extraScan struct {
+	r     scanner
+	extra []any
+}
+
+func (e extraScan) Scan(dest ...any) error { return e.r.Scan(append(dest, e.extra...)...) }
+
+const workerPageBatch = 256
+
+func statusPlaceholders(sts []pb.JobStatus, args *[]any) string {
+	ph := make([]string, len(sts))
+	for i, st := range sts {
+		ph[i] = "?"
+		*args = append(*args, int(st))
+	}
+	return "(" + strings.Join(ph, ",") + ")"
+}
+
+func (s *Store) QueryWorkerJobs(f store.WorkerJobsFilter) (store.WorkerJobsPage, error) {
+	if f.WorkerID == "" {
+		return store.WorkerJobsPage{}, errors.New("sqlitestore: QueryWorkerJobs needs a worker id")
+	}
+	if err := s.Sync0(); err != nil {
+		return store.WorkerJobsPage{}, err
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	goFilter := f.Text != "" || f.GPU != nil
+	base := "worker_id = ?"
+	baseArgs := []any{f.WorkerID}
+	if len(f.Statuses) > 0 {
+		base += " AND status IN " + statusPlaceholders(f.Statuses, &baseArgs)
+	}
+
+	var page store.WorkerJobsPage
+	cur := f.Before
+	for len(page.Records) < limit {
+		q := "SELECT " + jobCols + ", submitted_at FROM jobs WHERE " + base
+		args := append([]any(nil), baseArgs...)
+		if cur != nil {
+			q += " AND (submitted_at < ? OR (submitted_at = ? AND id < ?))"
+			args = append(args, nanos(cur.Created), nanos(cur.Created), cur.ID)
+		}
+		n := limit - len(page.Records)
+		if goFilter {
+			n = workerPageBatch
+		}
+		q += " ORDER BY submitted_at DESC, id DESC LIMIT ?"
+		args = append(args, n)
+		rows, err := s.rdb.Query(q, args...)
+		if err != nil {
+			return page, s.wrapErr(err)
+		}
+		got := 0
+		for rows.Next() {
+			var sub int64
+			rec, err := scanJob(extraScan{r: rows, extra: []any{&sub}})
+			if err != nil {
+				rows.Close()
+				return page, s.wrapErr(err)
+			}
+			got++
+			cur = &store.JobCursor{Created: time.Unix(0, sub), ID: rec.ID()}
+			if goFilter && !f.Match(rec.Spec, rec.ID()) {
+				continue
+			}
+			page.Records = append(page.Records, rec)
+			if len(page.Records) == limit {
+				break
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return page, s.wrapErr(err)
+		}
+		if got < n {
+			break
+		}
+	}
+
+	// Total: an index-only count without Go-side filters; otherwise a bounded scan.
+	if !goFilter {
+		if err := s.rdb.QueryRow("SELECT COUNT(*) FROM jobs WHERE "+base, baseArgs...).Scan(&page.Total); err != nil {
+			return page, s.wrapErr(err)
+		}
+		return page, nil
+	}
+	rows, err := s.rdb.Query("SELECT "+jobCols+" FROM jobs WHERE "+base+" ORDER BY submitted_at DESC, id DESC", baseArgs...)
+	if err != nil {
+		return page, s.wrapErr(err)
+	}
+	defer rows.Close()
+	scanned := 0
+	for rows.Next() {
+		if scanned++; scanned > store.MaxTotalScan {
+			page.Total = -1
+			return page, nil
+		}
+		rec, err := scanJob(rows)
+		if err != nil {
+			return page, s.wrapErr(err)
+		}
+		if f.Match(rec.Spec, rec.ID()) {
+			page.Total++
+		}
+	}
+	return page, s.wrapErr(rows.Err())
+}
+
+func (s *Store) WorkerTotals() (map[string]store.WorkerTotals, error) {
+	if err := s.Sync0(); err != nil {
+		return nil, err
+	}
+	rows, err := s.rdb.Query("SELECT worker_id, status, COUNT(*) FROM jobs INDEXED BY jobs_worker_status WHERE worker_id <> '' AND status IN (?, ?, ?) GROUP BY worker_id, status",
+		int(pb.JobStatus_SUCCEEDED), int(pb.JobStatus_FAILED), int(pb.JobStatus_CANCELED))
+	if err != nil {
+		return nil, s.wrapErr(err)
+	}
+	defer rows.Close()
+	out := map[string]store.WorkerTotals{}
+	for rows.Next() {
+		var id string
+		var st, n int
+		if err := rows.Scan(&id, &st, &n); err != nil {
+			return nil, err
+		}
+		t := out[id]
+		switch pb.JobStatus(st) {
+		case pb.JobStatus_SUCCEEDED:
+			t.Succeeded = uint64(n)
+		case pb.JobStatus_FAILED:
+			t.Failed = uint64(n)
+		case pb.JobStatus_CANCELED:
+			t.Canceled = uint64(n)
+		}
+		out[id] = t
+	}
+	return out, s.wrapErr(rows.Err())
+}
+
+func (s *Store) BlobReferenced(digest string) (bool, error) {
+	var one int
+	err := s.rdb.QueryRow("SELECT 1 FROM job_blobs WHERE digest = ? LIMIT 1", digest).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, s.wrapErr(err)
+}

@@ -79,6 +79,8 @@ type Stats struct {
 // before it durable, and Sync waits for everything outstanding. A crash can therefore lose only the
 // newest events of a job whose state has not been persisted since, never a persisted state.
 type Store interface {
+	WorkerHistoryStore
+
 	// PutJob inserts or replaces the record of a job (Spec is written on the first call only).
 	PutJob(rec *JobRecord) error
 	GetJob(id string) (*JobRecord, error) // ErrNotFound
@@ -104,6 +106,9 @@ type Store interface {
 	// ReferencedDigests lists every blob digest referenced by a stored job (package, inputs,
 	// outputs), without duplicates: the blob GC keeps these.
 	ReferencedDigests() ([]string, error)
+	// BlobReferenced reports whether any stored job references the digest (package, input or output):
+	// the web dashboard serves only such blobs.
+	BlobReferenced(digest string) (bool, error)
 
 	// LoadBlobUse returns the recorded last-use time of every blob; TouchBlobs upserts some of
 	// them and ForgetBlobs removes entries.

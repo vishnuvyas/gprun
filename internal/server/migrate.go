@@ -676,6 +676,8 @@ func (s *Server) drainWorker(req *pb.DrainWorkerRequest) (*pb.DrainWorkerRespons
 		w.drainReq, w.drainMigrate, w.drainRestart, w.drainForce, w.drainSkip = false, false, false, false, nil
 		resp.Draining = w.draining
 		resp.Message = fmt.Sprintf("worker %s takes new work again", w.name)
+		s.workerEventLocked(w.id, "drain ended: takes new work again")
+		s.hub.markWorker(w.id)
 		s.wake()
 		s.fillDrainLocked(w, resp)
 		return resp, nil
@@ -685,6 +687,8 @@ func (s *Server) drainWorker(req *pb.DrainWorkerRequest) (*pb.DrainWorkerRespons
 	w.drainSkip = map[string]string{}
 	resp.Draining = true
 	s.log.Info("worker drain requested", "worker", w.name, "migrate", req.GetMigrate(), "jobs", len(w.running))
+	s.workerEventLocked(w.id, fmt.Sprintf("drain requested (migrate=%v): no new jobs, %d running", req.GetMigrate(), len(w.running)))
+	s.hub.markWorker(w.id)
 	s.drainReconcileLocked(w, resp)
 	s.fillDrainLocked(w, resp)
 	switch {

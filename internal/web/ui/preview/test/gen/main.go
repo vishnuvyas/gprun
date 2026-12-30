@@ -142,6 +142,20 @@ func main() {
 	must(os.MkdirAll(filepath.Join(in, "gpt"), 0o755))
 	must(os.WriteFile(filepath.Join(in, "gpt", "train.u8"), corpus(4<<20, 3), 0o644))
 	must(os.WriteFile(filepath.Join(in, "gpt", "val.u8"), corpus(1<<20, 4), 0o644))
+	// a 200 MiB input (under the 256 MiB cap) for the large-input path
+	big := filepath.Join(in, "big", "big.bin")
+	if st, err := os.Stat(big); err != nil || st.Size() != 200<<20 {
+		must(os.MkdirAll(filepath.Dir(big), 0o755))
+		pat := corpus(1<<20, 9)
+		f, err := os.Create(big)
+		must(err)
+		for i := 0; i < 200; i++ {
+			pat[0] = byte(i) // make the megabytes differ
+			_, err := f.Write(pat)
+			must(err)
+		}
+		must(f.Close())
+	}
 	must(os.MkdirAll(filepath.Join(in, "wasitest"), 0o755))
 	must(os.WriteFile(filepath.Join(in, "wasitest", "data.bin"), corpus(5000, 5), 0o644))
 	must(os.MkdirAll(filepath.Join(in, "wasitest", "nested"), 0o755))
@@ -150,31 +164,32 @@ func main() {
 	vec := []input{{"vec.f32", "inputs/vecscale/vec.f32"}}
 	gpt := []input{{"train.u8", "inputs/gpt/train.u8"}, {"val.u8", "inputs/gpt/val.u8"}}
 	jobs := map[string]job{
-		"vecscale":     {Package: "pkgs/vecscale.tar", Inputs: vec, Params: map[string]string{"factor": "3"}},
-		"matmul":       {Package: "pkgs/matmul.tar", Args: []string{"-n", "512", "-iters", "5"}},
-		"mlp":          {Package: "pkgs/mlp.tar"},
-		"nbody":        {Package: "pkgs/nbody.tar", Args: []string{"-n", "2048", "-steps", "20"}},
-		"cpuhash":      {Package: "pkgs/cpuhash.tar", Inputs: []input{{"a.bin", "inputs/cpuhash/a.bin"}, {"sub/b.bin", "inputs/cpuhash/sub-b.bin"}}, Params: map[string]string{"limit": "2000000"}},
-		"failure":      {Package: "pkgs/failure.tar", Args: []string{"shader"}},
-		"failure-bind": {Package: "pkgs/failure.tar", Args: []string{"bindings"}},
-		"failure-read": {Package: "pkgs/failure.tar", Args: []string{"read"}},
-		"failure-ok":   {Package: "pkgs/failure.tar", Args: []string{"ok"}},
-		"hang":         {Package: "pkgs/hang.tar"},
-		"hang-busy":    {Package: "pkgs/hang.tar", Args: []string{"-busy"}},
-		"spin":         {Package: "pkgs/spin.tar"},
-		"spin-short":   {Package: "pkgs/spin.tar", Args: []string{"-seconds", "1.5"}},
-		"spin-nohb":    {Package: "pkgs/spin.tar", Args: []string{"-seconds", "7", "-hb=false", "-iters", "4", "-work", "20000"}},
-		"microbench":   {Package: "pkgs/microbench.tar"},
-		"gpt-overhead": {Package: "pkgs/gptbench.tar", Args: []string{"-mode", "overhead"}},
-		"memhog":       {Package: "pkgs/memhog.tar"},
-		"wasitest":     {Package: "pkgs/wasitest.tar", Params: map[string]string{"p1": "v1"}, Inputs: []input{{"data.bin", "inputs/wasitest/data.bin"}, {"nested/x.txt", "inputs/wasitest/nested/x.txt"}}, Args: []string{"extra"}},
-		"ckptdemo":     {Package: "pkgs/ckptdemo.tar", Args: []string{"-steps", "40", "-every", "10", "-gpu"}},
-		"rust":         {Package: "pkgs/rustguest.tar"},
-		"gpt-check":    {Package: "pkgs/gptbench.tar", Args: []string{"-mode", "check"}},
-		"gpt-tiny":     {Package: "pkgs/gptbench.tar", Inputs: gpt, Args: []string{"-tiny", "-steps", "20", "-log", "5", "-eval", "0,20"}},
-		"gpt":          {Package: "pkgs/gptbench.tar", Inputs: gpt, Args: []string{"-steps", "30", "-log", "5", "-eval", "0"}},
-		"badsha":       {Package: "pkgs/vecscale.tar", Inputs: vec, BadSHA: true},
-		"bigin":        {Package: "pkgs/vecscale.tar", FakeInputs: 300 << 20},
+		"vecscale":       {Package: "pkgs/vecscale.tar", Inputs: vec, Params: map[string]string{"factor": "3"}},
+		"matmul":         {Package: "pkgs/matmul.tar", Args: []string{"-n", "512", "-iters", "5"}},
+		"mlp":            {Package: "pkgs/mlp.tar"},
+		"nbody":          {Package: "pkgs/nbody.tar", Args: []string{"-n", "2048", "-steps", "20"}},
+		"cpuhash":        {Package: "pkgs/cpuhash.tar", Inputs: []input{{"a.bin", "inputs/cpuhash/a.bin"}, {"sub/b.bin", "inputs/cpuhash/sub-b.bin"}}, Params: map[string]string{"limit": "2000000"}},
+		"cpuhash-200mib": {Package: "pkgs/cpuhash.tar", Inputs: []input{{"big.bin", "inputs/big/big.bin"}}, Params: map[string]string{"limit": "1000"}},
+		"failure":        {Package: "pkgs/failure.tar", Args: []string{"shader"}},
+		"failure-bind":   {Package: "pkgs/failure.tar", Args: []string{"bindings"}},
+		"failure-read":   {Package: "pkgs/failure.tar", Args: []string{"read"}},
+		"failure-ok":     {Package: "pkgs/failure.tar", Args: []string{"ok"}},
+		"hang":           {Package: "pkgs/hang.tar"},
+		"hang-busy":      {Package: "pkgs/hang.tar", Args: []string{"-busy"}},
+		"spin":           {Package: "pkgs/spin.tar"},
+		"spin-short":     {Package: "pkgs/spin.tar", Args: []string{"-seconds", "1.5"}},
+		"spin-nohb":      {Package: "pkgs/spin.tar", Args: []string{"-seconds", "7", "-hb=false", "-iters", "4", "-work", "20000"}},
+		"microbench":     {Package: "pkgs/microbench.tar"},
+		"gpt-overhead":   {Package: "pkgs/gptbench.tar", Args: []string{"-mode", "overhead"}},
+		"memhog":         {Package: "pkgs/memhog.tar"},
+		"wasitest":       {Package: "pkgs/wasitest.tar", Params: map[string]string{"p1": "v1"}, Inputs: []input{{"data.bin", "inputs/wasitest/data.bin"}, {"nested/x.txt", "inputs/wasitest/nested/x.txt"}}, Args: []string{"extra"}},
+		"ckptdemo":       {Package: "pkgs/ckptdemo.tar", Args: []string{"-steps", "40", "-every", "10", "-gpu"}},
+		"rust":           {Package: "pkgs/rustguest.tar"},
+		"gpt-check":      {Package: "pkgs/gptbench.tar", Args: []string{"-mode", "check"}},
+		"gpt-tiny":       {Package: "pkgs/gptbench.tar", Inputs: gpt, Args: []string{"-tiny", "-steps", "20", "-log", "5", "-eval", "0,20"}},
+		"gpt":            {Package: "pkgs/gptbench.tar", Inputs: gpt, Args: []string{"-steps", "30", "-log", "5", "-eval", "0"}},
+		"badsha":         {Package: "pkgs/vecscale.tar", Inputs: vec, BadSHA: true},
+		"bigin":          {Package: "pkgs/vecscale.tar", FakeInputs: 300 << 20},
 	}
 	// WGSL dialect probes: one job per file, run by the shadercheck guest.
 	addProbe := func(name string, src []byte) {

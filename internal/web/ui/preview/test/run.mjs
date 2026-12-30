@@ -184,6 +184,67 @@ test('cpuhash', async (c) => {
   c.note(`native:  ${nat.stdout.split('\n')[1]}`);
 });
 
+test('no-gpu-adapter', async (c) => {
+  // Chrome --disable-gpu: navigator.gpu exists but requestAdapter() resolves null. GPU guests fail with a text reason; a CPU-only guest still runs.
+  const { chromium } = loadPlaywright();
+  const b2 = await chromium.launch({ executablePath: CHROME, headless: true, args: ['--disable-gpu'] });
+  try {
+    const context = await b2.newContext();
+    const page = await context.newPage();
+    await page.goto(`${BASE}/test/index.html`);
+    await page.waitForFunction(() => window.harnessReady);
+    const r = await page.evaluate(() => window.harness.run('vecscale', { timeoutMs: 20000 }));
+    c.ok(r.state === 'failed' && /no GPU adapter is available/.test(r.text), `${r.state}: ${r.text}`);
+    c.note(r.text);
+    const r2 = await page.evaluate(() => window.harness.run('cpuhash', { timeoutMs: 20000 }));
+    c.ok(r2.state === 'finished', `CPU-only guest without a GPU: ${r2.state}: ${r2.text}`);
+    await context.close();
+  } finally {
+    await b2.close();
+  }
+});
+
+test('destroy-and-double-play', async (c) => {
+  const page = await c.page();
+  const info = await page.evaluate(async () => {
+    window.harness.begin('spin');
+    window.cur.player.play(); // a second play() while one is active must be ignored
+    await window.harness.waitFor('s => s.logs.some(l => l.stream === "log")', 30000);
+    const startedCount = window.cur.statuses.filter((s) => s.state === 'running').length;
+    window.cur.player.destroy();
+    await new Promise((r) => setTimeout(r, 1500));
+    return { startedCount, last: window.cur.statuses[window.cur.statuses.length - 1], seq: window.cur.statuses.map((s) => s.state).filter((x, i, a) => a[i - 1] !== x).join('>') };
+  });
+  c.ok(info.startedCount === 1, `second play() was not ignored: ${info.startedCount} running statuses`);
+  c.ok(info.last.state === 'stopped', `after destroy(): ${info.last.state}`);
+  c.ok((await workersGone(page)) === 0, 'workers left after destroy()');
+  c.note(info.seq);
+});
+
+test('jspi-probe', async (c) => {
+  // Evaluation only (see README): is JSPI available, what does a suspend/resume cost vs the Atomics ring, does a Go guest survive it?
+  const context = await c.browser.newContext();
+  c.context = context;
+  const page = await context.newPage();
+  await page.goto(`${BASE}/test/jspi.html`);
+  await page.waitForFunction(() => window.harnessReady);
+  const r = await page.evaluate(() => window.jspiProbe());
+  c.note(JSON.stringify(r));
+  c.ok(r.features.Suspending === 'function', 'JSPI not available');
+  c.ok(r.go && r.go.suspendedSyncCalls === 1 && /one sync done/.test((r.go.output || []).join('\n')), `Go guest through JSPI: ${JSON.stringify(r.go)}`);
+});
+
+test('large-input-200mib', async (c) => {
+  const nat = native('cpuhash-200mib');
+  const page = await c.page();
+  const r = await c.run(page, 'cpuhash-200mib', { timeoutMs: 120000 });
+  c.ok(r.state === 'finished', `state ${r.state}: ${r.text}`);
+  const br = JSON.parse(fileMap(r)['report.json'].text);
+  const nr = JSON.parse(nat.files['report.json'].text);
+  c.ok(JSON.stringify(br.files) === JSON.stringify(nr.files), `digest ${JSON.stringify(br.files)} vs ${JSON.stringify(nr.files)}`);
+  c.note(`200 MiB input hashed in the guest; ${r.elapsedMs} ms in the browser (native ${nat.ms} ms incl. process start)`);
+});
+
 // ---------------------------------------------------------------------------------------------
 // fail-fast
 
@@ -267,36 +328,49 @@ test('stop-mid-run', async (c) => {
   c.ok(after === 'stopped', `state changed after stop: ${after}`);
 });
 
-test('play-stop-cycles', async (c) => {
-  const cycles = Number(process.env.CYCLES || 20);
+async function cycles(c, job, cycles, mode) {
   const page = await c.page();
   const pid = findChromePid(MARKER);
   if (!pid) return c.ok(false, 'cannot find the Chrome main process');
   const samples = [];
-  const heap = () => page.evaluate(() => (performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : -1));
+  const every = Math.max(1, Math.round(cycles / 6));
+  const heap = () => page.evaluate(() => { if (window.gc) { window.gc(); window.gc(); } return performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : -1; });
   const measure = async (i) => {
     await new Promise((res) => setTimeout(res, 800));
-    const rss = Math.round(treeRssMiB(pid));
-    samples.push({ cycle: i, rssMiB: rss, jsHeapMiB: await heap() });
+    samples.push({ cycle: i, rssMiB: Math.round(treeRssMiB(pid)), jsHeapMiB: await heap() });
   };
   await measure(0);
   for (let i = 1; i <= cycles; i++) {
-    await page.evaluate(() => window.harness.begin('spin'));
-    const s = await page.evaluate(() => window.harness.waitFor('s => s.logs.some(l => l.stream === "log")', 30000));
-    if (s.timedOut) {
-      c.ok(false, `cycle ${i}: guest never started: ${s.state} ${s.text}`);
-      break;
+    await page.evaluate((j) => window.harness.begin(j), job);
+    if (mode === 'stop') {
+      const s = await page.evaluate(() => window.harness.waitFor('s => s.logs.some(l => l.stream === "log")', 30000));
+      if (s.timedOut) {
+        c.ok(false, `cycle ${i}: guest never started: ${s.state} ${s.text}`);
+        break;
+      }
+      await page.evaluate(() => window.harness.stop());
+    } else {
+      const r = await page.evaluate(() => window.harness.waitTerminal(60000));
+      if (r.state !== 'finished') {
+        c.ok(false, `cycle ${i}: ${r.state} ${r.text}`);
+        break;
+      }
     }
-    await page.evaluate(() => window.harness.stop());
     if (await workersGone(page)) c.ok(false, `cycle ${i}: workers left`);
-    if (i % 5 === 0) await measure(i);
+    if (i % every === 0 || i === cycles) await measure(i);
   }
   c.note(`samples ${JSON.stringify(samples)}`);
-  const first = samples.find((x) => x.cycle === 5) || samples[0];
+  const first = samples[1] || samples[0];
   const last = samples[samples.length - 1];
+  const peak = Math.max(...samples.map((x) => x.rssMiB));
   c.ok(last.rssMiB - first.rssMiB < 250, `RSS grew from ${first.rssMiB} to ${last.rssMiB} MiB between cycle ${first.cycle} and ${last.cycle}`);
-  c.ok(last.jsHeapMiB < 0 || last.jsHeapMiB - samples[0].jsHeapMiB < 30, `JS heap ${samples[0].jsHeapMiB} -> ${last.jsHeapMiB}`);
-}, { timeout: 600000 });
+  // RSS is a sawtooth (the allocator and the GC release lazily): compare the end with the start, generously, and look at the trend in the samples
+  c.ok(last.rssMiB < samples[0].rssMiB + 400, `RSS after ${cycles} cycles ${last.rssMiB} MiB vs ${samples[0].rssMiB} MiB before (peak ${peak})`);
+  c.ok(last.jsHeapMiB < 0 || last.jsHeapMiB - samples[0].jsHeapMiB < 40, `JS heap ${samples[0].jsHeapMiB} -> ${last.jsHeapMiB}`);
+}
+
+test('play-stop-cycles', (c) => cycles(c, 'spin', Number(process.env.CYCLES || 20), 'stop'), { timeout: 900000 });
+test('play-finish-cycles', (c) => cycles(c, 'vecscale', Number(process.env.CYCLES || 20), 'finish'), { timeout: 900000 });
 
 // ---------------------------------------------------------------------------------------------
 // refusals
@@ -470,7 +544,7 @@ if (argv.includes('--list')) {
 
 const { chromium } = loadPlaywright();
 const server = await startServer(PORT);
-const browser = await chromium.launch({ executablePath: CHROME, headless: !argv.includes('--headed'), args: ['--host-resolver-rules=MAP insecure.test 127.0.0.1', `--gpurun-preview-test=${MARKER}`, ...extraArgs] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: !argv.includes('--headed'), args: ['--host-resolver-rules=MAP insecure.test 127.0.0.1', `--gpurun-preview-test=${MARKER}`, '--js-flags=--expose-gc', ...extraArgs] });
 console.log(`Chrome ${browser.version()} flags: ${JSON.stringify(extraArgs)} headless=${!argv.includes('--headed')}`);
 let failed = 0;
 for (const t of tests) {

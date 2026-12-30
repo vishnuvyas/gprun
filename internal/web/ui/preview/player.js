@@ -595,26 +595,38 @@ export class PreviewPlayer {
     if (!r.ok) throw new Error(await httpError(r, label));
     const len = Number(r.headers.get('content-length')) || expected || 0;
     if (len > cap) throw new Error(`Preview refused: ${label} is ${fmtMiB(len)}, above the remaining preview cap of ${fmtMiB(Math.max(0, cap))}.`);
+    // With a known length, stream straight into one preallocated buffer (no 2x peak); otherwise collect chunks.
+    let out = len > 0 ? new Uint8Array(len) : null;
     const chunks = [];
     let got = 0;
     const reader = r.body.getReader();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      got += value.length;
-      if (got > cap) {
+      if (got + value.length > cap) {
         reader.cancel().catch(() => {});
         throw new Error(`Preview refused: ${label} is larger than the preview cap of ${fmtMiB(cap)}.`);
       }
-      chunks.push(value);
+      if (out && got + value.length <= out.length) out.set(value, got);
+      else {
+        if (out) {
+          chunks.push(out.slice(0, got)); // the server sent more than it announced
+          out = null;
+        }
+        chunks.push(value);
+      }
+      got += value.length;
       if (onBytes) onBytes(value.length);
     }
     if (expected && got !== expected) throw new Error(`${label} is ${got} bytes but the preview description says ${expected}.`);
-    const out = new Uint8Array(got);
-    let o = 0;
-    for (const c of chunks) {
-      out.set(c, o);
-      o += c.length;
+    if (!out || got !== out.length) {
+      const all = new Uint8Array(got);
+      let o = 0;
+      for (const c of out ? [out.subarray(0, got)] : chunks) {
+        all.set(c, o);
+        o += c.length;
+      }
+      out = all;
     }
     return out;
   }

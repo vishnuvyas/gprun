@@ -130,8 +130,8 @@ func (w *worker) onPause(m *pb.PauseJob) {
 			j.ck.mu.Lock()
 			j.ck.note = fmt.Sprintf("pause abandoned: the guest made no host call within %s (a CPU-bound guest cannot be paused)", t)
 			j.ck.mu.Unlock()
+			j.recP.Load().Emit("pause_failed", map[string]any{"timeout_s": t.Seconds()}) // before the state report
 			j.ctl.Resume()
-			j.recP.Load().Emit("pause_failed", map[string]any{"timeout_s": t.Seconds()})
 		}()
 	}
 }

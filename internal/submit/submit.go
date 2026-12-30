@@ -177,6 +177,18 @@ func (c *Client) SetPriority(ctx context.Context, jobID string, mode pb.Priority
 	return c.jobs.SetPriority(ctx, &pb.SetPriorityRequest{JobId: jobID, Mode: mode, Value: value})
 }
 
+// Migrate asks the server to move a running job to another worker through a checkpoint. It returns
+// once the stop was requested (progress is in the job's events and JobInfo.migration). Not retried.
+func (c *Client) Migrate(ctx context.Context, req *pb.MigrateRequest) (*pb.MigrateResponse, error) {
+	return c.jobs.Migrate(ctx, req)
+}
+
+// DrainWorker stops offering work to a worker and, with req.Migrate, moves its migratable jobs away
+// (or, with req.Undrain, ends a drain).
+func (c *Client) DrainWorker(ctx context.Context, req *pb.DrainWorkerRequest) (*pb.DrainWorkerResponse, error) {
+	return c.jobs.DrainWorker(ctx, req)
+}
+
 // Workers lists registered workers.
 func (c *Client) Workers(ctx context.Context) ([]*pb.WorkerInfo, error) {
 	var out *pb.WorkersResponse

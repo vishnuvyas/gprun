@@ -745,6 +745,8 @@ func (w *worker) dispatch(s *session, m *pb.ServerMessage) {
 		w.onResume(x.ResumeJob)
 	case *pb.ServerMessage_CheckpointRequest:
 		w.onCheckpointRequest(s, x.CheckpointRequest)
+	case *pb.ServerMessage_StopJob:
+		w.onStopJob(s, x.StopJob)
 	case *pb.ServerMessage_Drain:
 		w.log.Info("server requested drain", "reason", x.Drain.GetReason())
 		w.mu.Lock()

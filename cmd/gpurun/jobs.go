@@ -35,17 +35,36 @@ const jobsUsage = `usage: gpurun jobs [--server HOST:PORT ...] <command>
   priority ID <N | +N | -N | top | bottom>                        change a job's queue priority (higher runs first):
                                                                   N sets it, +N/-N add to it, top = one above the highest
                                                                   queued priority, bottom = one below the lowest
+  migrate ID [--to WORKER] [--force] [--restart] [--migrate-timeout DUR] [--wait-timeout DUR] [--allow-source] [--no-wait]
+                                                                  move a running job to another worker through a checkpoint:
+                                                                  the guest is asked to stop (STOP_REQUESTED), checkpoints and
+                                                                  exits 75, and the job resumes elsewhere in its original queue
+                                                                  place. See 'gpurun jobs migrate -h'
   fetch  ID [--out DIR]                                           download a finished job's outputs
 Connection flags (--server, --token-file, --tls-ca, --tls-server-name, --insecure) go before or after
 the command; defaults come from $GPURUN_SERVER and $GPURUN_TOKEN.
 Statuses: queued, offered, staging, running, uploading, succeeded, failed, canceled, pausing, paused.
 `
 
-const workersUsage = `usage: gpurun workers [--server HOST:PORT ...] [--json]
-Lists the workers registered with the server: GPU and cores, CPU SLOTS and GPU SLOTS as used/total
-(a job holds 1 cpu slot, more if it asked, plus a gpu slot if it needs a GPU), memory, running jobs.
---json prints the same data with cpu_slots_total/free and gpu_slots_total/free per worker and each
-worker's gpu_slots (adapter index, name, type).
+const workersUsage = `usage: gpurun workers [--server HOST:PORT ...] [list] [--json]
+       gpurun workers drain WORKER [--migrate] [--restart] [--force] [--migrate-timeout DUR] [--timeout DUR] [--no-wait]
+       gpurun workers undrain WORKER
+list (the default) shows the workers registered with the server: GPU and cores, CPU SLOTS and GPU SLOTS
+as used/total (a job holds 1 cpu slot, more if it asked, plus a gpu slot if it needs a GPU), memory,
+running jobs; a worker that takes no new work shows "(draining)". --json prints the same data with
+cpu_slots_total/free and gpu_slots_total/free per worker and each worker's gpu_slots.
+
+drain stops offering work to WORKER (a name or an id). Jobs already running there finish where they are,
+unless --migrate: every running job whose package supports checkpoints is then moved away (as in
+'gpurun jobs migrate': the guest checkpoints and exits 75, the job resumes on any other suitable worker,
+or waits in the queue if there is none) and the command reports when the worker is empty. Jobs that
+cannot be migrated are listed and left to finish; with --restart they are cancelled and re-run from
+scratch elsewhere instead (their progress is lost). --force kills a guest that does not stop within
+--migrate-timeout (default 5m) and resumes it from its latest existing checkpoint (jobs with no checkpoint
+keep running). --timeout DUR (default 10m, 0 = do not wait) is how long this command waits for the worker
+to become empty; it exits 1 if jobs are left. The drain itself stays in force until 'workers undrain' (it
+does not survive a server restart). A worker that is shutting down (SIGTERM, or Ctrl-C of 'gpurun client'
+without --finish-jobs) does the same for its checkpoint-capable jobs by itself.
 `
 
 func cmdJobs(args []string, stdout, stderr io.Writer) int {
@@ -232,6 +251,8 @@ func cmdJobs(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, priorityResult(id, r))
 			return 0
 		})
+	case "migrate":
+		return cmdJobsMigrate(&cf, fl, rest, stdout, stderr)
 	case "fetch":
 		out := fl.String("out", "", "")
 		run = func(c *clientCtx, id string) int {
@@ -394,6 +415,9 @@ func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
 		if j.GetStatus() == pb.JobStatus_QUEUED && j.GetQueuePosition() > 0 {
 			st = fmt.Sprintf("QUEUED #%d", j.GetQueuePosition())
 		}
+		if j.GetMigration().GetState() != pb.MigrationState_MIGRATION_NONE && j.GetMigration() != nil {
+			st += " (MIGRATING)"
+		}
 		sub, runtime, exit := "-", "-", "-"
 		if t, ok := tsTime(j.GetCreated()); ok {
 			sub = humanDuration(now.Sub(t)) + " ago"
@@ -453,6 +477,9 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 	}
 	row("priority", prio)
 	row("worker", dash(j.GetWorkerName()))
+	if m := j.GetMigration(); m != nil && m.GetState() != pb.MigrationState_MIGRATION_NONE {
+		row("migration", migrationSummary(m))
+	}
 	if n := len(j.GetCheckpoints()); n > 0 {
 		row("checkpoints", fmt.Sprintf("%d kept, newest %s", n, ckptSummary(j, time.Now())))
 	}
@@ -466,7 +493,7 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 	if sl := j.GetSlots(); sl != nil && (len(sl.GetCpuSlots()) > 0 || sl.GpuIndex != nil) {
 		row("slots", slotsString(sl))
 	}
-	row("attempts", j.GetAttempts())
+	row("attempts", attemptsSummary(j))
 	for _, t := range []struct {
 		k string
 		v *timestamppb.Timestamp
@@ -521,6 +548,7 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 	}
 	row("last event seq", j.GetLastEventSeq())
 	tw.Flush()
+	printAttemptHistory(w, j)
 	if len(j.GetOutputs()) > 0 {
 		fmt.Fprintln(w, "outputs:")
 		for _, o := range j.GetOutputs() {
@@ -703,30 +731,6 @@ func kvString(m map[string]string) string {
 	return strings.Join(parts, " ")
 }
 
-func cmdWorkers(args []string, stdout, stderr io.Writer) int {
-	var cf connFlags
-	fl := newFlagSet("workers", stderr, workersUsage)
-	cf.bind(fl)
-	asJSON := fl.Bool("json", false, "")
-	if ok, code := parseFlags(fl, args); !ok {
-		return code
-	}
-	if fl.NArg() != 0 {
-		return usageErr(stderr, "workers takes no arguments")
-	}
-	return withClient(&cf, stdout, stderr, func(c *clientCtx) int {
-		ws, err := c.cli.Workers(c.ctx)
-		if err != nil {
-			return fail(stderr, rpcErr(err, &cf))
-		}
-		if *asJSON {
-			return printJSON(stdout, stderr, &pb.WorkersResponse{Workers: ws})
-		}
-		printWorkerTable(stdout, ws, time.Now())
-		return 0
-	})
-}
-
 // slotsString renders what a job holds: "cpu 2,3; gpu 0".
 func slotsString(sl *pb.SlotAssignment) string {
 	var cpus []string
@@ -792,6 +796,12 @@ func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
 		jobsCol := fmt.Sprint(len(x.GetRunningJobIds()))
 		if n := len(x.GetPausedJobIds()); n > 0 {
 			jobsCol += fmt.Sprintf(" (%d paused)", n)
+		}
+		if n := len(x.GetMigratingJobIds()); n > 0 {
+			jobsCol += fmt.Sprintf(" (%d migrating)", n)
+		}
+		if x.GetDraining() {
+			state += " (draining)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			dash(x.GetName()), dash(id), state, gpuName, c.GetTotal().GetCpuCores(), cpuSlots, gpuSlots, jobsCol,

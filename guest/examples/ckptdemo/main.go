@@ -68,6 +68,7 @@ func main() {
 	n := flag.Int("n", 4096, "vector length")
 	useGPU := flag.Bool("gpu", false, "evolve the vector with a compute shader (needs a GPU job)")
 	delay := flag.Duration("delay", 0, "sleep per step (to make pausing observable)")
+	ignoreStop := flag.Bool("ignore-stop", false, "never look at STOP_REQUESTED (a guest that cannot be migrated cooperatively: for testing hosts)")
 	crashAt := flag.Int("crash-at", 0, "exit(9) without a checkpoint when this step is reached on a FRESH start (simulates a crash)")
 	flag.Parse()
 
@@ -179,7 +180,7 @@ func main() {
 				os.Exit(9)
 			}
 		}
-		stop := gpu.ShouldStop()
+		stop := !*ignoreStop && gpu.ShouldStop()
 		if (*every > 0 && st.Step%uint64(*every) == 0 && st.Step < uint64(*steps)) || gpu.ShouldCheckpoint() || stop {
 			save()
 		}

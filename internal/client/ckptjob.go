@@ -420,6 +420,8 @@ func (w *worker) onStopJob(s *session, m *pb.StopJob) {
 		return
 	}
 	switch {
+	case j.ctl.StopRequested():
+		ack(true, "") // idempotent: already asked (the server re-sends after a reconnect or restart)
 	case j.phase() == pb.JobPhase_PHASE_STAGING:
 		ack(false, "the job is still staging")
 	case j.phase() == pb.JobPhase_PHASE_UPLOADING:

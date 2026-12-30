@@ -231,6 +231,8 @@ func (s *Server) handleMsg(sess *session, m *pb.WorkerMessage) error {
 		default:
 			s.advanceLocked(j, st.GetPhase(), "")
 		}
+	case *pb.WorkerMessage_StopAck:
+		s.onStopAckLocked(w, x.StopAck)
 	case *pb.WorkerMessage_Event:
 		ev := x.Event
 		j := s.ownedLocked(w, ev.GetJobId(), ev.GetAttempt())

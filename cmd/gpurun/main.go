@@ -38,7 +38,8 @@ Distributed mode (one server, any number of GPU workers, submitters; see DIST.md
                  [--param k=v]... [--name N] [--label k=v]... [--require-gpu] [--cpu-slots N] [--worker NAME] [--timeout S]
                  [--heartbeat-timeout S] [--max-output SIZE] [--wait|--follow] [--out DIR]
   gpurun jobs    --server HOST:PORT list [--status S,...] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
-  gpurun workers --server HOST:PORT [--json]
+  gpurun jobs    --server HOST:PORT migrate ID [--to WORKER] [--force] [--restart] [--migrate-timeout DUR]
+  gpurun workers --server HOST:PORT [--json] | drain WORKER [--migrate] [--timeout DUR] | undrain WORKER
   (--server and the token default to $GPURUN_SERVER and $GPURUN_TOKEN; plaintext needs --insecure; 'gpurun <cmd> -h' for details)
 
 Every run records structured events (lifecycle, host and guest heartbeats, guest logs,

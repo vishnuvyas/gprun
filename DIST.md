@@ -49,7 +49,7 @@ a running job). The server has one store under `<data-dir>/blobs`. Submitters up
 - A `JobAck{accepted=false}` returns the job to QUEUED, excluding that worker for this attempt number's
   remaining offers for a short time (default 30 s); the attempt counter is not consumed. A rejection that sets
   `slots_busy` (only the worker's slots were taken, §11) is retried after `min(that cooldown, 2 s)`.
-- `PAUSING`/`PAUSED` (section 12) are *effective* statuses shown over a RUNNING job; slots and attempts are untouched.
+- `PAUSING`/`PAUSED` (section 14) are *effective* statuses shown over a RUNNING job; slots and attempts are untouched.
 - Terminal status from `JobResult`: exit_code 0 and reason `ok` -> SUCCEEDED; reason `canceled` -> CANCELED;
   anything else -> FAILED (reason is the runner's: guest_exit, guest_trap, timeout, heartbeat_timeout, gpu_error,
   output_limit, host_error, ...). A job's `exit_code`, `reason`, `error`, `outputs` are copied into JobInfo.
@@ -62,7 +62,7 @@ a running job). The server has one store under `<data-dir>/blobs`. Submitters up
   `worker_lost`. A late result for an abandoned attempt is acked (accepted=true) and discarded.
 - `Jobs.Cancel`: QUEUED -> CANCELED at once; otherwise send `Cancel` to the worker, status becomes CANCELED when
   its result arrives (or after the reconnect grace if the worker is gone).
-- Scheduling: FIFO by submit time among jobs that fit; a worker is picked by best fit (prefer CPU-only
+- Scheduling: priority (higher first, §13), then FIFO by submit time, among jobs that fit; a worker is picked by best fit (prefer CPU-only
   workers for non-GPU jobs, then workers where the job strands no GPU slot, then most free memory). Requirements:
   `gpu` (the job takes a GPU slot), `cpu_slots`, memory/cpu/gpu buffer/abi minimums vs the worker's last announced
   `available`/`caps`, `worker` pin (name or id), label equality. Capacity is counted in slots (§11): one CPU slot
@@ -70,7 +70,7 @@ a running job). The server has one store under `<data-dir>/blobs`. Submitters up
 - The server persists everything needed to survive a restart under `<data-dir>`: job table (atomic JSON
   snapshot or per-job `job.json`), per-job event log, blobs. On start, QUEUED jobs stay queued; jobs that were
   OFFERED/STAGING go back to QUEUED; RUNNING/UPLOADING become orphaned with a fresh grace period.
-- Retention: finished jobs (and their event logs) older than `--keep-weeks` (default 12; 0 = forever) are
+- Retention (§12.6): finished jobs (and their event logs) older than `--keep-weeks` (default 12; 0 = forever) are
   deleted, then blobs not referenced by any retained job and unused for 7 days are GC'd.
 
 **Events**: the server wraps each worker `JobEvent` (and its own `{"type":"job_state",...}` events) with a
@@ -88,7 +88,7 @@ The guest sees exactly these mounts (WASI preopens), same for remote jobs and lo
 | `/pkg` | ro | the package tar's files (as today) |
 | `/in` | ro | the job's input files, laid out by `InputFile.path` (hardlinked/copied from the blob cache, or symlinks to files on a shared file share, §9; local mode: an existing directory). Mounted as a read-only `fs.FS`: no writes, truncation, chmod, links or renames reach the underlying files |
 | `/out` | rw | results. Everything under it when the job ends (any outcome) is collected and uploaded, path relative to `/out`. Regular files only: symlinks/specials fail the job (`output_limit`-style host_error). |
-| `/ckpt` | rw | checkpoint state (section 12): empty on a fresh start, the resumed checkpoint's files on a resume; snapshotted by `checkpoint_commit`, never collected as an output |
+| `/ckpt` | rw | checkpoint state (section 14): empty on a fresh start, the resumed checkpoint's files on a resume; snapshotted by `checkpoint_commit`, never collected as an output |
 | `/tmp` | rw | scratch, discarded |
 | `/job/spec.json` | ro, synthesized | `vfs.JobDoc`: job_id, name, attempt, args, params, labels, submitter, limits, inputs[] |
 | `/node/info.json` | ro, synthesized | `vfs.NodeDoc`: worker name, hostname, os, arch, cpu_cores, memory, gpu{}, abi_version, version, labels |
@@ -119,6 +119,8 @@ Inputs are staged completely before the guest starts (no lazy fetch in v1).
 ```
 gpurun serve   --listen :7070 --data-dir DIR [--worker-token-file F] [--submit-token-file F | --token-file F]
                [--tls-cert F --tls-key F] [--keep-weeks 12] [--reconnect-grace 15m] [--max-attempts 3]
+               [--store sqlite|files] [--db-path F] [--db-sync full|normal]        # §12
+gpurun db-check (--data-dir DIR | --db FILE) [--quick] [--backup-to FILE]           # §12.7
 gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--work-dir DIR]
                [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
                [--label k=v]... [--cache-size 20GiB] [--tls-ca F] [--insecure] [--allow-sleep]
@@ -126,10 +128,11 @@ gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--
 gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...]
                [--input GUESTPATH=LOCALFILE]... [--input-dir DIR] [--param k=v]... [--name N] [--label k=v]...
                [--input-shared ROOT:REL[=GUESTPATH]]... [--share ROOT=/local]... [--verify P] [--input-shared-fallback]
-               [--require-gpu] [--cpu-slots N] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
+               [--require-gpu] [--cpu-slots N] [--priority N] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
                [--checkpoint-every D] [--max-checkpoint SIZE] [--wait] [--follow] [--out DIR]
 gpurun jobs    --server ... list [--status S,..] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
-                 | pause ID [--pause-timeout D] | resume ID | checkpoint ID [--wait D] | checkpoints ID
+                             | priority ID <N|+N|-N|top|bottom>                                          # §13
+                             | pause ID [--pause-timeout D] | resume ID | checkpoint ID [--wait D] | checkpoints ID   # §14
 gpurun workers --server ...
 gpurun run     PKG.tar [--in DIR] [--out DIR] [--param k=v]... [existing flags] [-- args]
 ```
@@ -197,10 +200,10 @@ Remote servers use `--tls-cert/--tls-key` on `serve` and `--tls-ca CA.pem` on cl
   sends a result only after the job's events drained (or after 5 s).
 - **Slots.** The server holds a job's slots until the result is acked; the worker holds them from accept until the
   result is sent (so the server is never more optimistic than the worker; see §11).
-- **Events.** Event log per job: `jobs/<id>/events.dat` + fixed-width `events.idx`, O(1) seek to any seq. Server job
+- **Events.** Event log per job (SQLite `events` table keyed by (job, seq), §12; the deprecated file backend used `jobs/<id>/events.dat` + fixed-width `events.idx`), O(1) seek to any seq. Server job
   events are `{"type":"job_state","status","worker","attempt","reason","time"}` (terminal ones add exit_code,
   events_dropped), including same-status ones such as "worker reattached".
-- **Blob GC.** The server tracks blob last-use itself (`<data-dir>/state/bloblast.json`); only blobs it has recorded,
+- **Blob GC.** The server tracks blob last-use itself (table `blob_use`; `state/bloblast.json` with the file backend); only blobs it has recorded,
   unreferenced by retained jobs and idle > 7 days, are removed.
 - **Guest filesystem.** `/in`, `/out`, `/tmp`, `/job/spec.json`, `/node/info.json` exist for every run, local runs
   included (`gpurun run --in/--out/--param`). wazero lets a guest create a *relative* symlink in `/out`; collection rejects
@@ -589,14 +592,124 @@ parallel jobs can still oversubscribe RAM (lower `--cpu-slots` or give jobs a `m
 cores. A pre-slot server paired with a slot-aware worker over-offers GPU jobs (it treats the GPU as shared); the worker
 refuses them as above, correct but with the old server's 30 s cooldown.
 
-## 12. Pause, resume and checkpoints
+## 12. Storage: SQLite behind `store.Store`
+
+Everything the server must remember across a restart goes through one narrow interface, `internal/store.Store`
+(job records, per-job event logs with gapless seqs, retention/deletion, listing with filters and pagination, the digests
+referenced by stored jobs, blob last-use times). The server keeps the job table and the scheduling queue in memory
+(rebuilt with `LoadJobs` at start); the scheduler never reads the database.
+
+| backend | package | status |
+|---|---|---|
+| `sqlite` (default) | `internal/store/sqlitestore`, pure Go (`modernc.org/sqlite`: `CGO_ENABLED=0` static builds keep working) | `<data-dir>/gpurun.db` |
+| `files` | `internal/store/filestore` | **deprecated**: one release behind `--store files`, then removed. Kept because both pass the same conformance suite (`internal/store/storetest`: CRUD, event order/seq, listing, pagination, queue order, retention, referenced digests, blob use, import, concurrent readers/writers under `-race`, and a SIGKILL crash test) and the whole server suite runs on either (`GPURUN_TEST_STORE=files go test ./internal/server`). It has the original on-disk layout (`jobs/<id>/job.json`, `events.dat/idx`, `state/bloblast.json`); nothing new (checkpoints, run history) will be added to it |
+
+### 12.1 Flags
+
+`gpurun serve --store sqlite|files` (default `sqlite`), `--db-path FILE` (default `<data-dir>/gpurun.db`), `--db-sync full|normal`
+(default `full`). A second server on the same database is refused (`gpurun.db.lock`, an `flock`) with "locked by another process".
+
+### 12.2 Schema (version 1, `migrations/0001_init.sql`)
+
+| table | content |
+|---|---|
+| `jobs` | one row per job. `spec` BLOB = serialized `JobSpec` (written once), `info` BLOB = serialized `JobInfo` without its spec (rewritten on every change), plus the indexed scalar columns `status`, `priority`, `submitted_at`, `finished_at`, `worker_id`, `worker_name`, `attempt`, `offered`, `lost`, `max_attempts`, `cancel_req`, `name`. Times are unix nanoseconds. The blobs are the source of truth; both are always written in one transaction |
+| `events` | `(job_id, seq)` primary key, `attempt`, `json`; `WITHOUT ROWID`, so replay from any seq is one index range scan. No foreign key: the server appends a job's first event before its record is committed, and the store deletes a job's events with the job |
+| `job_blobs` | `(job_id, digest, kind)`: package and input digests (kind 0, written once) and output digests (kind 1, replaced on result), `ON DELETE CASCADE`. `SELECT DISTINCT digest` is the blob GC's "referenced" set |
+| `blob_use` | `digest -> last_used`, the 7-day unreferenced-blob GC clock |
+
+The persistent queue is the partial index `jobs_queue ON jobs(priority DESC, submitted_at, id) WHERE status = 1`: `ListJobs{Queue: true}`
+returns QUEUED jobs in scheduling order straight from it (no sort). After a restart the server rebuilds its in-memory queue from the same
+columns, so queued jobs come back in the same order with the same priorities.
+
+### 12.3 Migrations (how to add one)
+
+`PRAGMA user_version` is the schema version. The files `internal/store/sqlitestore/migrations/NNNN_name.sql` are embedded in the binary;
+`Open` applies every file newer than the database, **each in its own transaction together with the `user_version` bump**, so a failing
+migration leaves the database at the previous version and an error naming the file. To add one (checkpoints, run_history, ...):
+
+1. add `migrations/0002_<what>.sql` (next number, no gaps, plain SQL, several statements allowed; no BEGIN/COMMIT, no `PRAGMA user_version`);
+2. never edit a shipped migration;
+3. extend the `Store` methods and, if `store.Store` grows, the conformance suite and the file backend;
+4. test it like `TestMigrateV1ToFakeV2` (`migrate_test.go`): a fake FS with the real v1 plus yours.
+
+Because each agent adds its own numbered file, concurrent additions do not touch the same file (but do collide on the number: renumber on merge).
+A database newer than the binary is refused ("upgrade gpurun, or restore an older backup"); there are no downgrades. For a table rebuild
+(changing a column's type) follow SQLite's create/copy/drop/rename recipe; `foreign_keys` cannot be toggled inside the transaction.
+
+### 12.4 Concurrency and durability
+
+* **One writer goroutine** owns the single write connection. Operations arrive on a channel; whatever is queued is committed as **one
+  transaction (group commit)**, each operation under its own savepoint, so one failing operation does not fail its neighbours. A burst of guest log
+  events costs one fsync. `PutJob` (every job state change, Submit) and `DeleteJobs` return only after their commit; `AppendEvent` returns the
+  seq immediately (allocated in memory under a lock that also fixes the queue order) and completes with the next commit. Every `PutJob` is queued
+  after the events before it, so **a persisted state implies its events**; a crash can lose only the newest events of a job whose state was not persisted since.
+* **Reads** (`LoadJobs`, `ReadEvents` for `Watch` and resume-from-seq, listing, stats) use a pool of 8 read connections in WAL mode: they never
+  block the writer or the scheduler. They first pass a cheap barrier through the writer so they see every event accepted before the call. `ReadEvents` fetches 512
+  events per query and releases the connection before it calls back, so a slow `Watch` client does not pin a WAL snapshot.
+* **Pragmas:** `journal_mode=WAL`, `synchronous=FULL` (option `--db-sync normal`), `busy_timeout=5000`, `foreign_keys=1`, `auto_vacuum=INCREMENTAL` (new databases).
+* **Why FULL.** In WAL mode `NORMAL` syncs the WAL only at checkpoints: a committed transaction survives a crash of the process (`kill -9`) but the
+  newest commits can be lost on power failure (the database stays consistent). `FULL` syncs the WAL at every commit, so "Submit returned" means
+  "it is on disk", also across power loss. Group commit makes `FULL` cheap enough for this write rate (a state change per job transition, events batched), so it is the default;
+  `--db-sync normal` is for operators who accept losing the last second on power failure.
+* **Crash test** (`storetest.RunCrash`, both backends): a child process PutJobs/appends in a loop and prints what each call acknowledged; the parent SIGKILLs it at a random
+  moment, reopens the directory and checks that every acknowledged job and state is present with gapless events and that the store accepts writes; repeated four times on one directory.
+
+### 12.5 Restart semantics (unchanged)
+
+On start: QUEUED stays queued; OFFERED/STAGING go back to QUEUED with a new attempt number; RUNNING/UPLOADING become orphaned with a fresh grace period, workers re-announce them in `Hello.running`
+(reattach), unclaimed ones are abandoned after the grace and re-queued (or FAILED `worker_lost` after `max_attempts`): no double execution, since a worker that reconnects without the job
+makes the server abandon the attempt first. All of that state (`worker_id`, `attempt`, `offered`, `lost`, `max_attempts`, `cancel_req`, slots) is in the `jobs` row.
+
+### 12.6 Import, retention, GC, vacuum
+
+* **Import.** On a start with `--store sqlite` where `<data-dir>/jobs/` exists and is not empty, every job (record, events, outputs) and `state/bloblast.json` are imported into the
+  database (atomically per job, **idempotent and resumable**: jobs already in the database are skipped; the rename happens only after everything was copied), then `jobs/` is renamed to
+  `jobs.imported-<YYYYMMDD>` (`-2`, `-3` if taken) and `bloblast.json` to `bloblast.json.imported-<date>`. **Nothing is ever deleted**; a job directory without a valid `job.json` is skipped but stays in the renamed
+  directory. Going back to `--store files` after an import starts with an empty store (rename the directory back to `jobs` to use the old data).
+* **Retention** runs at start and daily: `PruneFinished` selects terminal jobs finished before `now - keep-weeks`, deletes them in transactions of 100 jobs (events and `job_blobs` with them; the scheduler is not blocked because only the writer's short transactions
+  are involved) and then calls `PRAGMA incremental_vacuum(20000)`, returning freed pages to the file system in bounded steps. The in-memory table is trimmed afterwards.
+  Databases created by an older build without `auto_vacuum` (none exist yet) would need one `VACUUM`.
+* **Blob GC** asks the store for the referenced digests (`job_blobs`, no scan of job rows) and removes blobs that are unreferenced and whose `blob_use` time is older than 7 days; last-use times are flushed incrementally (only the changed rows, every minute and at shutdown).
+
+### 12.7 Maintenance
+
+`gpurun db-check --data-dir DIR` (or `--db FILE`): read-only, safe while the server runs. Prints schema version (and the newest this build knows), journal mode, `auto_vacuum`, page and free-page counts,
+`PRAGMA integrity_check` (`--quick`: `quick_check`), foreign-key violations, row counts per table and job counts per status; exit status 1 when damaged or newer than the binary.
+`--backup-to FILE` additionally writes a consistent, compacted copy with `VACUUM INTO` (refuses to overwrite; runs from a read snapshot, the server keeps working).
+Errors are explicit: a locked database ("another process holds a write lock for more than the busy timeout"), a corrupt or non-SQLite file (`gpurun serve` refuses to start, says to run `db-check` or restore a backup, and never touches the file).
+
+**Limits.** One server per database. The whole job table is still held in memory (as before). An `AppendEvent` whose asynchronous write later fails (disk full) leaves a gap in that job's seqs and is logged (`Sync` reports the first such error).
+
+## 13. Priorities
+
+`JobSpec.priority` (int32, default 0, negative allowed, **higher runs first**; `gpurun submit --priority N`) is copied into the job at submit. The queue order is
+**priority descending, then submit time (FIFO), then job id**; `queue_position` and `gpurun jobs list` (`QUEUED #n`, `PRIO` column) use it.
+
+**Interaction with slots (§11).** The scheduler walks the queue in this order, so best fit and the reservation rule operate on it unchanged: a job that is blocked only because its worker has too few free
+CPU slots reserves those slots against everything **behind** it (lower priority, or the same priority and younger), so a high-priority 4-core job is not starved by a stream of 1-core jobs, and lower-priority jobs do not leapfrog it.
+Jobs **ahead** of it in the queue (higher priority) still take free slots first, by design. A job that fits only because of a held-back reservation says so in `queue_reason`
+("free slots on W are held for job X (priority P), which is ahead of it in the queue and needs N cpu slots"), and a job behind higher-priority jobs mentions them ("1 higher-priority job(s) ahead (queue position 2, priority 0)").
+Tests: `TestPriorityWithMultiSlotReservation`, `TestSetPriorityProtectsMultiCoreJobFromStarvation` (`internal/server/priority_test.go`).
+
+**`Jobs.SetPriority(job_id, mode, value)`** (submit role, like cancel). Modes: `SET` (value), `ADD` (current + value, saturating at the int32 range), `TOP` (one above the highest priority among the *other* queued jobs; unchanged if already above all),
+`BOTTOM` (one below the lowest of the others). Response: old and new priority, status, queue position.
+* QUEUED job: re-ordered immediately.
+* OFFERED/STAGING/RUNNING/UPLOADING: only the stored priority changes (no effect on the running attempt); it is what the job is queued with if it is re-queued after a failure or worker loss.
+* Finished job: `FAILED_PRECONDITION`. Unknown job: `NOT_FOUND`. A change to the same value is a no-op and records nothing.
+* Every change appends `{"type":"priority_changed","old":N,"new":N,"status":"QUEUED","time":...}` to the job's event stream and is persisted before the call returns (if the store fails the change is rolled back and the call fails).
+
+**CLI.** `gpurun jobs priority <job-id> <N | +N | -N | top | bottom>` (`-5` is a value, not a flag: `gpurun jobs priority ID -5` works); `gpurun jobs list` shows `PRIO` and `QUEUED #n`;
+`gpurun jobs get` shows `priority: 9 (submitted with 0)`, the queue reason, and the priority history (from the events). Priority is `JobInfo.priority`; `JobInfo.spec.priority` stays the value at submit time.
+
+## 14. Pause, resume and checkpoints
 
 Runs can be paused and resumed, and a guest can save its state into a **checkpoint**: an immutable, content-addressed,
 storable and portable artifact (blobs plus a manifest). After a lost attempt the next one **restarts from the latest
 checkpoint** instead of from scratch. The guest-facing contract is in SPEC.md ("Control, pause and checkpoints"); this
 section is the system design.
 
-### 12.1 Why checkpoints are cooperative
+### 14.1 Why checkpoints are cooperative
 
 Checked against wazero 1.12 (`api`, `experimental`): `Module.Memory()` and `ExportedGlobal` give a guest's linear
 memory and globals, and `experimental.Snapshotter` is a setjmp/longjmp for a host function within one call stack, but
@@ -609,7 +722,7 @@ runtime provides the plumbing so that this is easy (library helpers, `SaveBuffer
 (atomic, size-limited, copied, verified, uploaded, retained). The same plumbing is what a later migration feature
 builds on: `STOP_REQUESTED` plus exit 75 means "checkpoint and leave"; a restart elsewhere is a resume.
 
-### 12.2 Pause
+### 14.2 Pause
 
 Pause blocks the guest at its next host call (SPEC.md lists which), because a running instance cannot be frozen.
 
@@ -637,7 +750,7 @@ Pause blocks the guest at its next host call (SPEC.md lists which), because a ru
   server restart or a worker reconnect does not lose the pause: the server persists `PAUSING/PAUSED` in `JobInfo.status` and the
   reattach handshake reconciles both sides (`reconcile`: it re-sends PauseJob/ResumeJob until they agree).
 
-### 12.3 Checkpoint format
+### 14.3 Checkpoint format
 
 `checkpoint_commit(step, meta)` runs on the guest's goroutine, so `/ckpt` cannot change under it:
 
@@ -660,7 +773,7 @@ the resumed checkpoint's seq); `step` and `meta` are the guest's. Because files 
 any worker that can fetch the blobs can restore it, and it dedupes with every other blob (unchanged files cost nothing to
 upload; a checkpoint that differs in one file uploads one blob).
 
-### 12.4 Upload, retention and the server's record
+### 14.4 Upload, retention and the server's record
 
 After the local commit the worker queues the checkpoint for upload (`blobs.UploadMissing`: only blobs the server lacks)
 and reports `CheckpointCommitted{checkpoint}` **only when everything is in the server's store**, so a reported
@@ -676,7 +789,7 @@ job drops all its checkpoints (nothing can resume from them); failed and cancell
 job itself is deleted by retention. `retain()`'s referenced-blob set includes checkpoints, so the 7-day blob GC never
 removes a live one. Worker-side, local manifests of a job are removed when it ends and its blobs age out of the LRU cache.
 
-### 12.5 Restart from a checkpoint
+### 14.5 Restart from a checkpoint
 
 When an attempt ends *retryably* (worker lost past the reconnect grace, worker shutdown, server-side abandon: the only
 cases the server retries today; guest failures, timeouts, host errors are final) the job is re-queued, and **every offer
@@ -692,7 +805,7 @@ carries `JobOffer.resume_from` = the job's newest checkpoint** (none: unchanged 
 The guest decides what a resume means (`gpu.Resume()`); a guest that cannot restore should fail loudly rather than
 silently restart. `attempts`/`max_attempts` behave as before: a resume consumes an attempt like a restart does.
 
-### 12.6 Checkpoint requests, periodic checkpoints and STOP
+### 14.6 Checkpoint requests, periodic checkpoints and STOP
 
 `Jobs.Checkpoint(job_id, wait_timeout_s)` sends `CheckpointRequest{request_id}` to the worker, which raises
 `CHECKPOINT_REQUESTED`; the guest takes it at its next safe point and the next commit satisfies the request. With a wait the
@@ -704,7 +817,7 @@ raise the flag every `max(D, manifest min_interval_seconds)`, measured from the 
 through the ABI and the library and local `--control-file stop`, but no server command raises it yet (that is the
 migration phase's trigger).
 
-### 12.7 Protocol additions (all additive)
+### 14.7 Protocol additions (all additive)
 
 | message | fields |
 |---|---|
@@ -720,7 +833,7 @@ migration phase's trigger).
 Old peers ignore the new fields; an old worker never reports pause states and ignores `resume_from` (the job restarts from
 scratch, as before).
 
-### 12.8 Observability
+### 14.8 Observability
 
 `gpurun jobs list` has a CHECKPOINT column (`#3 step 300 5m ago`); `jobs get` shows PAUSED/PAUSING, the newest checkpoint
 and the checkpoint policy; `jobs checkpoints ID` lists seq, step, size, files, attempt, age, id and meta; `gpurun workers`
@@ -728,7 +841,7 @@ shows `JOBS 2 (1 paused)`. Run-log events: `pause_requested`, `paused`, `resumed
 `checkpoint_begin`, `checkpoint_commit` (bytes, seconds), `resume_from`; server events: `job_state` with PAUSING/PAUSED
 and `checkpoint_committed`.
 
-### 12.9 Limits
+### 14.9 Limits
 
 - Checkpointing needs a guest that implements it; the runtime cannot do it for a guest that does not. Pausing works for any
   guest that makes host calls.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -51,6 +52,8 @@ const submitUsage = `usage: gpurun submit [--server HOST:PORT] [flags] PKG.tar [
                             Implied when the package's wasm imports the gpu module
   --cpu-slots N             cpu slots the job reserves on its worker (default 1, at least 1: the guest runs on a
                             core; a job that spawns host-side work or wants a whole machine asks for more)
+  --priority N              queue priority, higher runs first (default 0; negative allowed). Equal priorities run
+                            in submit order. Change it later with: gpurun jobs priority ID <N|+N|-N|top|bottom>
   --worker NAME             pin to a worker by name or id
   --timeout S               overall time limit, seconds or a duration like 90m
   --heartbeat-timeout S     guest liveness limit, seconds or a duration
@@ -91,6 +94,7 @@ type submitOpts struct {
 	labels     kvFlag
 	requireGPU bool
 	cpuSlots   uint
+	priority   int
 	worker     string
 	timeout    secondsFlag
 	hbTimeout  secondsFlag
@@ -183,6 +187,7 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	fl.Var(&o.labels, "label", "")
 	fl.BoolVar(&o.requireGPU, "require-gpu", false, "")
 	fl.UintVar(&o.cpuSlots, "cpu-slots", 1, "")
+	fl.IntVar(&o.priority, "priority", 0, "")
 	fl.StringVar(&o.worker, "worker", "", "")
 	fl.Var(&o.timeout, "timeout", "")
 	fl.Var(&o.hbTimeout, "heartbeat-timeout", "")
@@ -210,6 +215,8 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 		err = usagef("submit: --cpu-slots must be between 1 and 1024")
 	case o.ckptEvery < 0:
 		err = usagef("submit: --checkpoint-every must be positive")
+	case o.priority < math.MinInt32 || o.priority > math.MaxInt32:
+		err = usagef("submit: --priority must fit in 32 bits")
 	case o.out != "" && !o.wait:
 		err = usagef("submit: --out needs --wait (or --follow)")
 	case o.conn.server == "":
@@ -427,6 +434,7 @@ func cmdSubmit(args []string, stdout, stderr io.Writer) int {
 		Params:    o.params,
 		Labels:    o.labels,
 		Submitter: submitterName(),
+		Priority:  int32(o.priority),
 		Requirements: &pb.Requirements{
 			Gpu:      o.requireGPU || usesGPU(p),
 			CpuSlots: uint32(o.cpuSlots),

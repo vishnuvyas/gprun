@@ -16,7 +16,7 @@ import (
 	"gpurun/internal/pb"
 )
 
-// Pause, resume and checkpoints (DIST.md section 12). The job's lifecycle status stays RUNNING while
+// Pause, resume and checkpoints (DIST.md section 14). The job's lifecycle status stays RUNNING while
 // it is paused; PAUSING/PAUSED are the *effective* status shown in JobInfo and job_state events, derived from
 // what the user asked for (pauseWanted) and what the worker reported (workerPhase). That keeps the
 // scheduler, slot accounting and attempt logic untouched: a paused job is simply a running one.
@@ -365,7 +365,7 @@ func (s *Server) releaseCkptBlobsLocked(dropped []*pb.CheckpointRef) {
 			ref[d] = true // once
 			s.bmu.Lock()
 			delete(s.blobUse, d)
-			s.blobDirty = true
+			s.blobDirty[d] = struct{}{}
 			s.bmu.Unlock()
 			if err := s.store.Remove(d); err != nil {
 				s.log.Debug("removing an old checkpoint blob", "digest", d, "err", err)

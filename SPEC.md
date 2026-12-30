@@ -86,7 +86,7 @@ Hours-long-run details:
 
 ## Control, pause and checkpoints
 
-(The distributed side is DIST.md section 12; this is the guest contract.)
+(The distributed side is DIST.md section 14; this is the guest contract.)
 
 **Why cooperative.** A wasm instance cannot be snapshotted generically: a guest's execution state is its wasm call stack
 and registers, which wazero 1.12 neither exposes nor restores (`experimental.Snapshotter` is an in-memory setjmp for a

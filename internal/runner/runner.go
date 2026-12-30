@@ -82,7 +82,7 @@ type Config struct {
 	// NoOutputCapture stops the guest's stdout/stderr from being recorded in the event log
 	// (it is still passed through to the terminal). Capture is on whenever Rec is set.
 	NoOutputCapture bool
-	// Control, if set, is the run's control plane (DIST.md section 12): pause/resume, the flags the guest polls
+	// Control, if set, is the run's control plane (DIST.md section 14): pause/resume, the flags the guest polls
 	// with control_poll and the checkpoint hook. While the guest is blocked in a pause the
 	// timeout and watchdog clocks do not advance and the guest's monotonic clock stands still.
 	// A checkpoint-capable package (manifest checkpoint.supported) on a run without a GPU

@@ -14,7 +14,7 @@ import (
 	"gpurun/internal/pb"
 )
 
-// Worker side of pause, resume and checkpoints (DIST.md section 12).
+// Worker side of pause, resume and checkpoints (DIST.md section 14).
 
 const (
 	ckptUploadWait = 30 * time.Second // how long a finished job waits for its last checkpoint upload

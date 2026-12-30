@@ -19,7 +19,7 @@ import (
 	"gpurun/internal/vfs"
 )
 
-// Local-mode checkpoints (DIST.md section 12): `gpurun run --ckpt-dir DIR` keeps the same
+// Local-mode checkpoints (DIST.md section 14): `gpurun run --ckpt-dir DIR` keeps the same
 // artifacts a worker uploads (blobs + manifests) in DIR, so a guest can be developed and tested
 // without a server, and `--resume` restarts from the newest checkpoint in DIR.
 

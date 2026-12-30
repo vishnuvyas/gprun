@@ -29,6 +29,8 @@ const usage = `usage:
 Distributed mode (one server, any number of GPU workers, submitters; see DIST.md):
   gpurun serve   --data-dir DIR [--listen :7070] [--token-file F | --worker-token-file F --submit-token-file F]
                  [--tls-cert F --tls-key F] [--keep-weeks N] [--reconnect-grace DUR] [--max-attempts N] [--max-output SIZE]
+                 [--store sqlite|files] [--db-path FILE] [--db-sync full|normal]
+  gpurun db-check --data-dir DIR | --db FILE [--quick] [--backup-to FILE]     (inspect / back up the server database)
   gpurun client  --server HOST:PORT [--token-file F] [--name N] [--work-dir DIR] [--label k=v]...
                  [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
                  [--cache-size SIZE] [--tls-ca F] [--insecure] [--finish-jobs] [--no-gpu] [--allow-sleep]
@@ -85,6 +87,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return cmdLogs(args[1:], stdout, stderr)
 	case "serve":
 		return cmdServe(args[1:], stdout, stderr)
+	case "db-check":
+		return cmdDBCheck(args[1:], stdout, stderr)
 	case "client":
 		return cmdClient(args[1:], stdout, stderr)
 	case "submit":
@@ -177,7 +181,7 @@ type runOptions struct {
 	// in /job/spec.json. Empty In = an empty /in; empty Out = a temporary /out removed afterwards.
 	In, Out string
 	Params  map[string]string
-	// Local checkpoints (DIST.md section 12).
+	// Local checkpoints (DIST.md section 14).
 	CkptDir     string
 	Resume      bool
 	CkptEvery   time.Duration

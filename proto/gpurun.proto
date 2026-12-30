@@ -172,7 +172,7 @@ message JobLimits {
   uint64 max_checkpoint_bytes = 5;       // /ckpt size limit; 0 = manifest value (default 1 GiB)
 }
 
-// CheckpointSpec is the job's checkpoint policy (DIST.md section 12). `supported` and
+// CheckpointSpec is the job's checkpoint policy (DIST.md section 14). `supported` and
 // `min_interval_seconds` mirror the package manifest's `checkpoint` capability (the submitter fills them
 // in; the worker re-reads the manifest and is the authority). every_seconds asks the worker to raise
 // CHECKPOINT_REQUESTED that often (never more often than min_interval_seconds).
@@ -183,7 +183,7 @@ message CheckpointSpec {
   uint32 keep = 4;           // latest checkpoints the server keeps for the job; 0 = server default (2)
 }
 
-// CheckpointRef is a committed, uploaded checkpoint: the manifest of DIST.md section 12 in wire form.
+// CheckpointRef is a committed, uploaded checkpoint: the manifest of DIST.md section 14 in wire form.
 // The files and the manifest document itself are blobs in the server's store.
 message CheckpointRef {
   string checkpoint_id = 1;
@@ -209,6 +209,10 @@ message JobSpec {
   string submitter = 8;
   map<string, string> labels = 9;    // free-form, for listing
   CheckpointSpec checkpoint = 10;
+  // Queue priority, higher runs first (default 0, may be negative). Among equal priorities the
+  // queue is FIFO by submit time. Changeable later with Jobs.SetPriority. (Field numbers 20+ are
+  // used for this feature so concurrent additions to the message do not collide.)
+  int32 priority = 20;
 }
 
 // Server-side job status.
@@ -222,7 +226,7 @@ enum JobStatus {
   SUCCEEDED = 6;  // terminal: exit code 0
   FAILED = 7;     // terminal: non-zero exit, trap, timeout, stall, gpu error, worker lost, ...
   CANCELED = 8;   // terminal
-  // Pause (DIST.md section 12). The job is still on its worker and still holds its slots.
+  // Pause (DIST.md section 14). The job is still on its worker and still holds its slots.
   PAUSING = 9;    // pause requested; the guest has not reached a host call yet
   PAUSED = 10;    // the guest is blocked at a host call until resumed
 }
@@ -266,6 +270,9 @@ message JobInfo {
   string queue_reason = 15;  // while QUEUED: why it is still waiting, when known (e.g. missing share, no free slots)
   SlotAssignment slots = 16;  // slots the job holds on its worker (set from OFFERED on)
   repeated CheckpointRef checkpoints = 17;  // latest checkpoints, oldest first
+  // Current queue priority (JobSpec.priority at submit, then whatever Jobs.SetPriority set).
+  // spec.priority is the value at submit time only.
+  int32 priority = 40;
 }
 
 // ---------- Jobs service (submitters) ----------
@@ -281,6 +288,11 @@ service Jobs {
   // until the job reaches a terminal status, then ends. follow=false ends after the replay.
   rpc Watch(WatchRequest) returns (stream JobEvent);
   rpc Cancel(JobRef) returns (CancelResponse);
+  // SetPriority changes a job's priority. A QUEUED job is re-ordered at once. For a job that is
+  // running (or offered/staging/uploading) only the stored priority changes: it applies if the job
+  // is re-queued after a failure. FAILED_PRECONDITION for a finished job. Every change is recorded
+  // as a {"type":"priority_changed",...} event in the job's event stream.
+  rpc SetPriority(SetPriorityRequest) returns (SetPriorityResponse);
   rpc Workers(WorkersRequest) returns (WorkersResponse);
   // Pause blocks the guest at its next host call; the status becomes PAUSING, then PAUSED once the
   // guest is actually blocked. Only RUNNING jobs can be paused. Resume undoes it.
@@ -325,6 +337,24 @@ message WatchRequest {
   bool follow = 3;
 }
 message CancelResponse { JobStatus status = 1; }  // status after the cancel request
+
+enum PriorityMode {
+  PRIORITY_SET = 0;     // priority = value
+  PRIORITY_ADD = 1;     // priority = current + value (value may be negative)
+  PRIORITY_TOP = 2;     // one above the highest priority among QUEUED jobs (value ignored)
+  PRIORITY_BOTTOM = 3;  // one below the lowest priority among QUEUED jobs (value ignored)
+}
+message SetPriorityRequest {
+  string job_id = 1;
+  PriorityMode mode = 2;
+  int32 value = 3;
+}
+message SetPriorityResponse {
+  int32 old_priority = 1;
+  int32 new_priority = 2;
+  JobStatus status = 3;
+  uint32 queue_position = 4;  // 1-based while QUEUED, else 0
+}
 message WorkersRequest {}
 message WorkerInfo {
   string worker_id = 1;
@@ -529,7 +559,7 @@ message JobOffer {
   uint32 attempt = 2;  // 1-based
   JobSpec spec = 3;
   // Set when this attempt continues a previous one: the worker downloads the checkpoint's blobs,
-  // populates /ckpt with them and puts `resume` in /job/spec.json (DIST.md section 12).
+  // populates /ckpt with them and puts `resume` in /job/spec.json (DIST.md section 14).
   CheckpointRef resume_from = 4;
 }
 

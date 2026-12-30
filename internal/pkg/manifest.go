@@ -30,12 +30,11 @@ type Limits struct {
 	// HeartbeatTimeoutSeconds: the host terminates the guest if it goes this long without
 	// calling the heartbeat import (measured from guest start, reset by each heartbeat).
 	HeartbeatTimeoutSeconds int `json:"heartbeat_timeout_seconds"`
-	// MaxCheckpointBytes caps the total size of the files in /ckpt at checkpoint_commit (DIST.md
-	// section 12); 0 = DefaultMaxCheckpointBytes. A job spec can override it.
+	// MaxCheckpointBytes caps the total size of the files in /ckpt at checkpoint_commit (DIST.md section 14); 0 = DefaultMaxCheckpointBytes. A job spec can override it.
 	MaxCheckpointBytes int64 `json:"max_checkpoint_bytes"`
 }
 
-// Checkpoint is the package's checkpoint capability (DIST.md section 12): a guest that saves its
+// Checkpoint is the package's checkpoint capability (DIST.md section 14): a guest that saves its
 // state into /ckpt with checkpoint_commit and restores it on start declares `supported`.
 type Checkpoint struct {
 	Supported bool `json:"supported"`

@@ -1,4 +1,4 @@
-// Package ctl is the host-to-guest control plane of one run (DIST.md section 12): the flags the guest
+// Package ctl is the host-to-guest control plane of one run (DIST.md section 14): the flags the guest
 // polls (`control_poll`), the pause gate every host call passes through, and the hook that
 // `checkpoint_commit` calls. One Control belongs to one run; everything is goroutine-safe because the
 // signals come from other goroutines (worker message handlers, signal handlers) while the guest runs.

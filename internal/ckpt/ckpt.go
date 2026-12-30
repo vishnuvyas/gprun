@@ -1,4 +1,4 @@
-// Package ckpt implements checkpoints (DIST.md section 12): an immutable, content-addressed snapshot of
+// Package ckpt implements checkpoints (DIST.md section 14): an immutable, content-addressed snapshot of
 // the guest's /ckpt directory. A checkpoint is a set of blobs (one per file) plus a manifest, itself a
 // blob, so it can be stored, uploaded, downloaded and restored on any worker with the same
 // blobs.Store machinery as packages and inputs.

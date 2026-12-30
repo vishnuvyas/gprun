@@ -103,6 +103,36 @@ func countShares(w *worker, roots []string) int {
 // submitter cannot see from the worker list alone: a missing share, or slots (the job needs
 // more cpu slots than any worker has, or every suitable worker's slots are taken).
 func (s *Server) queueReasonLocked(j *job) string {
+	reason := s.resourceReasonLocked(j)
+	if reason == "" {
+		reason = j.heldNote
+	}
+	pos := s.qposLocked(j)
+	if pos <= 1 {
+		return reason
+	}
+	// The queue is ordered by priority (higher first), then by submit time. Only a job behind
+	// jobs of HIGHER priority is told so: waiting behind older jobs of equal priority is the
+	// ordinary FIFO case, and the position says it.
+	higher := 0
+	for _, q := range s.queue[:pos-1] {
+		if q.priority > j.priority {
+			higher++
+		}
+	}
+	switch {
+	case reason == "" && higher > 0:
+		return fmt.Sprintf("%d higher-priority job(s) ahead of it in the queue (queue position %d, priority %d)", higher, pos, j.priority)
+	case reason != "" && higher > 0:
+		return fmt.Sprintf("%s; %d higher-priority job(s) ahead (queue position %d, priority %d)", reason, higher, pos, j.priority)
+	case reason != "":
+		return fmt.Sprintf("%s; queue position %d", reason, pos)
+	}
+	return ""
+}
+
+// resourceReasonLocked is the part of the reason that is about shares and slots.
+func (s *Server) resourceReasonLocked(j *job) string {
 	if need := s.sharesFor(j).need; len(need) > 0 {
 		connected, ok := 0, 0
 		for _, w := range s.workers {
@@ -252,6 +282,10 @@ func (s *Server) scheduleLocked() {
 		}
 	}
 	res := map[*worker]slotRes{}
+	owner := map[*worker]*job{} // the queued job that holds back each worker's free slots
+	for _, q := range s.queue {
+		q.heldNote = ""
+	}
 	drop := func(w *worker) {
 		for k, x := range live {
 			if x == w {
@@ -269,7 +303,8 @@ func (s *Server) scheduleLocked() {
 			}
 		}
 		if best == nil {
-			s.reserveLocked(j, live, now, views, res)
+			j.heldNote = s.heldNoteLocked(j, live, now, views, owner)
+			s.reserveLocked(j, live, now, views, res, owner)
 			i++
 			continue
 		}
@@ -299,7 +334,7 @@ func (s *Server) scheduleLocked() {
 
 // reserveLocked holds back, for job j (which no worker could take), the free CPU slots of the
 // suitable worker that has the most of them, when the CPU slots are what j is waiting for.
-func (s *Server) reserveLocked(j *job, live []*worker, now time.Time, views map[*worker]slotView, res map[*worker]slotRes) {
+func (s *Server) reserveLocked(j *job, live []*worker, now time.Time, views map[*worker]slotView, res map[*worker]slotRes, owner map[*worker]*job) {
 	needC, needG := jobNeed(j)
 	var target *worker
 	for _, w := range live {
@@ -323,9 +358,26 @@ func (s *Server) reserveLocked(j *job, live []*worker, now time.Time, views map[
 	r := res[target]
 	if free := views[target].freeCPU - r.cpu; free > 0 {
 		r.cpu += free
+		owner[target] = j
 	}
 	if needG && views[target].freeGPU-r.gpu > 0 {
 		r.gpu++
 	}
 	res[target] = r
+}
+
+// heldNoteLocked explains a job that could run right now on some worker if an earlier (higher
+// priority or older) job that is waiting for cores were not holding that worker's free slots back.
+func (s *Server) heldNoteLocked(j *job, live []*worker, now time.Time, views map[*worker]slotView, owner map[*worker]*job) string {
+	for _, w := range live {
+		h := owner[w]
+		if h == nil || h == j {
+			continue
+		}
+		if s.canOffer(j, w, now, views[w], slotRes{}) {
+			needC, _ := jobNeed(h)
+			return fmt.Sprintf("free slots on %s are held for job %s (priority %d), which is ahead of it in the queue and needs %d cpu slots", w.name, h.id, h.priority, needC)
+		}
+	}
+	return ""
 }

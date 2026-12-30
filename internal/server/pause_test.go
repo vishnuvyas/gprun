@@ -483,3 +483,41 @@ func TestSpecCheckpointValidation(t *testing.T) {
 		t.Errorf("every_seconds without support: %v", err)
 	}
 }
+
+// Checkpoint refs and the pause state live in the JobInfo record, so they must survive a restart on
+// every storage backend, and keep working with queue priorities.
+func TestCheckpointsAndPauseSurviveRestartOnBothStores(t *testing.T) {
+	for _, backend := range []string{"sqlite", "files"} {
+		t.Run(backend, func(t *testing.T) {
+			e := newEnv(t, func(c *Config) { c.Store = backend; c.ReconnectGrace = 300 * time.Millisecond })
+			w := e.connect("w1", nil, nil)
+			id, o := e.running(w, ckptSpec)
+			w.committed(o, e.mkCkpt(o, 1, map[string]string{"s": "one"}))
+			w.committed(o, e.mkCkpt(o, 2, map[string]string{"s": "two"}))
+			eventually(t, 5*time.Second, "2 checkpoints", func() bool { return len(e.get(id).Checkpoints) == 2 })
+			e.pauseRPC(id, 0)
+			w.pauseMsg()
+			w.pausePhase(o, pb.JobPhase_PHASE_PAUSED, "")
+			e.waitStatus(id, pb.JobStatus_PAUSED)
+			if r := e.setPrio(id, pb.PriorityMode_PRIORITY_SET, 5); r == nil || e.get(id).Priority != 5 {
+				t.Fatalf("set priority on a job with checkpoints: %v", r)
+			}
+
+			e.restart()
+			ji := e.get(id)
+			if len(ji.Checkpoints) != 2 || ji.Checkpoints[1].Seq != 2 || ji.Checkpoints[1].Files[0].Blob.Digest == "" || ji.Priority != 5 {
+				t.Fatalf("after restart: %v", ji)
+			}
+			if ji.Status != pb.JobStatus_PAUSING && ji.Status != pb.JobStatus_PAUSED {
+				t.Fatalf("status after restart: %v", ji.Status)
+			}
+			// the worker never returns: the attempt is abandoned and the next offer resumes from seq 2
+			e.waitStatus(id, pb.JobStatus_QUEUED)
+			w2 := e.connect("w2", nil, nil)
+			o2 := w2.offer()
+			if o2.ResumeFrom.GetSeq() != 2 {
+				t.Fatalf("resume_from %v", o2.ResumeFrom)
+			}
+		})
+	}
+}

@@ -78,7 +78,7 @@ type job struct {
 	forceExited bool
 	lazy        *lazyJob // nil until the inputs are planned
 
-	// Pause/resume/checkpoint (DIST.md section 12).
+	// Pause/resume/checkpoint (DIST.md section 14).
 	ctl          *ctl.Control
 	ck           *ckptState
 	resume       *pb.CheckpointRef // the checkpoint this attempt starts from, nil on a fresh start

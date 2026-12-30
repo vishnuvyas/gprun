@@ -30,7 +30,7 @@ type JobDoc struct {
 	Submitter string            `json:"submitter"`
 	Limits    Limits            `json:"limits"`
 	Inputs    []string          `json:"inputs"` // paths under /in, sorted
-	// Resume is set when this attempt starts from a checkpoint (DIST.md section 12): /ckpt then holds
+	// Resume is set when this attempt starts from a checkpoint (DIST.md section 14): /ckpt then holds
 	// that checkpoint's files. Absent on a fresh start (and /ckpt is empty).
 	Resume *ResumeDoc `json:"resume,omitempty"`
 	// Checkpoint tells the guest what checkpointing it gets; absent when the package does not support it.

@@ -5,7 +5,7 @@ import "time"
 // NoDevice returns a Device for a run that has no GPU slot but still needs the `gpu` wasm module
 // for its non-GPU imports (heartbeat, log, control_poll, checkpoint_commit): every GPU operation
 // fails with ErrDevice and a message saying so. It is what lets a CPU-only checkpointable guest
-// use the checkpoint ABI (DIST.md section 12).
+// use the checkpoint ABI (DIST.md section 14).
 func NoDevice() Device { return noDevice{} }
 
 type noDevice struct{}

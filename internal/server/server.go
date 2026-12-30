@@ -37,8 +37,9 @@ type Server struct {
 	log *slog.Logger
 	now func() time.Time
 
-	store  blobs.Store
-	tstore *trackStore
+	store   blobs.Store
+	tstore  *trackStore
+	blobSvc *blobs.Service
 
 	mu       sync.Mutex
 	jobs     map[string]*job
@@ -114,6 +115,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.store = store
 	s.tstore = &trackStore{Store: store, s: s}
+	s.blobSvc = &blobs.Service{Store: s.tstore}
 	s.loadBlobUse()
 	if err := s.loadJobs(); err != nil {
 		return nil, err
@@ -126,11 +128,15 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
+// BlobStats are cumulative counters of what the Blobs service has served (bytes, Get and range-Get
+// calls): how much of a blob a lazy job really pulled.
+func (s *Server) BlobStats() blobs.ServiceStats { return s.blobSvc.Stats() }
+
 // Register adds the Coordinator, Jobs and Blobs services to gs.
 func (s *Server) Register(gs *grpc.Server) {
 	pb.RegisterCoordinatorServer(gs, &coordSvc{s: s})
 	pb.RegisterJobsServer(gs, &jobsSvc{s: s})
-	pb.RegisterBlobsServer(gs, &blobs.Service{Store: s.tstore})
+	pb.RegisterBlobsServer(gs, s.blobSvc)
 }
 
 // GRPCOptions returns the server options Serve uses: TLS credentials, auth interceptors,

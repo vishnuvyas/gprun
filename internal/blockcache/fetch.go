@@ -23,12 +23,12 @@ type run struct {
 
 // scheduleLocked starts fetches for the blocks of [b0, b1] (inclusive, clamped) that are neither
 // present nor already in flight. e.mu must be held.
-func (e *entry) scheduleLocked(b0, b1 int64, demand bool, st *Stats) {
+func (e *entry) scheduleLocked(b0, b1 int64, demand bool, st *Stats) (started []int64) {
 	if b1 >= e.nblocks {
 		b1 = e.nblocks - 1
 	}
 	if e.state != stOK || e.data == nil {
-		return
+		return nil
 	}
 	cfg := &e.c.cfg
 	for b := b0; b <= b1; {
@@ -59,12 +59,14 @@ func (e *entry) scheduleLocked(b0, b1 int64, demand bool, st *Stats) {
 				f := &flight{done: make(chan struct{}), demand: demand, owner: st}
 				r.flights = append(r.flights, f)
 				e.inflight[i] = f
+				started = append(started, i)
 			}
 			e.act++
 			e.c.wg.Add(1)
 			go e.runFetch(r)
 		}
 	}
+	return started
 }
 
 func (e *entry) runFetch(r *run) {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gpurun/internal/blobs"
+	"gpurun/internal/blockcache"
 	"gpurun/internal/pb"
 	"gpurun/internal/shares"
 	"gpurun/internal/vfs"
@@ -19,6 +20,7 @@ const (
 	srcCache  = "cache"  // blob already in the worker's blob cache: no transfer
 	srcShared = "shared" // read in place from a shared file share
 	srcStream = "stream" // fetched from the server with Blobs.Get, then cached by digest
+	// srcLazy (lazy.go): not fetched up front; blocks arrive on first read, see lazy.go.
 )
 
 // inputPlan is the negotiated source of one job input.
@@ -31,7 +33,8 @@ type inputPlan struct {
 	elapsed time.Duration // time spent obtaining/verifying it
 	verify  shares.Method // srcShared: how it was verified
 	why     string        // why a preferred source was skipped (share unavailable, ...)
-	staged  string        // how it was placed in /in: link | symlink | copy
+	staged  string        // how it was placed in /in: link | symlink | copy | lazy
+	lazy    *blockcache.Handle
 }
 
 func (p *inputPlan) digest() string { return p.in.GetBlob().GetDigest() }
@@ -67,6 +70,10 @@ func (w *worker) planInputs(j *job) ([]*inputPlan, error) {
 			}
 			w.log.Warn("shared input unusable; falling back to streaming", "job", j.key.String(), "input", in.Path,
 				"share", sh.Root, "why", p.why)
+		}
+		if w.wantLazy(in) {
+			p.source, p.size = srcLazy, int64(in.Blob.Size)
+			continue
 		}
 		p.source, p.size = srcStream, int64(in.GetBlob().GetSize())
 	}
@@ -148,6 +155,10 @@ func (w *worker) emitInputSources(j *job, rec interface {
 		if p.staged != "" {
 			f["staged"] = p.staged
 		}
+		if p.lazy != nil {
+			sn := p.lazy.Snapshot()
+			f["block_size"], f["blocks"], f["present_blocks"] = sn.BlockSize, sn.Blocks, sn.PresentBlocks
+		}
 		if p.why != "" {
 			f["fallback_reason"] = p.why
 		}
@@ -167,6 +178,8 @@ func vfsInputs(plans []*inputPlan) []vfs.Input {
 	for _, p := range plans {
 		if p.source == srcShared {
 			out = append(out, vfs.Input{Path: p.in.Path, Source: p.abs})
+		} else if p.source == srcLazy {
+			out = append(out, vfs.Input{Path: p.in.Path, Lazy: p.lazy})
 		} else {
 			out = append(out, vfs.Input{Path: p.in.Path, Digest: p.digest()})
 		}

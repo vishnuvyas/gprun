@@ -93,6 +93,37 @@ func main() {
 		os.WriteFile("/out/big", make([]byte, n), 0o644)
 		fmt.Println("wrote big")
 		beatFor(60000)
+	case "lazy", "lazyslow": // read ranges "path@off:len" of lazy inputs, verify the pattern; write /out/lazy.txt
+		bad, reads := 0, 0
+		for _, spec := range os.Args[3:] {
+			at := strings.LastIndex(spec, "@")
+			path, rng := spec[:at], spec[at+1:]
+			var off, ln int
+			fmt.Sscanf(rng, "%d:%d", &off, &ln)
+			f, err := os.Open(path)
+			if err != nil {
+				fmt.Println("open error:", err)
+				os.Exit(4)
+			}
+			buf := make([]byte, ln)
+			got, err := f.ReadAt(buf, int64(off))
+			if err != nil && got < ln && err.Error() != "EOF" {
+				fmt.Println("read error:", err)
+				os.Exit(5)
+			}
+			for j := 0; j < got; j++ {
+				if buf[j] != byte(uint64(off+j)*131+(uint64(off+j)>>8)*7+(uint64(off+j)>>20)*13) {
+					bad++
+				}
+			}
+			f.Close()
+			reads++
+			if mode == "lazyslow" {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		fmt.Printf("lazy reads=%d bad=%d\n", reads, bad)
+		os.WriteFile("/out/lazy.txt", []byte(fmt.Sprintf("reads=%d bad=%d", reads, bad)), 0o644)
 	case "chatty": // n lines, quickly
 		for i := 0; i < n; i++ {
 			fmt.Println("line", i, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
@@ -169,10 +200,14 @@ type fakeServer struct {
 
 	sessions chan *srvSession
 	gets     map[string]int // Blobs.Get calls per digest (guarded by mu)
+	svc      *blobs.Service // the Blobs service (its Stats() count bytes sent)
+	getHook  atomic.Pointer[func(*pb.GetRequest, pb.Blobs_GetServer) (pb.Blobs_GetServer, error)]
+	manHook  atomic.Pointer[func(*pb.ManifestRequest, *pb.ManifestResponse, error) (*pb.ManifestResponse, error)]
 	pb.UnimplementedCoordinatorServer
 }
 
-// countingBlobs is the real Blobs service that records every Get.
+// countingBlobs is the real Blobs service that records every Get. Tests can intercept Get
+// (getHook may fail the call or wrap the stream) and post-process Manifest (manHook).
 type countingBlobs struct {
 	*blobs.Service
 	f *fakeServer
@@ -185,7 +220,21 @@ func (c *countingBlobs) Get(req *pb.GetRequest, st pb.Blobs_GetServer) error {
 	}
 	c.f.gets[req.Digest]++
 	c.f.mu.Unlock()
+	if h := c.f.getHook.Load(); h != nil {
+		var err error
+		if st, err = (*h)(req, st); err != nil {
+			return err
+		}
+	}
 	return c.Service.Get(req, st)
+}
+
+func (c *countingBlobs) Manifest(ctx context.Context, req *pb.ManifestRequest) (*pb.ManifestResponse, error) {
+	r, err := c.Service.Manifest(ctx, req)
+	if h := c.f.manHook.Load(); h != nil {
+		return (*h)(req, r, err)
+	}
+	return r, err
 }
 
 // getCount is the number of Blobs.Get calls seen for digest ("" = all digests).
@@ -208,7 +257,7 @@ func newFakeServer(t *testing.T) *fakeServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeServer{t: t, store: store, sessions: make(chan *srvSession, 64), statusInterval: 15}
+	f := &fakeServer{t: t, store: store, sessions: make(chan *srvSession, 64), statusInterval: 15, svc: &blobs.Service{Store: store}}
 	f.start()
 	t.Cleanup(func() {
 		f.mu.Lock()
@@ -233,7 +282,7 @@ func (f *fakeServer) start() {
 		return h(s, ss)
 	}))
 	pb.RegisterCoordinatorServer(srv, f)
-	pb.RegisterBlobsServer(srv, &countingBlobs{Service: &blobs.Service{Store: f.store}, f: f})
+	pb.RegisterBlobsServer(srv, &countingBlobs{Service: f.svc, f: f})
 	f.mu.Lock()
 	f.lis, f.srv = lis, srv
 	f.mu.Unlock()

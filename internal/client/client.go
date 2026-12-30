@@ -27,6 +27,7 @@ import (
 	"gpurun/internal/runner"
 
 	"gpurun/internal/blobs"
+	"gpurun/internal/blockcache"
 	"gpurun/internal/events"
 	"gpurun/internal/gpu"
 	"gpurun/internal/node"
@@ -67,8 +68,9 @@ type worker struct {
 	dev      gpu.Device // nil: CPU-only worker (a *lockedDevice otherwise)
 	rawDev   gpu.Device
 	store    blobs.Store
-	shares   *shares.Set   // configured shared file shares (never nil after newWorker)
-	shareIdx *shares.Index // verification results for shared inputs
+	lazy     *blockcache.Cache // partial blobs of lazy inputs (never nil after newWorker)
+	shares   *shares.Set       // configured shared file shares (never nil after newWorker)
+	shareIdx *shares.Index     // verification results for shared inputs
 	blobsC   pb.BlobsClient
 	coord    pb.CoordinatorClient
 	conn     *grpc.ClientConn
@@ -252,6 +254,14 @@ func newWorker(cfg Config) (*worker, error) {
 		}
 		return nil, err
 	}
+	if w.lazy, err = w.newLazyCache(); err != nil {
+		w.bgStop()
+		w.conn.Close()
+		if w.rawDev != nil {
+			w.rawDev.Close()
+		}
+		return nil, fmt.Errorf("client: lazy cache: %w", err)
+	}
 
 	// Results spooled by a previous process: deliver them (they are listed in every Hello).
 	for _, res := range w.spool.load(log) {
@@ -265,6 +275,9 @@ func newWorker(cfg Config) (*worker, error) {
 func (w *worker) close() {
 	w.bgStop()
 	w.wg.Wait()
+	if w.lazy != nil {
+		w.lazy.Close()
+	}
 	if w.wasmCache != nil {
 		w.wasmCache.Close(context.Background())
 	}
@@ -794,7 +807,24 @@ func (w *worker) gc() {
 		}
 	}
 	w.mu.Unlock()
-	if n, err := w.store.GC(w.cfg.CacheBytes, protect); err != nil {
+	if w.lazy != nil {
+		// Partial lazy blobs share the cache budget with complete blobs. They go first (LRU, never
+		// one a job holds); a partial idle for a week goes regardless.
+		room := w.cfg.CacheBytes - w.store.TotalSize()
+		if room < 0 {
+			room = 0
+		}
+		if n := w.lazy.GC(room, protect); n > 0 {
+			w.log.Info("lazy partial gc", "evicted", n)
+		}
+	}
+	limit := w.cfg.CacheBytes
+	if w.lazy != nil {
+		if limit -= w.lazy.TotalBytes(); limit < 0 {
+			limit = 0
+		}
+	}
+	if n, err := w.store.GC(limit, protect); err != nil {
 		w.log.Warn("blob cache gc", "err", err)
 	} else if n > 0 {
 		w.log.Info("blob cache gc", "evicted", n)

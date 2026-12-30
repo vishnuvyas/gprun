@@ -31,6 +31,18 @@ type Config struct {
 	// point at a share are read in place, read-only; only the names are announced to the server.
 	Shares map[string]string
 
+	// Lazy inputs (DIST.md section 10). Zero values take the defaults.
+	NoLazy           bool          // never serve an input lazily (LAZY_ON requests stream instead)
+	LazyMinSize      int64         // LAZY_AUTO inputs of at least this many bytes are lazy (0: never automatically)
+	LazyBlockSize    int64         // cache block size, a multiple of 1 MiB (default 4 MiB)
+	LazyParallel     int           // concurrent range streams per worker (default 4)
+	LazyReadAhead    int64         // bytes prefetched after sequential reads (0: default 16 MiB; <0: off)
+	LazyFill         bool          // fetch the rest of a lazy input in the background while a job holds it
+	LazyStallTimeout time.Duration // abort a range stream that delivers nothing for this long (default 2m)
+	// Retry budget of a block fetch (defaults: the staging policy, 1s doubling to 30s, 12 failures).
+	LazyRetryMin, LazyRetryMax time.Duration
+	LazyMaxFails               int
+
 	// NewDevice creates the GPU device used by jobs (called once per process, reused by every
 	// job). Default gpu.NewWGPU. Tests pass a func returning gpu.NewFake().
 	NewDevice func() (gpu.Device, error)

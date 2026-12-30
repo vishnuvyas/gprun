@@ -72,6 +72,7 @@ type job struct {
 	cancelWhy   string
 	end         *runEnd
 	forceExited bool
+	lazy        *lazyJob // nil until the inputs are planned
 }
 
 func (j *job) phase() pb.JobPhase { return pb.JobPhase(j.ph.Load()) }
@@ -238,8 +239,8 @@ func (w *worker) checkSpec(spec *pb.JobSpec) ([]string, string) {
 				return nil, fmt.Sprintf("invalid digest for input %q", in.Path)
 			}
 			digests = append(digests, in.Blob.Digest)
-			if !haveShare && !w.store.Has(in.Blob.Digest) {
-				need += in.Blob.Size
+			if !haveShare && !w.store.Has(in.Blob.Digest) && !w.wantLazy(in) {
+				need += in.Blob.Size // a lazy input only needs the blocks it touches
 			}
 		}
 	}
@@ -458,6 +459,15 @@ func (w *worker) process(j *job) *pb.JobResult {
 		}
 		return w.failure(j, "host_error", err, true)
 	}
+	lz := w.newLazyJob(j)
+	defer lz.close()
+	if err := w.openLazy(j, plans, lz); err != nil {
+		if j.workCtx.Err() != nil {
+			return w.canceledResult(j)
+		}
+		return w.failure(j, "host_error", err, true)
+	}
+	j.lazy = lz
 	if err := w.fetchStream(j, plans); err != nil {
 		if j.workCtx.Err() != nil {
 			return w.canceledResult(j)
@@ -540,6 +550,22 @@ func (w *worker) process(j *job) *pb.JobResult {
 	w.sendState(j, pb.JobPhase_PHASE_RUNNING)
 	runCtx, runCancel := context.WithCancel(j.workCtx)
 	var wd sync.WaitGroup
+	if len(lz.inputs) > 0 {
+		// A fatal lazy read error stops the run (fail fast); stats are reported while it runs.
+		wd.Add(1)
+		go func() {
+			defer wd.Done()
+			select {
+			case <-lz.failCh:
+				runCancel()
+			case <-runCtx.Done():
+			}
+		}()
+		if rec != nil {
+			wd.Add(1)
+			go func() { defer wd.Done(); lz.statsLoop(runCtx, rec) }()
+		}
+	}
 	wd.Add(1)
 	go func() {
 		defer wd.Done()
@@ -555,16 +581,31 @@ func (w *worker) process(j *job) *pb.JobResult {
 		CompilationCache: w.wasmCache,
 		FS:               layout.FS,
 		ForceExit:        func(c int) { w.onForceExit(j, c) },
+		// Bytes of a lazy input arriving count as liveness for the heartbeat watchdog.
+		Liveness: lz.liveness,
+		// A blocked lazy read gives up when the run is torn down (timeout, watchdog stall, cancel).
+		OnRunContext: func(ctx context.Context) { context.AfterFunc(ctx, lz.cancel) },
 	}, io.Discard, io.Discard, spec.Args)
 	elapsed := time.Since(start)
 	runCancel()
 	wd.Wait()
+	if len(lz.inputs) > 0 && lz.failure() == nil && j.workCtx.Err() == nil {
+		lz.finish(j.workCtx) // whole-file sha256 + promotion of fully present inputs
+	}
 	if rec != nil {
+		lz.emitStats(rec, true)
 		rec.SetSink(nil)
 		rec.Close()
 	}
 
 	reason, errStr := w.decideReason(j, code, runErr)
+	if f := lz.failure(); f != nil && j.cancelReason() == "" {
+		// The guest saw an I/O error (or was stopped because of it): the real cause is the host's.
+		reason, errStr = "host_error", f.text()
+		if code == 0 {
+			code = 1
+		}
+	}
 	res := &pb.JobResult{
 		JobId: j.key.id, Attempt: j.key.attempt, ExitCode: int32(code), Reason: reason, Error: errStr,
 		ElapsedMs: uint64(elapsed.Milliseconds()),

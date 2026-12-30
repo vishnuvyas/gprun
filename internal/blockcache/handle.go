@@ -178,6 +178,7 @@ func (h *Handle) ensure(b0, b1 int64) error {
 		}
 	}()
 	first := true
+	own := map[int64]bool{} // blocks this call started fetching: not "hits", however soon they land
 	for b := b0; b <= b1; b++ {
 		counted := false
 		for {
@@ -192,7 +193,7 @@ func (h *Handle) ensure(b0, b1 int64) error {
 				return ErrClosed
 			}
 			if e.hasLocked(b) {
-				if !counted {
+				if !counted && !own[b] {
 					h.st.BlocksHit.Add(1)
 					if e.ra[b] {
 						delete(e.ra, b)
@@ -204,7 +205,9 @@ func (h *Handle) ensure(b0, b1 int64) error {
 			}
 			f := e.inflight[b]
 			if f == nil {
-				e.scheduleLocked(b, b1, true, &h.st)
+				for _, x := range e.scheduleLocked(b, b1, true, &h.st) {
+					own[x] = true
+				}
 				f = e.inflight[b]
 				if f == nil {
 					e.mu.Unlock()

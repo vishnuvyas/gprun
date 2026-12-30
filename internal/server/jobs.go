@@ -434,6 +434,12 @@ func (s *Server) validateSpec(spec *pb.JobSpec) error {
 		} else if in.Verify != pb.VerifyPolicy_VERIFY_AUTO {
 			return fmt.Errorf("input %q: verify policy needs a shared path", in.Path)
 		}
+		if _, ok := pb.LazyMode_name[int32(in.Lazy)]; !ok {
+			return fmt.Errorf("input %q: unknown lazy mode %d", in.Path, in.Lazy)
+		}
+		if in.Lazy == pb.LazyMode_LAZY_ON && in.Blob == nil {
+			return fmt.Errorf("input %q: lazy needs a blob (a shared-only input has nothing to fetch on demand)", in.Path)
+		}
 		paths = append(paths, in.Path)
 	}
 	if err := checkPaths("inputs", paths); err != nil {
@@ -492,6 +498,7 @@ func (s *Server) checkBlobs(spec *pb.JobSpec) error {
 		if r.Size != 0 && uint64(size) != r.Size {
 			return status.Errorf(codes.InvalidArgument, "blob %s has size %d, spec says %d", r.Digest, size, r.Size)
 		}
+		r.Size = uint64(size) // workers decide lazy vs full download by size: never leave it unset
 	}
 	if len(missing) > 0 {
 		if len(missing) > 5 {

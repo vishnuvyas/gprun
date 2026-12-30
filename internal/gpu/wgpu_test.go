@@ -361,7 +361,7 @@ func BenchmarkDispatchSync1024(b *testing.B) {
 func TestProgressVisibleWhileBlocked(t *testing.T) {
 	d := newDev(t)
 	defer d.Close()
-	m := setupMatmul(t, d, 1024) // ~15ms per dispatch
+	m := setupMatmul(t, d, 1024)
 	if !d.LastProgress().IsZero() {
 		t.Fatal("no progress expected before any work completed")
 	}
@@ -390,10 +390,15 @@ func TestProgressVisibleWhileBlocked(t *testing.T) {
 		}
 	}()
 
-	const dispatches = 200 // ~3s of GPU work in total
+	// Queue work by wall-clock target rather than a fixed dispatch count: per-dispatch speed
+	// varies widely across GPUs, and completion updates are batched at roughly queueAge cadence,
+	// so a fixed count can finish in too few cadence periods to observe steady progress.
+	const target = 3 * time.Second
 	start := time.Now()
-	for i := 0; i < dispatches; i++ {
+	dispatches := 0
+	for time.Since(start) < target {
 		ok(t, d, m.dispatch(d))
+		dispatches++
 	}
 	ok(t, d, d.Sync())
 	total := time.Since(start)
@@ -402,12 +407,14 @@ func TestProgressVisibleWhileBlocked(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	t.Logf("dispatch+sync took %v; %d distinct progress stamps; max staleness %v", total, len(seen), maxGap)
-	if total < 500*time.Millisecond {
-		t.Skipf("GPU finished too fast (%v) to observe progress", total)
-	}
-	if len(seen) < 8 {
-		t.Errorf("only %d progress updates during %v of GPU work", len(seen), total)
+	t.Logf("%d dispatches, dispatch+sync took %v; %d distinct progress stamps; max staleness %v",
+		dispatches, total, len(seen), maxGap)
+	// Completions are observed in batches at roughly queueAge cadence. Require at least half
+	// the cadence-implied updates (with a floor of 8) so the test still detects progress that
+	// only appears at the very start/end, without being tied to a particular GPU's speed.
+	wantUpdates := max(8, int(total/(2*queueAge)))
+	if len(seen) < wantUpdates {
+		t.Errorf("only %d progress updates during %v of GPU work (want >= %d)", len(seen), total, wantUpdates)
 	}
 	if maxGap > time.Second {
 		t.Errorf("progress went stale for %v while work was flowing", maxGap)

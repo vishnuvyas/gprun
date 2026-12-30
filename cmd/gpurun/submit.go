@@ -55,6 +55,10 @@ const submitUsage = `usage: gpurun submit [--server HOST:PORT] [flags] PKG.tar [
   --timeout S               overall time limit, seconds or a duration like 90m
   --heartbeat-timeout S     guest liveness limit, seconds or a duration
   --max-output SIZE         output size limit (e.g. 2GiB)
+  --checkpoint-every DUR    ask the guest for a checkpoint every DUR (e.g. 10m; at least the package's
+                            checkpoint.min_interval_seconds); the guest takes it at its next safe point. The package
+                            must declare checkpoint.supported. After a lost worker the next attempt resumes from the latest one
+  --max-checkpoint SIZE     limit on the size of the files in /ckpt (default: the manifest's, 1 GiB)
   --wait, --follow          stream the job's events until it ends, download outputs, exit with its exit code
   --out DIR                 where --wait puts outputs (default ./<job_id>-out)
 Prints the job id on stdout. With --wait the exit code is the job's (0 ok, 124 timeout, 125 heartbeat,
@@ -91,6 +95,8 @@ type submitOpts struct {
 	timeout    secondsFlag
 	hbTimeout  secondsFlag
 	maxOut     sizeFlag
+	maxCkpt    sizeFlag
+	ckptEvery  time.Duration
 	wait       bool
 	out        string
 }
@@ -181,6 +187,8 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	fl.Var(&o.timeout, "timeout", "")
 	fl.Var(&o.hbTimeout, "heartbeat-timeout", "")
 	fl.Var(&o.maxOut, "max-output", "")
+	fl.DurationVar(&o.ckptEvery, "checkpoint-every", 0, "")
+	fl.Var(&o.maxCkpt, "max-checkpoint", "")
 	fl.BoolVar(&o.wait, "wait", false, "")
 	follow := fl.Bool("follow", false, "")
 	fl.StringVar(&o.out, "out", "", "")
@@ -200,6 +208,8 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 		err = usagef("submit: --no-lazy contradicts --input-lazy")
 	case o.cpuSlots < 1 || o.cpuSlots > 1024:
 		err = usagef("submit: --cpu-slots must be between 1 and 1024")
+	case o.ckptEvery < 0:
+		err = usagef("submit: --checkpoint-every must be positive")
 	case o.out != "" && !o.wait:
 		err = usagef("submit: --out needs --wait (or --follow)")
 	case o.conn.server == "":
@@ -422,7 +432,16 @@ func cmdSubmit(args []string, stdout, stderr io.Writer) int {
 			CpuSlots: uint32(o.cpuSlots),
 			Worker:   o.worker,
 		},
-		Limits: &pb.JobLimits{TimeoutSeconds: o.timeout.secs, HeartbeatTimeoutSeconds: o.hbTimeout.secs, MaxOutputBytes: o.maxOut.n},
+		Limits: &pb.JobLimits{TimeoutSeconds: o.timeout.secs, HeartbeatTimeoutSeconds: o.hbTimeout.secs, MaxOutputBytes: o.maxOut.n,
+			MaxCheckpointBytes: o.maxCkpt.n},
+		Checkpoint: &pb.CheckpointSpec{
+			Supported:          p.Manifest.Checkpoint.Supported,
+			MinIntervalSeconds: uint32(p.Manifest.Checkpoint.MinIntervalSeconds),
+			EverySeconds:       uint32((o.ckptEvery + time.Second - 1) / time.Second),
+		},
+	}
+	if o.ckptEvery > 0 && !p.Manifest.Checkpoint.Supported {
+		return fail(stderr, errors.New("--checkpoint-every: the package does not declare checkpoint support (manifest checkpoint.supported)"))
 	}
 	if spec.Name == "" {
 		spec.Name = p.Manifest.Name
@@ -584,6 +603,20 @@ func waitJob(ctx context.Context, cli *submit.Client, conn *connFlags, id, outDi
 // whether or not --require-gpu was given, since a worker gives the gpu module only to jobs that
 // hold one.
 func usesGPU(p *pkg.Package) bool {
+	if p.Manifest.Checkpoint.Supported {
+		// A checkpoint-capable guest imports the gpu module for heartbeat/log/control_poll/
+		// checkpoint_commit even when it computes on the CPU: it needs a GPU slot only if it
+		// imports something that touches the GPU.
+		names, _ := pkg.ImportNames(p.Wasm, "gpu")
+		for _, n := range names {
+			switch n {
+			case "heartbeat", "log", "last_error", "control_poll", "checkpoint_commit":
+			default:
+				return true
+			}
+		}
+		return false
+	}
 	ok, _ := pkg.ImportsModule(p.Wasm, "gpu")
 	return ok
 }

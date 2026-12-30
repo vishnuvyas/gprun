@@ -36,3 +36,9 @@ func logImport(level int32, msg unsafe.Pointer, msgLen uint32, fields unsafe.Poi
 
 //go:wasmimport gpu heartbeat
 func heartbeatImport(step, total int64) uint32
+
+//go:wasmimport gpu control_poll
+func controlPoll() uint32
+
+//go:wasmimport gpu checkpoint_commit
+func checkpointCommit(step int64, meta unsafe.Pointer, n uint32) uint32

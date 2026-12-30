@@ -22,3 +22,6 @@ func logImport(level int32, msg unsafe.Pointer, msgLen uint32, fields unsafe.Poi
 	return 0
 }
 func heartbeatImport(step, total int64) uint32 { return 0 }
+
+func controlPoll() uint32                                               { return 0 }
+func checkpointCommit(step int64, meta unsafe.Pointer, n uint32) uint32 { return 6 }

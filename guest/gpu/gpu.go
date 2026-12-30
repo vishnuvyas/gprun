@@ -15,7 +15,8 @@ const (
 )
 
 // Errno values returned by the host.
-var errnoNames = map[uint32]string{1: "invalid handle", 2: "out of range", 3: "validation/compile error", 4: "device error", 5: "other error"}
+var errnoNames = map[uint32]string{1: "invalid handle", 2: "out of range", 3: "validation/compile error", 4: "device error", 5: "other error",
+	6: "checkpointing not enabled", 7: "checkpoint too large", 8: "checkpoint I/O error"}
 
 // Error is a host error including the host's last_error text.
 type Error struct {

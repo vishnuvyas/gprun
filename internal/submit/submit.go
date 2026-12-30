@@ -132,6 +132,45 @@ func (c *Client) Cancel(ctx context.Context, jobID string) (pb.JobStatus, error)
 	return r.GetStatus(), nil
 }
 
+// Pause asks the job's worker to block the guest at its next host call. timeoutS > 0 makes the
+// worker give up (the job runs on) if the guest has not reached one by then. It returns the status
+// after the request (PAUSING, or PAUSED when it already was).
+func (c *Client) Pause(ctx context.Context, jobID string, timeoutS uint32) (pb.JobStatus, error) {
+	r, err := c.jobs.Pause(ctx, &pb.PauseRequest{JobId: jobID, TimeoutS: timeoutS})
+	if err != nil {
+		return 0, err
+	}
+	return r.GetStatus(), nil
+}
+
+// Resume undoes Pause and returns the status after the request.
+func (c *Client) Resume(ctx context.Context, jobID string) (pb.JobStatus, error) {
+	r, err := c.jobs.Resume(ctx, &pb.JobRef{JobId: jobID})
+	if err != nil {
+		return 0, err
+	}
+	return r.GetStatus(), nil
+}
+
+// Checkpoint asks the running guest for a checkpoint at its next safe point. With waitS > 0 it
+// waits that long for the commit (the response's Checkpoint is set when it arrived in time).
+func (c *Client) Checkpoint(ctx context.Context, jobID string, waitS uint32) (*pb.CheckpointJobResponse, error) {
+	return c.jobs.Checkpoint(ctx, &pb.CheckpointJobRequest{JobId: jobID, WaitTimeoutS: waitS})
+}
+
+// Checkpoints lists the checkpoints the server holds for a job, oldest first.
+func (c *Client) Checkpoints(ctx context.Context, jobID string) ([]*pb.CheckpointRef, error) {
+	var out *pb.CheckpointsResponse
+	err := retry(ctx, func() (err error) {
+		out, err = c.jobs.Checkpoints(ctx, &pb.JobRef{JobId: jobID})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.GetCheckpoints(), nil
+}
+
 // Workers lists registered workers.
 func (c *Client) Workers(ctx context.Context) ([]*pb.WorkerInfo, error) {
 	var out *pb.WorkersResponse

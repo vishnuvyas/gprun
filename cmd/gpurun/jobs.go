@@ -22,10 +22,18 @@ const jobsUsage = `usage: gpurun jobs [--server HOST:PORT ...] <command>
   watch  ID [--from SEQ] [--no-follow]                            replay and follow a job's events;
                                                                   exits with the job's exit code once it ended
   cancel ID                                                       cancel a job
+  pause  ID [--timeout DUR]                                       block the guest at its next host call (PAUSING, then
+                                                                  PAUSED); slots stay held, the timeout and watchdog clocks stop.
+                                                                  --timeout: give up (the job runs on) if the guest
+                                                                  makes no host call within DUR (a CPU-bound guest cannot be paused)
+  resume ID                                                       undo pause
+  checkpoint ID [--wait DUR]                                      ask the guest for a checkpoint at its next safe point;
+                                                                  --wait waits for it to be committed and uploaded
+  checkpoints ID [--json]                                         list the checkpoints the server holds (seq, step, size, age)
   fetch  ID [--out DIR]                                           download a finished job's outputs
 Connection flags (--server, --token-file, --tls-ca, --tls-server-name, --insecure) go before or after
 the command; defaults come from $GPURUN_SERVER and $GPURUN_TOKEN.
-Statuses: queued, offered, staging, running, uploading, succeeded, failed, canceled.
+Statuses: queued, offered, staging, running, uploading, succeeded, failed, canceled, pausing, paused.
 `
 
 const workersUsage = `usage: gpurun workers [--server HOST:PORT ...] [--json]
@@ -124,6 +132,62 @@ func cmdJobs(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		needID = true
+	case "pause":
+		timeout := fl.Duration("timeout", 0, "")
+		run = func(c *clientCtx, id string) int {
+			st, err := c.cli.Pause(c.ctx, id, uint32(timeout.Round(time.Second)/time.Second))
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			fmt.Fprintf(stdout, "job %s: %s\n", id, st)
+			if st == pb.JobStatus_PAUSING {
+				fmt.Fprintln(stderr, "the guest is blocked at its next host call; a guest that never makes one (a CPU-bound loop) stays PAUSING")
+			}
+			return 0
+		}
+		needID = true
+	case "resume":
+		run = func(c *clientCtx, id string) int {
+			st, err := c.cli.Resume(c.ctx, id)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			fmt.Fprintf(stdout, "job %s: %s\n", id, st)
+			return 0
+		}
+		needID = true
+	case "checkpoint":
+		wait := fl.Duration("wait", 0, "")
+		run = func(c *clientCtx, id string) int {
+			r, err := c.cli.Checkpoint(c.ctx, id, uint32((*wait+time.Second-1)/time.Second))
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			if ck := r.GetCheckpoint(); ck != nil {
+				fmt.Fprintf(stdout, "checkpoint %d committed: step %d, %s, %d file(s), id %s\n", ck.GetSeq(), ck.GetStep(), humanSize(ck.GetTotalSize()), len(ck.GetFiles()), ck.GetCheckpointId())
+				return 0
+			}
+			fmt.Fprintln(stdout, r.GetMessage())
+			if *wait > 0 {
+				return 1 // asked to wait and nothing was committed
+			}
+			return 0
+		}
+		needID = true
+	case "checkpoints":
+		asJSON := fl.Bool("json", false, "")
+		run = func(c *clientCtx, id string) int {
+			cks, err := c.cli.Checkpoints(c.ctx, id)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			if *asJSON {
+				return printJSON(stdout, stderr, &pb.CheckpointsResponse{Checkpoints: cks})
+			}
+			printCheckpointTable(stdout, cks, time.Now())
+			return 0
+		}
+		needID = true
 	case "fetch":
 		out := fl.String("out", "", "")
 		run = func(c *clientCtx, id string) int {
@@ -182,7 +246,7 @@ func parseStatuses(s string) ([]pb.JobStatus, error) {
 	for _, p := range strings.Split(s, ",") {
 		v, ok := pb.JobStatus_value[strings.ToUpper(strings.TrimSpace(p))]
 		if !ok || v == 0 {
-			return nil, fmt.Errorf("unknown status %q (queued, offered, staging, running, uploading, succeeded, failed, canceled)", p)
+			return nil, fmt.Errorf("unknown status %q (queued, offered, staging, running, uploading, succeeded, failed, canceled, pausing, paused)", p)
 		}
 		out = append(out, pb.JobStatus(v))
 	}
@@ -200,13 +264,48 @@ func printJSON(stdout, stderr io.Writer, m proto.Message) int {
 
 func jobsMessage(jobs []*pb.JobInfo) proto.Message { return &pb.ListResponse{Jobs: jobs} }
 
+// ckptSummary is "#3 step 300 5m ago" for the newest checkpoint of a job, "-" when it has none.
+func ckptSummary(j *pb.JobInfo, now time.Time) string {
+	cs := j.GetCheckpoints()
+	if len(cs) == 0 {
+		return "-"
+	}
+	c := cs[len(cs)-1]
+	s := fmt.Sprintf("#%d step %d", c.GetSeq(), c.GetStep())
+	if t, ok := tsTime(c.GetCreated()); ok {
+		s += " " + humanDuration(now.Sub(t)) + " ago"
+	}
+	return s
+}
+
+func printCheckpointTable(w io.Writer, cks []*pb.CheckpointRef, now time.Time) {
+	if len(cks) == 0 {
+		fmt.Fprintln(w, "no checkpoints")
+		return
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SEQ\tSTEP\tSIZE\tFILES\tATTEMPT\tAGE\tID\tMETA")
+	for _, c := range cks {
+		age := "-"
+		if t, ok := tsTime(c.GetCreated()); ok {
+			age = humanDuration(now.Sub(t))
+		}
+		meta := string(c.GetMeta())
+		if len(meta) > 40 {
+			meta = meta[:37] + "..."
+		}
+		fmt.Fprintf(tw, "%d\t%d\t%s\t%d\t%d\t%s\t%s\t%s\n", c.GetSeq(), c.GetStep(), humanSize(c.GetTotalSize()), len(c.GetFiles()), c.GetAttempt(), age, c.GetCheckpointId(), dash(meta))
+	}
+	tw.Flush()
+}
+
 func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
 	if len(jobs) == 0 {
 		fmt.Fprintln(w, "no jobs")
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATUS\tWORKER\tSUBMITTED\tRUNTIME\tEXIT")
+	fmt.Fprintln(tw, "ID\tNAME\tSTATUS\tWORKER\tSUBMITTED\tRUNTIME\tEXIT\tCHECKPOINT")
 	for _, j := range jobs {
 		st := j.GetStatus().String()
 		if j.GetStatus() == pb.JobStatus_QUEUED && j.GetQueuePosition() > 0 {
@@ -233,7 +332,7 @@ func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
 		if worker == "" {
 			worker = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.GetJobId(), dash(j.GetSpec().GetName()), st, worker, sub, runtime, exit)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.GetJobId(), dash(j.GetSpec().GetName()), st, worker, sub, runtime, exit, ckptSummary(j, now))
 	}
 	tw.Flush()
 }
@@ -266,6 +365,16 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 		row("error", e)
 	}
 	row("worker", dash(j.GetWorkerName()))
+	if n := len(j.GetCheckpoints()); n > 0 {
+		row("checkpoints", fmt.Sprintf("%d kept, newest %s", n, ckptSummary(j, time.Now())))
+	}
+	if c := j.GetSpec().GetCheckpoint(); c != nil {
+		if !c.GetSupported() {
+			row("checkpoint", "not supported by the package (pause works, checkpoint does not)")
+		} else if c.GetEverySeconds() > 0 {
+			row("checkpoint", fmt.Sprintf("supported; automatic every %s", humanDuration(time.Duration(c.GetEverySeconds())*time.Second)))
+		}
+	}
 	if sl := j.GetSlots(); sl != nil && (len(sl.GetCpuSlots()) > 0 || sl.GpuIndex != nil) {
 		row("slots", slotsString(sl))
 	}
@@ -561,8 +670,12 @@ func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
 		if len(id) > 8 {
 			id = id[:8]
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			dash(x.GetName()), dash(id), state, gpuName, c.GetTotal().GetCpuCores(), cpuSlots, gpuSlots, len(x.GetRunningJobIds()),
+		jobsCol := fmt.Sprint(len(x.GetRunningJobIds()))
+		if n := len(x.GetPausedJobIds()); n > 0 {
+			jobsCol += fmt.Sprintf(" (%d paused)", n)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			dash(x.GetName()), dash(id), state, gpuName, c.GetTotal().GetCpuCores(), cpuSlots, gpuSlots, jobsCol,
 			humanSize(c.GetTotal().GetMemoryBytes()), humanSize(c.GetAvailable().GetMemoryBytes()),
 			dash(c.GetVersion()), dash(kvString(c.GetLabels())), dash(strings.Join(sortedBoolKeys(c.GetShares()), ",")), seen)
 	}

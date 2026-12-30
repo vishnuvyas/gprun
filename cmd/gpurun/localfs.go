@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"gpurun/internal/gpu"
 	"gpurun/internal/node"
@@ -17,7 +18,7 @@ import (
 // prepareLocalFS builds the guest filesystem for `gpurun run`: /in (an existing directory or an
 // empty one), /out (an existing/created directory or a temporary one), /tmp, /job/spec.json
 // and /node/info.json. Close removes only what it created (never --in or --out).
-func prepareLocalFS(p *pkg.Package, dev gpu.Device, args []string, opts runOptions) (*localFS, error) {
+func prepareLocalFS(p *pkg.Package, dev gpu.Device, args []string, opts runOptions, lck *localCkpt) (*localFS, error) {
 	in, out := opts.In, opts.Out
 	var inputs []string
 	if in != "" {
@@ -73,18 +74,29 @@ func prepareLocalFS(p *pkg.Package, dev gpu.Device, args []string, opts runOptio
 	if inputs == nil {
 		inputs = []string{}
 	}
-	layout, err := vfs.Prepare(vfs.Spec{
-		Dir: scratch,
-		Job: vfs.JobDoc{
-			JobID: "local", Name: p.Manifest.Name, Attempt: 1, Args: args, Params: params,
-			Labels: map[string]string{}, Submitter: submitterName(),
-			Limits: vfs.Limits{TimeoutSeconds: uint32(lim.TimeoutSeconds), HeartbeatTimeoutSeconds: hb},
-			Inputs: inputs,
-		},
+	jobDoc := vfs.JobDoc{
+		JobID: "local", Name: p.Manifest.Name, Attempt: 1, Args: args, Params: params,
+		Labels: map[string]string{}, Submitter: submitterName(),
+		Limits: vfs.Limits{TimeoutSeconds: uint32(lim.TimeoutSeconds), HeartbeatTimeoutSeconds: hb},
+		Inputs: inputs,
+	}
+	if lck != nil {
+		jobDoc.Checkpoint = &vfs.CheckpointDoc{MaxBytes: lck.maxBytes, MinIntervalSeconds: uint32(p.Manifest.Checkpoint.MinIntervalSeconds),
+			EverySeconds: uint32(opts.CkptEvery / time.Second)}
+	}
+	ckFiles, resumeDoc := lck.vfsResume()
+	jobDoc.Resume = resumeDoc
+	spec := vfs.Spec{
+		Dir:      scratch,
+		Job:      jobDoc,
 		Node:     capsToNodeDoc(caps),
 		LocalIn:  in,
 		LocalOut: out,
-	})
+	}
+	if lck != nil {
+		spec.CkptFiles, spec.CkptStore = ckFiles, lck.store
+	}
+	layout, err := vfs.Prepare(spec)
 	if err != nil {
 		os.RemoveAll(scratch)
 		return nil, err

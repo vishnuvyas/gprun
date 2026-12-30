@@ -109,3 +109,56 @@ func (r *wasmReader) limits() {
 		r.u32() // max
 	}
 }
+
+// ImportNames lists the names of the functions the wasm binary imports from the given module
+// (import section only, no compile). `gpurun submit` uses it to tell a guest that only needs the
+// gpu module for heartbeat/log/checkpointing from one that uses the GPU.
+func ImportNames(wasm []byte, module string) ([]string, error) {
+	if len(wasm) < 8 || string(wasm[:4]) != "\x00asm" {
+		return nil, errors.New("not a wasm binary")
+	}
+	r := &wasmReader{b: wasm, p: 8}
+	var names []string
+	for r.p < len(r.b) {
+		id := r.byte()
+		size := r.u32()
+		if r.err != nil {
+			return nil, r.err
+		}
+		end := r.p + int(size)
+		if int(size) < 0 || end > len(r.b) || end < r.p {
+			return nil, errors.New("truncated wasm section")
+		}
+		if id != 2 {
+			r.p = end
+			continue
+		}
+		n := r.u32()
+		for i := uint32(0); i < n && r.err == nil; i++ {
+			mod := r.name()
+			field := r.name()
+			switch kind := r.byte(); kind {
+			case 0:
+				r.u32()
+				if mod == module {
+					names = append(names, field)
+				}
+			case 1:
+				r.byte()
+				r.limits()
+			case 2:
+				r.limits()
+			case 3:
+				r.byte()
+				r.byte()
+			case 4:
+				r.byte()
+				r.u32()
+			default:
+				return nil, fmt.Errorf("unknown wasm import kind %d", kind)
+			}
+		}
+		return names, r.err
+	}
+	return names, nil
+}

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"gpurun/internal/ctl"
 	"gpurun/internal/events"
 	"gpurun/internal/pkg"
 	"gpurun/internal/runner"
@@ -21,7 +22,7 @@ import (
 
 const usage = `usage:
   gpurun pack <dir> <out.tar>
-  gpurun run  [--in DIR] [--out DIR] [--param k=v]... [--log-dir DIR] [--no-log] [--log-keep-weeks N] [--wasm-cache DIR|off] [--no-output-log] [--allow-sleep] [--heartbeat DUR] [--heartbeat-timeout DUR] <pkg.tar> [-- args...]
+  gpurun run  [--ckpt-dir DIR [--resume] [--ckpt-every DUR] [--ckpt-keep N]] [--control-file F] [--in DIR] [--out DIR] [--param k=v]... [--log-dir DIR] [--no-log] [--log-keep-weeks N] [--wasm-cache DIR|off] [--no-output-log] [--allow-sleep] [--heartbeat DUR] [--heartbeat-timeout DUR] <pkg.tar> [-- args...]
   gpurun info <pkg.tar>
   gpurun logs [--dir DIR] [--type T,...] [--level L] [<file>|latest]
 
@@ -140,6 +141,11 @@ func cmdRunArgs(args []string, stdout, stderr io.Writer) int {
 	hbTimeout := fl.Duration("heartbeat-timeout", 0, "override the manifest's guest heartbeat timeout (0 = use manifest)")
 	inDir := fl.String("in", "", "directory mounted read-only at /in in the guest (default: an empty one)")
 	outDir := fl.String("out", "", "directory mounted at /out for the guest's results, created if missing (default: a temporary one, removed afterwards)")
+	ckptDir := fl.String("ckpt-dir", "", "write checkpoints here (blobs + manifests; needs a package with checkpoint.supported)")
+	resume := fl.Bool("resume", false, "start from the newest checkpoint in --ckpt-dir (default: from scratch; new checkpoints still continue its numbering)")
+	ckptEvery := fl.Duration("ckpt-every", 0, "ask the guest for a checkpoint every DUR (needs --ckpt-dir)")
+	ckptKeep := fl.Int("ckpt-keep", 2, "checkpoints to keep in --ckpt-dir (0 = all)")
+	ctlFile := fl.String("control-file", "", "poll this file for commands, one per line: pause, resume, checkpoint, stop (SIGUSR1 = checkpoint, SIGUSR2 = pause/resume)")
 	var params kvFlag
 	fl.Var(&params, "param", "job parameter k=v, visible in /job/spec.json (repeatable)")
 	if err := fl.Parse(args); err != nil {
@@ -154,7 +160,7 @@ func cmdRunArgs(args []string, stdout, stderr io.Writer) int {
 	if len(extra) > 0 && extra[0] == "--" {
 		extra = extra[1:]
 	}
-	return cmdRun(path, extra, runOptions{WasmCache: *wasmCache, LogDir: *logDir, NoLog: *noLog, Heartbeat: *hb, HeartbeatTimeout: *hbTimeout, NoOutputCapture: *noOut, AllowSleep: *allowSleep, KeepWeeks: *keepWeeks, In: *inDir, Out: *outDir, Params: params}, stdout, stderr)
+	return cmdRun(path, extra, runOptions{WasmCache: *wasmCache, LogDir: *logDir, NoLog: *noLog, Heartbeat: *hb, HeartbeatTimeout: *hbTimeout, NoOutputCapture: *noOut, AllowSleep: *allowSleep, KeepWeeks: *keepWeeks, In: *inDir, Out: *outDir, Params: params, CkptDir: *ckptDir, Resume: *resume, CkptEvery: *ckptEvery, CkptKeep: *ckptKeep, ControlFile: *ctlFile}, stdout, stderr)
 }
 
 type runOptions struct {
@@ -171,6 +177,12 @@ type runOptions struct {
 	// in /job/spec.json. Empty In = an empty /in; empty Out = a temporary /out removed afterwards.
 	In, Out string
 	Params  map[string]string
+	// Local checkpoints (DIST.md section 12).
+	CkptDir     string
+	Resume      bool
+	CkptEvery   time.Duration
+	CkptKeep    int
+	ControlFile string
 }
 
 func cmdRun(path string, extra []string, opts runOptions, stdout, stderr io.Writer) int {
@@ -219,7 +231,14 @@ func cmdRun(path string, extra []string, opts runOptions, stdout, stderr io.Writ
 	}
 	defer dev.Close()
 
-	lfs, err := prepareLocalFS(p, dev, extra, opts)
+	lck, err := openLocalCkpt(p, opts)
+	if err != nil {
+		rec.Emit("run_end", map[string]any{"exit_code": 2, "reason": "host_error", "error": err.Error()})
+		closeLog(rec, stderr)
+		fmt.Fprintf(stderr, "gpurun: %v\n", err)
+		return 2
+	}
+	lfs, err := prepareLocalFS(p, dev, extra, opts, lck)
 	if err != nil {
 		rec.Emit("run_end", map[string]any{"exit_code": 1, "reason": "host_error", "error": err.Error()})
 		closeLog(rec, stderr)
@@ -242,7 +261,10 @@ func cmdRun(path string, extra []string, opts runOptions, stdout, stderr io.Writ
 		defer wcache.Close(context.Background())
 	}
 
-	code, err := runner.Run(ctx, p, dev, runner.Config{CompilationCache: wcache, Rec: rec, Heartbeat: opts.Heartbeat, HeartbeatTimeout: opts.HeartbeatTimeout, NoOutputCapture: opts.NoOutputCapture, SleepPrevented: sleepPrevented, LogsPruned: pruned, FS: lfs.FS}, stdout, stderr, extra)
+	ctrl := ctl.New()
+	stopCtl := lck.attach(ctx, ctrl, lfs.CkptDir(), opts, rec, stderr)
+	defer stopCtl()
+	code, err := runner.Run(ctx, p, dev, runner.Config{Control: ctrl, CompilationCache: wcache, Rec: rec, Heartbeat: opts.Heartbeat, HeartbeatTimeout: opts.HeartbeatTimeout, NoOutputCapture: opts.NoOutputCapture, SleepPrevented: sleepPrevented, LogsPruned: pruned, FS: lfs.FS}, stdout, stderr, extra)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(stderr, "gpurun: %v\n", err)
 	}

@@ -60,7 +60,7 @@ func TestPragmasAndSchema(t *testing.T) {
 	if get("busy_timeout") != "5000" {
 		t.Fatalf("busy_timeout %s", get("busy_timeout"))
 	}
-	if get("user_version") != "1" {
+	if get("user_version") != fmt.Sprint(SchemaVersion()) {
 		t.Fatalf("schema %s", get("user_version"))
 	}
 	// the queue index is used for the queue query

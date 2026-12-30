@@ -1,0 +1,1 @@
+{"info":{"jobId":"20260101-100100-bbbbbb","spec":{"name":"name-20260101-100100-bbbbbb","package":{"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000001","size":"10"}},"status":"RUNNING","workerName":"gpu-box","created":"2026-03-01T12:01:00Z","started":"2026-03-01T12:02:00Z"},"worker_id":"w-1","attempt":2,"offered":true,"max_attempts":3}

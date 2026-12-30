@@ -950,23 +950,27 @@ func (s *Store) Stats() (store.Stats, error) {
 func (s *Store) Path() string { return s.path }
 
 // Backup writes a consistent copy of the live database to dest (VACUUM INTO: a compacted,
-// standalone file; dest must not exist). It runs on a read connection, so the server keeps working.
+// standalone file; dest must not exist). It runs on its own connection, so the server keeps working.
 func (s *Store) Backup(dest string) error {
-	if _, err := os.Stat(dest); err == nil {
-		return fmt.Errorf("backup target %s already exists", dest)
-	}
 	if err := s.Sync0(); err != nil {
 		return err
 	}
-	// VACUUM INTO reads a snapshot and writes only dest; a dedicated connection keeps it
-	// independent of the read pool's query_only setting.
-	db, err := sql.Open("sqlite", dsnPlain(s.path))
+	return BackupFile(s.path, dest)
+}
+
+// BackupFile is Backup for a database file that is not open in this process (it never migrates or
+// otherwise modifies the source).
+func BackupFile(path, dest string) error {
+	if _, err := os.Stat(dest); err == nil {
+		return fmt.Errorf("backup target %s already exists", dest)
+	}
+	db, err := sql.Open("sqlite", dsnPlain(path))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	if _, err := db.Exec("VACUUM INTO ?", dest); err != nil {
-		return s.wrapErr(err)
+		return (&Store{path: path}).wrapErr(err)
 	}
 	return nil
 }

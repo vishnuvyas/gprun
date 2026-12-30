@@ -1,0 +1,1 @@
+{"info":{"jobId":"20260101-100000-aaaaaa","spec":{"name":"queued-job","package":{"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000001","size":"10"}},"status":"QUEUED","created":"2026-03-01T12:00:00Z"},"attempt":1,"max_attempts":3}

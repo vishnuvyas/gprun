@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -58,6 +59,7 @@ func newEnv(t *testing.T, mod func(*Config)) *env {
 		StatusInterval: time.Minute, ReconnectGrace: 5 * time.Second, RejectCooldown: 30 * time.Second,
 		Now: e.now,
 	}
+	e.cfg.Store = os.Getenv("GPURUN_TEST_STORE") // "" = default (sqlite); "files" runs the suite on the deprecated backend
 	if mod != nil {
 		mod(&e.cfg)
 	}

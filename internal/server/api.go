@@ -14,6 +14,10 @@ type Config struct {
 
 	Store  string // "sqlite" (default) or "files" (deprecated)
 	DBPath string // SQLite file; default <DataDir>/gpurun.db
+	// DBSynchronous is SQLite's synchronous level: "FULL" (default; every commit is fsynced, safe
+	// against power loss) or "NORMAL" (survives a process crash, may lose the newest commits on
+	// power loss).
+	DBSynchronous string
 
 	WorkerToken string // required unless AllowNoAuth
 	SubmitToken string // required unless AllowNoAuth

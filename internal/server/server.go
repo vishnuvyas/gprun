@@ -90,7 +90,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.DefaultMaxOutputBytes = 4 << 30
 	}
 	if cfg.Store == "" {
-		cfg.Store = StoreFiles // the SQLite backend becomes the default in a later commit
+		cfg.Store = StoreSQLite
 	}
 	if cfg.KeepWeeks < 0 {
 		cfg.KeepWeeks = 0

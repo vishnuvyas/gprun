@@ -14,7 +14,12 @@ import (
 
 const serveUsage = `usage: gpurun serve --data-dir DIR [flags]
   --listen ADDR             listen address (default :7070)
-  --data-dir DIR            job table, event logs and blobs live here (required)
+  --data-dir DIR            database (gpurun.db), blobs and state live here (required)
+  --store sqlite|files      job storage backend (default sqlite; "files" is the deprecated
+                            one-directory-per-job layout, kept one release)
+  --db-path FILE            SQLite file (default <data-dir>/gpurun.db)
+  --db-sync full|normal     SQLite fsync level: full (default) survives power loss;
+                            normal survives a crash of the process only
   --worker-token-file F     token workers must present (or $GPURUN_WORKER_TOKEN)
   --submit-token-file F     token submitters must present (or $GPURUN_SUBMIT_TOKEN)
   --token-file F            one token for both roles
@@ -63,6 +68,9 @@ func parseServe(args []string, stderr io.Writer) (*serveOpts, int) {
 	noAuth := fl.Bool("insecure-no-auth", false, "")
 	allowPlain := fl.Bool("allow-plaintext", false, "")
 	level := fl.String("log-level", "info", "")
+	storeKind := fl.String("store", server.StoreSQLite, "")
+	dbPath := fl.String("db-path", "", "")
+	dbSync := fl.String("db-sync", "full", "")
 	if ok, code := parseFlags(fl, args); !ok {
 		return nil, code
 	}
@@ -70,6 +78,22 @@ func parseServe(args []string, stderr io.Writer) (*serveOpts, int) {
 	if err != nil {
 		return nil, fail(stderr, wrapCmd("serve", err))
 	}
+	switch *storeKind {
+	case server.StoreSQLite, server.StoreFiles:
+	default:
+		return nil, fail(stderr, wrapCmd("serve", usagef("--store must be %q or %q, got %q", server.StoreSQLite, server.StoreFiles, *storeKind)))
+	}
+	if *storeKind == server.StoreFiles && *dbPath != "" {
+		return nil, fail(stderr, wrapCmd("serve", usagef("--db-path only applies to --store sqlite")))
+	}
+	switch strings.ToLower(*dbSync) {
+	case "full", "normal":
+	default:
+		return nil, fail(stderr, wrapCmd("serve", usagef("--db-sync must be full or normal, got %q", *dbSync)))
+	}
+	opts.cfg.Store = *storeKind
+	opts.cfg.DBPath = *dbPath
+	opts.cfg.DBSynchronous = strings.ToUpper(*dbSync)
 	return opts, 0
 }
 
@@ -159,7 +183,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	defer srv.Close()
 	ctx, stop := signalContext()
 	defer stop()
-	opts.cfg.Logger.Info("gpurun server listening", "addr", lis.Addr().String(), "data_dir", opts.cfg.DataDir, "tls", opts.cfg.TLS != nil, "version", version)
+	opts.cfg.Logger.Info("gpurun server listening", "addr", lis.Addr().String(), "data_dir", opts.cfg.DataDir, "store", opts.cfg.Store, "tls", opts.cfg.TLS != nil, "version", version)
 	if err := srv.Serve(ctx, lis); err != nil {
 		return fail(stderr, fmt.Errorf("serve: %w", err))
 	}

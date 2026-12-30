@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+# gpurun with the cgo wgpu backend on Linux: Vulkan, so a real GPU if the container can see one and
+# otherwise lavapipe/llvmpipe (Mesa's multi-threaded LLVM-JIT software Vulkan: AVX2/AVX-512 on
+# amd64, NEON on arm64). See DIST.md section 8.1. Build: `make image-vulkan [PLATFORM=linux/arm64]`.
+ARG GO_IMAGE=golang:1.27-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+# Go + the software Vulkan driver: the build stage, and (target `devtest`) what `make
+# test-linux-vulkan` runs the tests in.
+FROM ${GO_IMAGE} AS gobase
+RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers \
+ && rm -rf /var/lib/apt/lists/*
+
+FROM gobase AS devtest
+CMD ["sh"]
+
+FROM gobase AS build
+COPY . /src
+RUN --mount=type=cache,target=/cache \
+    GOCACHE=/cache/go-build GOMODCACHE=/cache/mod sh /src/docker/vulkan-build.sh /src /gpurun
+
+FROM ${RUNTIME_IMAGE}
+# libvulkan1: the loader wgpu dlopens (libvulkan.so.1). mesa-vulkan-drivers: lavapipe (and the
+# Intel/AMD Mesa drivers for /dev/dri passthrough). The NVIDIA ICD comes from the host through
+# the NVIDIA container toolkit, not from this image.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libvulkan1 mesa-vulkan-drivers ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 10001 --shell /usr/sbin/nologin gpurun
+COPY --from=build /gpurun /usr/local/bin/gpurun
+COPY docker/vulkan-entrypoint.sh /usr/local/bin/gpurun-entrypoint
+USER gpurun
+WORKDIR /home/gpurun
+# NVIDIA container toolkit: expose the driver's Vulkan ICD (graphics) next to compute.
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=graphics,compute,utility
+ENTRYPOINT ["/usr/local/bin/gpurun-entrypoint"]
+CMD ["--help"]

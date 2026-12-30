@@ -236,6 +236,70 @@ connected to a TLS server on the host (cert SAN `host.docker.internal`; a server
 Docker Desktop containers that way), announced `linux/amd64, no GPU`, and ran jobs submitted from the host, next to
 the native Apple-GPU worker. The same wasm ran unchanged on arm64 (wazero compiler) and amd64.
 
+### 8.1 Linux GPU workers: Vulkan and llvmpipe
+
+No Go code is involved: the existing cgo wgpu backend runs unchanged on Linux through Vulkan (cogentcore/webgpu ships
+wgpu-native for linux/amd64 and arm64; at run time wgpu `dlopen`s `libvulkan.so.1` and uses whatever Vulkan driver
+(ICD) the machine has). With a real GPU driver that is the GPU; without one, Mesa's **lavapipe/llvmpipe**
+(multi-threaded LLVM-JIT software Vulkan: AVX2 on amd64, NEON on arm64) is the fallback, device type `cpu`.
+
+**Makefile targets** (`GO_IMAGE ?= golang:1.27-bookworm`, `PLATFORM ?= linux/amd64`, `IMAGE ?= gpurun-vulkan`):
+
+| target | what |
+|---|---|
+| `make build-vulkan` | native cgo build on a Linux host with gcc: `bin/gpurun-vulkan`. On other hosts it prints a pointer to the Docker targets and fails |
+| `make build-linux-vulkan[-amd64\|-arm64]` | Docker build (`--platform linux/<arch>`, repo mounted read-only, named volume `gpurun-vk-cache-<arch>` for the Go caches, `make generate` inside, output chowned to you): `bin/gpurun-linux-vulkan-<arch>`. Dynamically linked glibc binary built on Debian bookworm: needs **glibc >= 2.34 (amd64) / 2.35 (arm64)**, and at run time `libvulkan.so.1` plus a Vulkan ICD (`apt install libvulkan1 mesa-vulkan-drivers`) |
+| `make image-vulkan` | `Dockerfile.vulkan`: multi-stage, runtime `debian:bookworm-slim` + libvulkan1 + mesa-vulkan-drivers + ca-certificates, runs as uid 10001, `ENTRYPOINT gpurun` (via a small script). ~540 MB |
+| `make test-linux-vulkan` | `go test ./internal/gpu` (cgo; `VK_RACE=1` for `-race`, `VK_TEST_ARGS=...`) under llvmpipe in a container for `PLATFORM`, then a smoke `gpurun run` of `vecscale` checked against the exact CPU result |
+| `make info-vulkan` | prints LP_NUM_THREADS, LP_NATIVE_VECTOR_WIDTH, CPU vector features, the installed ICDs and `client --list-gpus` (the llvmpipe device name carries LLVM version and vector width). Pass `DOCKER_ARGS='--gpus all'` or `'--device /dev/dri --group-add video'` to see real GPUs |
+
+**Running a worker.** `--gpu-slots auto` (the default) gives software devices no slot, so on a machine with only
+llvmpipe pass the index shown by `--list-gpus`:
+```
+docker run -d --name w gpurun-vulkan client --server HOST:7070 --token-file ... --tls-ca ... --gpu-slots 0
+```
+(`client --list-gpus` needs `--server` with this build; any value works: `vk-info` in the image does this for you.)
+Jobs with `--require-gpu` then run on it. The entrypoint sets `LP_NUM_THREADS` from the cgroup CPU quota when unset
+(Mesa counts the CPUs it can see, not the quota; `--cpus=2` on a 64-core host would otherwise start 64 rasteriser
+threads). `GPURUN_LLVMPIPE_AVX512=1` sets `LP_NATIVE_VECTOR_WIDTH=512` (a variable present in Mesa's lavapipe, 22.3 in
+bookworm; default 256 on AVX2 machines). Opt-in because 512-bit code can lower clocks; it only helps on a CPU with
+`avx512f`. Remember `--cpu-slots` is separate from the rasteriser threads.
+
+**Real GPUs.** NVIDIA: NVIDIA container toolkit, `docker run --gpus all` (the image sets
+`NVIDIA_DRIVER_CAPABILITIES=graphics,compute,utility`, which makes the toolkit mount the Vulkan ICD). AMD/Intel:
+`--device /dev/dri --group-add video --group-add render` (Mesa radv/anv drivers are in the image). Not tested here
+(no such hardware). Device choice: the worker indexes adapters in the order wgpu lists them (Vulkan loader order);
+`--list-gpus` shows the indices and `--gpu-slots auto` skips type `cpu`, so a machine with a real GPU and llvmpipe uses
+only the real GPU by default and `--gpu-slots 0,1` would give both a slot. Not tested with a real GPU present. The
+type already travels in each GPU slot's `GPUInfo.device_type` (`gpurun workers --json`); there is no label-based
+requirement for it, so to keep jobs off a CPU device put a label on the worker (`--label gpu=real`) and require it.
+
+**Performance, honestly.** llvmpipe is a CPU rasteriser/JIT behind the Vulkan API: far slower than a GPU (the 1024x1024
+matmul in the test suite took ~2.4 s per dispatch under Docker Desktop, amd64 via Rosetta, 10 cores, versus ~15 ms on
+an Apple M4), though multi-threaded and vectorised. Rosetta numbers are not meaningful as CPU performance. AVX-512
+cannot be tested here (Rosetta exposes AVX2 only).
+
+**Security.** llvmpipe needs no privileges, devices, or capabilities; the image runs as an unprivileged user. Real GPU
+passthrough exposes the device nodes to the container.
+
+**Verified (Docker Desktop on an Apple-silicon Mac, Mesa 22.3.6 / LLVM 15, no real Vulkan GPU).** Both binaries build;
+`make info-vulkan` finds `llvmpipe (LLVM 15.0.6, 256 bits)` on amd64 (arm64: 128 bits); `gpurun run` of `vecscale`
+in the image and in the test container gives the exact result on both architectures; a worker container
+(`--gpu-slots 0`, TLS to a host `gpurun serve` at `host.docker.internal`, cert SAN included) took a `--require-gpu`
+vecscale job from the host and returned a correct result (1M floats, 0 error).
+
+**Known limits (unmodified backend, reported, not fixed).**
+- `go test ./internal/gpu` under llvmpipe: everything passes except `TestProgressVisibleWhileBlocked`, which fails on
+  both amd64 and arm64: it queues 200 dispatches of a 1024x1024 matmul sized for a GPU (~15 ms each); on llvmpipe the run
+  took ~7.5 min and progress went stale for up to ~18 s (the first chunk is 8 dispatches of ~2.4 s each, and a dispatch
+  is the smallest unit of progress). `TestSyncWaitsOutSubmissionLongerThan5s` skips (the calibrated burn shader does not
+  slow down on llvmpipe, which is free to optimise the loop), so the 5 s wait-cap regression is not exercised there.
+- `gpurun client` in the amd64 image crashed at start-up in 3 of 4 tries ("Unknown gles3 minor version", a panic inside
+  `wgpuCreateInstance` when the worker opens its device with an explicit backend mask); it works on retry. That looks like an uninitialised field in the
+  cogentcore/webgpu v0.23 instance-extras struct (`CreateInstance` with `Backends` set); it was not seen with
+  `gpurun run` (no descriptor) or on arm64. Use `restart: on-failure` until it is fixed.
+- The stack was only exercised on llvmpipe; real-GPU selection when both are present was not tested.
+
 ## 9. Input sources: cache, shared file share, stream
 
 Every input (`InputFile`) can be fetched three ways. The **worker** chooses per input at job start, in this order:

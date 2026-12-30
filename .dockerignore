@@ -1,0 +1,7 @@
+.git
+.claude
+bin
+bench
+rustguest/.toolchain
+guest/dist
+*.tar

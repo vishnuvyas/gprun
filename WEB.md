@@ -180,6 +180,44 @@ Hard requirements (testable):
   `maxBufferSize`, `maxComputeWorkgroupStorageSize` etc. as needed by the package manifest; surface a clear
   error if the device cannot satisfy a shader/buffer.
 
+### 7.1 As built (stream C)
+
+Code: `internal/web/ui/preview/` (dependency-free ES modules; tests, test server and fixtures under `preview/test/`, see
+`preview/test/README.md`). Stream B only needs `import { PreviewPlayer } from './preview/player.js'` (same constructor and
+methods as above; states `idle|loading|running|stopping|stopped|finished|failed`). Details B and A rely on:
+
+* (stream C) **Serving**: all of `preview/*.js` (not `test/`) must be served same-origin with a JavaScript MIME type and the
+  COOP/COEP headers of section 2; the page, the module workers (`gpu-worker.js`, `guest-worker.js`) and every fetch must be
+  same-origin. The CSP of section 2 is sufficient (`script-src 'self' 'wasm-unsafe-eval'` covers `WebAssembly.compile` in the
+  workers, `worker-src 'self'` the two workers). Output downloads are `blob:` URLs meant for `<a href download>` (a `fetch()` of a
+  `blob:` URL is blocked by `connect-src 'self'`, a plain download link is not). Blob URLs are revoked on the next `play()` and on `destroy()`.
+* (stream C) **Preview description**: `package.sha256` is required (hex, optional `sha256:` prefix) and is verified with
+  SubtleCrypto before anything runs; `package.url` and every `inputs[].url` must be same-origin and are fetched with the session
+  cookie; `args` are the job's extra arguments appended after `manifest.args` (guest `argv` = `[manifest.name, ...manifest.args, ...args]`);
+  non-zero numbers in `limits` override the manifest's limits of the same name (`max_memory_pages`, `heartbeat_timeout_seconds`,
+  `timeout_seconds`); `notes[]` are shown as `event` log lines. Caps: inputs 256 MiB in total (refused up front from the declared sizes
+  and again while streaming), package 256 MiB.
+* (stream C) **Log lines** delivered to `onLog`: `stream` is `stdout`, `stderr` (line-buffered, 8 KiB per line, 32 MiB / 200k lines in
+  total), `log` (the guest's `gpu.log`, `level` debug|info|warn|error, JSON fields appended to the text) or `event` (runtime messages,
+  prefixed `[preview]`); `seq` restarts at 1 on every `play()`.
+* (stream C) **Outputs** (`onOutputs`) are offered once, when the guest ends on its own (exit 0, non-zero exit, trap or GPU error);
+  a Stop terminates the workers, so a stopped preview has no outputs. Nothing is ever sent to the server.
+* (stream C) **Threads**: page (fetch, sha256, unpack, watchdog, callbacks) + guest worker (the wasm guest, blocks in `Atomics.wait`)
+  + GPU worker (WebGPU) sharing one SharedArrayBuffer: a 32 MiB command ring (dispatch, buffer_create/write/destroy are
+  fire-and-forget; shader_create, pipeline_create, buffer_read, sync and the first use of every distinct dispatch are request/response).
+  A package whose wasm does not import the `gpu` module (e.g. `cpuhash`) gets no GPU worker and no watchdog, as natively.
+  `capabilities()` is strict: it requires WebGPU even for such packages.
+* (stream C) **Differences from the native host that matter** (measured, see test README): a GPU error found by WebGPU error scopes
+  may be reported by a later call (`sync`, `buffer_read`, the end of the run) instead of the call that caused it, except that the first
+  use of each distinct (pipeline, bindings) is validated synchronously; the browser's Tint compiler is stricter than naga for
+  uniform control flow (a `workgroupBarrier()` after a thread-dependent early `return` or inside a thread-dependent branch is an
+  error), for atomics (need `read_write` storage) and for device limits (this machine: 10 storage buffers per stage, 32 KiB
+  workgroup memory). Packages that compile natively can therefore fail in the browser with the compiler's exact message; the
+  message includes the device limits.
+* (stream C) JSPI: available in Chrome 159 (`WebAssembly.Suspending/promising`) and works with a Go wasip1 guest, but it is not
+  used: the ring design pipelines the guest and the GPU on two threads (measured 0.3 us per recorded dispatch) and the page needs COOP/COEP
+  for the rest of the dashboard anyway; see the test README for numbers.
+
 ## 8. Testing expectations (all streams)
 
 * Go tests for everything server-side; `-race` clean. UI/preview verified in headless Chrome (Playwright or CDP;

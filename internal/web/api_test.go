@@ -498,8 +498,17 @@ func TestQueueRunningTableOrder(t *testing.T) {
 	if got := ids(c.jobs("state=queued,running&type=gpu").Items); len(got) != 0 {
 		t.Errorf("type=gpu: %v", got)
 	}
-	if got := ids(c.jobs("state=running,queued&status=running").Items); len(got) != 1 || got[0] != run {
-		t.Errorf("state and status intersect: %v", got)
+	if got := ids(c.jobs("state=running").Items); len(got) != 1 || got[0] != run {
+		t.Errorf("state is an alias of status: %v", got)
+	}
+	if got := ids(c.jobs("status=").Items); len(got) != 4 {
+		t.Errorf("empty status means the live set: %v", got)
+	}
+	if got := ids(c.jobs("sort=position&status=queued,running").Items); got[0] != run {
+		t.Errorf("sort=position: %v", got)
+	}
+	if got := c.jobs("sort=-type&status=all&limit=1").Items; len(got) != 1 {
+		t.Errorf("sort=-type: %v", got)
 	}
 	if got := c.jobs("sort=-priority&state=queued").Items; got[0].Priority < got[len(got)-1].Priority {
 		t.Errorf("sort=-priority: %+v", got)
@@ -516,7 +525,7 @@ func TestQueueRunningTableOrder(t *testing.T) {
 		t.Errorf("cursor of another sort: %d", resp.StatusCode)
 	}
 	// everything incl. finished
-	all := c.jobs("state=&status=&limit=500")
+	all := c.jobs("status=all&limit=500")
 	if len(all.Items) < 6 {
 		t.Errorf("all jobs: %d", len(all.Items))
 	}

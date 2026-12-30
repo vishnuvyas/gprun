@@ -3,6 +3,8 @@ package web
 import (
 	"errors"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -121,6 +123,11 @@ func (s *Server) handleWorkerJobs(w http.ResponseWriter, r *http.Request) {
 		}
 		f.Before = &store.JobCursor{Created: time.Unix(0, hc.Created), ID: hc.ID}
 	}
+	sortName := strings.TrimSpace(r.URL.Query().Get("sort"))
+	if sortName != "" {
+		s.workerJobsSorted(w, r, f, limit, sortName)
+		return
+	}
 	rows, created, total, err := s.srv.WorkerJobs(f)
 	if err != nil {
 		s.log.Error("worker history", "worker", id, "err", err)
@@ -133,9 +140,10 @@ func (s *Server) handleWorkerJobs(w http.ResponseWriter, r *http.Request) {
 		c := encodeCursor(historyCursor{Created: created[limit-1].UnixNano(), ID: rows[limit-1].ID})
 		out.NextCursor = &c
 	}
-	if total >= 0 {
-		out.Total = &total
+	if total < 0 {
+		total = store.MaxTotalScan // too many to count exactly: a lower bound
 	}
+	out.Total = &total
 	out.Items = rows
 	writeJSON(w, http.StatusOK, out)
 }
@@ -172,13 +180,17 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
 	if limit == 0 {
 		limit = 50
 	}
-	jq := server.JobsQuery{
-		States: queryList(r, "state"), Statuses: queryList(r, "status"), Text: q.Get("q"), Type: q.Get("type"),
-		Sort: strings.TrimSpace(q.Get("sort")), Limit: limit,
+	// `status` (alias `state`) is a comma list of row statuses; empty means the live set; `all` means every job.
+	list := queryList(r, "status")
+	if len(list) == 0 {
+		list = queryList(r, "state")
 	}
-	if len(jq.States) == 0 && len(jq.Statuses) == 0 && !q.Has("state") && !q.Has("status") {
-		jq.States = []string{"queued", "running", "paused"} // the default view: what is live
+	if len(list) == 0 {
+		list = []string{"queued", "running", "paused"}
+	} else if len(list) == 1 && list[0] == "all" {
+		list = nil
 	}
+	jq := server.JobsQuery{Statuses: list, Text: q.Get("q"), Type: q.Get("type"), Sort: strings.TrimSpace(q.Get("sort")), Limit: limit}
 	if c := q.Get("cursor"); c != "" {
 		var jc server.JobCursor
 		if err := decodeCursor(c, &jc); err != nil {
@@ -218,3 +230,85 @@ func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {
 }
 
 var _ = api.Time
+
+// historySorts are the orders of a worker's history besides the default newest first. They are
+// computed over the matching jobs (at most store.MaxTotalScan) and paged by offset, so unlike the
+// default order they are a snapshot: rows added while paging can shift pages.
+var historySorts = map[string]func(a, b *api.JobRow) int{
+	"started":  func(a, b *api.JobRow) int { return strings.Compare(ptrS(a.StartedAt), ptrS(b.StartedAt)) },
+	"name":     func(a, b *api.JobRow) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) },
+	"status":   func(a, b *api.JobRow) int { return strings.Compare(a.Status, b.Status) },
+	"type":     func(a, b *api.JobRow) int { return strings.Compare(a.Type, b.Type) },
+	"duration": func(a, b *api.JobRow) int { return cmpF(a.DurationS, b.DurationS) },
+}
+
+func ptrS(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func cmpF(a, b *float64) int {
+	x, y := -1.0, -1.0
+	if a != nil {
+		x = *a
+	}
+	if b != nil {
+		y = *b
+	}
+	switch {
+	case x < y:
+		return -1
+	case x > y:
+		return 1
+	}
+	return 0
+}
+
+type offsetCursor struct {
+	Sort string `json:"s"`
+	Off  int    `json:"o"`
+}
+
+func (s *Server) workerJobsSorted(w http.ResponseWriter, r *http.Request, f store.WorkerJobsFilter, limit int, sortName string) {
+	desc := strings.HasPrefix(sortName, "-")
+	cmp := historySorts[strings.TrimPrefix(sortName, "-")]
+	if cmp == nil {
+		badRequest(w, "unknown sort "+strconv.Quote(sortName)+" (want started, name, status, type, duration, optionally with a - prefix)")
+		return
+	}
+	off := 0
+	if c := r.URL.Query().Get("cursor"); c != "" {
+		var oc offsetCursor
+		if err := decodeCursor(c, &oc); err != nil || oc.Sort != sortName || oc.Off < 0 {
+			badRequest(w, "malformed cursor (or one from another sort)")
+			return
+		}
+		off = oc.Off
+	}
+	f.Limit, f.Before = store.MaxTotalScan, nil
+	rows, _, _, err := s.srv.WorkerJobs(f)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "could not read the worker's history")
+		return
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		c := cmp(&rows[i], &rows[j])
+		if desc {
+			return c > 0
+		}
+		return c < 0
+	})
+	total := len(rows)
+	end := min(total, off+limit)
+	out := pageOut{Total: &total, Items: []api.JobRow{}}
+	if off < total {
+		out.Items = rows[off:end]
+	}
+	if end < total {
+		c := encodeCursor(offsetCursor{Sort: sortName, Off: end})
+		out.NextCursor = &c
+	}
+	writeJSON(w, http.StatusOK, out)
+}

@@ -90,7 +90,7 @@ func TestJobDetail(t *testing.T) {
 	var types []string
 	for _, ev := range got.Events {
 		types = append(types, ev.Type)
-		if ev.Seq == 0 || ev.Text == "" {
+		if ev.Text == "" {
 			t.Errorf("event %+v", ev)
 		}
 		if ev.Type == "guest_output" || ev.Type == "host_heartbeat" {
@@ -290,10 +290,10 @@ func TestPreviewAndBlobs(t *testing.T) {
 	if !removed {
 		t.Fatal("could not remove the package blob for the test")
 	}
-	var gone previewResponse
-	c.getJSON("/api/v1/jobs/"+id+"/preview", &gone)
-	if gone.Available || gone.Reason == nil || !strings.Contains(*gone.Reason, "garbage-collected") || gone.Package != nil {
-		t.Errorf("gc'd package: %+v reason %v", gone, gone.Reason)
+	resp, body = c.get("/api/v1/jobs/" + id + "/preview")
+	var eb errBody
+	if resp.StatusCode != 409 || json.Unmarshal(body, &eb) != nil || eb.Error.Code != "preview_unavailable" || !strings.Contains(eb.Error.Message, "garbage-collected") {
+		t.Errorf("gc'd package: %d %s", resp.StatusCode, body)
 	}
 	d := c.job(id)
 	if d.Preview.Available || d.Preview.Reason == nil {
@@ -306,9 +306,9 @@ func TestPreviewAndBlobs(t *testing.T) {
 	// ---- unavailable: not a gpurun package ----
 	bad := e.putBlob([]byte("this is not a tar archive at all, just text"))
 	badJob := e.submit(func(sp *pb.JobSpec) { sp.Package = bad })
-	c.getJSON("/api/v1/jobs/"+badJob+"/preview", &gone)
-	if gone.Available || gone.Reason == nil || !strings.Contains(*gone.Reason, "cannot be read as a gpurun package") {
-		t.Errorf("bad package: %v", gone.Reason)
+	resp, body = c.get("/api/v1/jobs/" + badJob + "/preview")
+	if resp.StatusCode != 409 || !strings.Contains(string(body), "cannot be read as a gpurun package") {
+		t.Errorf("bad package: %d %s", resp.StatusCode, body)
 	}
 }
 

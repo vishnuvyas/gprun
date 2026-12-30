@@ -52,9 +52,10 @@ type LogLine struct {
 type logResponse struct {
 	Lines      []LogLine `json:"lines"`
 	NextSeq    uint64    `json:"next_seq"`
-	Truncated  bool      `json:"truncated"`
+	Truncated  bool      `json:"truncated"` // more pages are available: pass next_seq as from
+	Capped     bool      `json:"capped"`    // the log itself is incomplete (worker dropped events/output)
 	TotalLines uint64    `json:"total_lines"`
-	HasMore    bool      `json:"has_more"`
+	HasMore    bool      `json:"has_more"` // same as truncated (older name)
 }
 
 type logReader struct {
@@ -183,7 +184,7 @@ func isBulkType(t string) bool {
 // lineOf renders one stored event as a log line.
 func lineOf(ev store.Event) LogLine {
 	var e evJSON
-	ln := LogLine{Seq: ev.Seq, Stream: "event"}
+	ln := LogLine{Seq: ev.Seq - 1, Stream: "event"} // dense, 0-based: line N is the Nth stored event
 	if err := json.Unmarshal(ev.JSON, &e); err != nil {
 		ln.Text = sanitize(string(ev.JSON))
 		return ln
@@ -507,7 +508,8 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.NextSeq, resp.HasMore = next, more
-	resp.Truncated = s.logs.tailTruncated(id, last)
+	resp.Truncated = more
+	resp.Capped = s.logs.tailTruncated(id, last)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -543,8 +545,8 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h := r.Header.Get("Last-Event-ID"); h != "" {
-		if n, err := strconv.ParseUint(h, 10, 64); err == nil && n > from {
-			from = n
+		if n, err := strconv.ParseUint(h, 10, 64); err == nil && n+1 > from { // id = line index; resume after it
+			from = n + 1
 		}
 	}
 	release, ok := s.hub.acquire(clientIP(r))
@@ -733,7 +735,7 @@ func (e *evSummary) absorb(ev store.Event, typ string) {
 	if typ == "" {
 		typ = "event"
 	}
-	e.addLifecycle(api.EventView{Seq: ev.Seq, TS: ts, Type: typ, Text: sanitize(eventText(ev.JSON, typ))})
+	e.addLifecycle(api.EventView{Seq: ev.Seq - 1, TS: ts, Type: typ, Text: sanitize(eventText(ev.JSON, typ))})
 	switch typ {
 	case "run_end":
 		e.runEnd = m

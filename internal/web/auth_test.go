@@ -82,7 +82,7 @@ func TestLoginCookieFlow(t *testing.T) {
 		t.Fatalf("before login: %d", resp.StatusCode)
 	}
 	resp := c.login(tokView)
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != 204 {
 		t.Fatalf("login: %d", resp.StatusCode)
 	}
 	ck := resp.Header.Get("Set-Cookie")
@@ -107,7 +107,7 @@ func TestLoginCookieFlow(t *testing.T) {
 	}
 	// logout clears it
 	resp, _ = c.do("POST", "/logout", nil, nil)
-	if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Set-Cookie"), "Max-Age=0") && !strings.Contains(resp.Header.Get("Set-Cookie"), "Max-Age=-1") {
+	if resp.StatusCode != 204 || !strings.Contains(resp.Header.Get("Set-Cookie"), "Max-Age=0") && !strings.Contains(resp.Header.Get("Set-Cookie"), "Max-Age=-1") {
 		t.Errorf("logout: %d %q", resp.StatusCode, resp.Header.Get("Set-Cookie"))
 	}
 	if resp, _ := c.get("/api/v1/summary"); resp.StatusCode != 401 {
@@ -119,7 +119,7 @@ func TestLoginCookieFlow(t *testing.T) {
 		t.Errorf("worker login: %d %q", resp.StatusCode, resp.Header.Get("Set-Cookie"))
 	}
 	// the submit token may log in
-	if resp := e.http("").login(tokSubmit); resp.StatusCode != 200 {
+	if resp := e.http("").login(tokSubmit); resp.StatusCode != 204 {
 		t.Errorf("submit login: %d", resp.StatusCode)
 	}
 }
@@ -181,17 +181,15 @@ func TestCookieTamperAndExpiry(t *testing.T) {
 	}
 	parts := strings.Split(cookie.Value, ".")
 	// flip a bit of the MAC, of the payload, escalate the role byte, truncate, swap version
-	mut := func(s string) string { // change the last char to another valid base64url char
-		last := s[len(s)-1]
-		repl := byte('A')
-		if last == 'A' {
-			repl = 'B'
+	mutFirst := func(s string) string { // the first char carries full bits (the last may be padding)
+		if s[0] == 'A' {
+			return "B" + s[1:]
 		}
-		return s[:len(s)-1] + string(repl)
+		return "A" + s[1:]
 	}
 	for name, v := range map[string]string{
-		"mac bit flip":   parts[0] + "." + parts[1] + "." + mut(parts[2]),
-		"payload edit":   parts[0] + "." + mut(parts[1]) + "." + parts[2],
+		"mac bit flip":   parts[0] + "." + parts[1] + "." + mutFirst(parts[2]),
+		"payload edit":   parts[0] + "." + mutFirst(parts[1]) + "." + parts[2],
 		"truncated":      parts[0] + "." + parts[1],
 		"other version":  "v2." + parts[1] + "." + parts[2],
 		"empty mac":      parts[0] + "." + parts[1] + ".",
@@ -226,7 +224,7 @@ func TestCookieTamperAndExpiry(t *testing.T) {
 		t.Errorf("expired session cookie not cleared: %q", r.Header.Get("Set-Cookie"))
 	}
 	// and a fresh login works again
-	if e.http("").login(tokView).StatusCode != 200 {
+	if e.http("").login(tokView).StatusCode != 204 {
 		t.Error("login after expiry")
 	}
 }
@@ -260,13 +258,13 @@ func TestBruteForceLimiting(t *testing.T) {
 	}
 	// After the lockout it works and the counter is cleared.
 	e.advance(2 * time.Minute)
-	if resp := c.login(tokView); resp.StatusCode != 200 {
+	if resp := c.login(tokView); resp.StatusCode != 204 {
 		t.Errorf("after lockout: %d", resp.StatusCode)
 	}
 	for i := 0; i < 2; i++ {
 		c.login("wrong")
 	}
-	if resp := c.login(tokView); resp.StatusCode != 200 {
+	if resp := c.login(tokView); resp.StatusCode != 204 {
 		t.Errorf("a success resets the failure count: %d", resp.StatusCode)
 	}
 
@@ -315,7 +313,7 @@ func TestLoginCSRFAndBadBodies(t *testing.T) {
 		}
 	}
 	hdr := map[string]string{"Content-Type": "application/json", "Origin": e.ts.URL, "Sec-Fetch-Site": "same-origin"}
-	if resp, _ := e.http("").do("POST", "/login", bytes.NewReader(good), hdr); resp.StatusCode != 200 {
+	if resp, _ := e.http("").do("POST", "/login", bytes.NewReader(good), hdr); resp.StatusCode != 204 {
 		t.Errorf("same-origin login: %d", resp.StatusCode)
 	}
 	for name, body := range map[string]string{"not json": "{", "empty": "{}", "huge": `{"token":"` + strings.Repeat("a", 1<<20) + `"}`} {
@@ -346,7 +344,7 @@ func TestInsecureNoAuthLoopback(t *testing.T) {
 	if !s.Authenticated || s.AuthRequired {
 		t.Errorf("session: %+v", s)
 	}
-	if resp := c.login("anything"); resp.StatusCode != 200 {
+	if resp := c.login("anything"); resp.StatusCode != 204 {
 		t.Errorf("login in no-auth mode: %d", resp.StatusCode)
 	}
 	// DNS rebinding: a request addressed to another host name is refused.

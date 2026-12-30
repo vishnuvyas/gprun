@@ -226,8 +226,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	out := previewResponse{JobID: id, Inputs: []previewInput{}, Args: []string{}, Params: map[string]string{}, Notes: []string{},
 		Limits: map[string]any{}, ABIVersion: abi.Version}
 	if !res.ok {
-		out.Reason = api.S(res.reason)
-		writeJSON(w, http.StatusOK, out)
+		writeErr(w, http.StatusConflict, "preview_unavailable", res.reason)
 		return
 	}
 	d := spec.GetPackage().GetDigest()

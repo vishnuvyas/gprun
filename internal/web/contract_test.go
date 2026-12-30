@@ -115,7 +115,7 @@ var (
 	previewObj     = schema{"available": "bool", "reason": "string?"}
 
 	logSchema     = schema{"lines": "array", "next_seq": "number", "truncated": "bool", "total_lines": "number"}
-	logExtras     = []string{"has_more"}
+	logExtras     = []string{"has_more", "capped"}
 	lineSchema    = schema{"seq": "number", "ts": "string?", "stream": "string", "level": "string?", "text": "string"}
 	pageSchema    = schema{"items": "array", "next_cursor": "string?", "total": "number?"}
 	prevSchema    = schema{"package": "object", "inputs": "array", "args": "array", "params": "object", "limits": "object", "abi_version": "number", "notes": "array"}

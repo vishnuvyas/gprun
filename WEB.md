@@ -48,10 +48,10 @@ without saying so in the commit message and the final report.
   `Authorization: Bearer <token>`. With `--insecure-no-auth` on loopback no login is needed.
 * Never put tokens in URLs. Constant-time comparisons. Failed logins are rate-limited.
 * As built:
-  * `POST /login` takes JSON `{"token":"..."}` (answer 200 `{"ok":true,"role":"view|submit","expires_at"}`, or
-    401 `unauthenticated`) or a form with a `token` (and optional same-site `next`) field (answer 303 to
+  * `POST /login` takes JSON `{"token":"..."}` (answer 204 with the session cookie, or
+    401 `unauthenticated`, 429 `rate_limited` + `Retry-After`) [agreed with stream B] or a form with a `token` (and optional same-site `next`) field (answer 303 to
     `next` or `/`, or to `/#/login?error=invalid`). A worker token gets 403. Cross-site posts (Origin /
-    Sec-Fetch-Site) get 403. `POST /logout` (or GET) clears the cookie; POST answers 200 `{"ok":true}`, GET 303 to `/#/login`.
+    Sec-Fetch-Site) get 403. `POST /logout` (or GET) clears the cookie; POST answers 204, GET 303 to `/#/login`.
   * Cookie name `gpurun_session` (`__Host-gpurun_session` with TLS). Value `v1.<payload>.<hmac>`; the payload
     holds only expiry, role and a nonce, never the token.
   * `GET /api/v1/session` (no auth) tells the UI whether to show the login view:
@@ -74,7 +74,7 @@ Pagination: `?limit=` (default 50, max 500; larger values are clamped) and opaqu
 keyset positions, not offsets: rows inserted or removed between pages never shift what comes next. A
 cursor is only valid with the same `sort`/filters it came from. Error codes: `bad_request` 400,
 `unauthenticated` 401, `forbidden` 403, `not_found` 404, `method_not_allowed` 405 (the API is GET-only),
-`bad_range` 416, `rate_limited`/`too_many_streams`/`too_many_downloads` 429, `internal` 500.
+`bad_range` 416, `preview_unavailable` 409, `rate_limited`/`too_many_streams`/`too_many_downloads` 429, `internal` 500.
 
 * `GET /api/v1/summary` ->
   `{server:{version,started_at,uptime_s,store:"sqlite|files"}, now,
@@ -106,14 +106,16 @@ cursor is only valid with the same `sort`/filters it came from. Error codes: `ba
   newest first; `status` is a comma list of JobRow statuses (`queued,running,paused,succeeded,failed,canceled`),
   `type` is `cpu|gpu`, `q` is a case-insensitive substring of name/package/package digest/id. History is
   by the job's current or final worker; earlier attempts on other workers are in the job's `attempts`.
-  `total` is the number of matches (null when it was too expensive to count a text/type-filtered history).
+  `total` is the number of matches (always present; a lower bound of 20 000 for a text/type-filtered history longer than that).
+  Default order newest first (keyset cursor). `sort=[-]started|name|status|type|duration` [agreed with stream B] orders the
+  matching jobs (at most 20 000) in memory and pages by offset (a snapshot: rows added meanwhile can shift pages); unknown sort 400.
 * `GET /api/v1/jobs?state=queued,running,paused&status=&q=&sort=&limit=&cursor=` -> `{items:[JobRow],next_cursor,total}`
   Default: running first, then queued in scheduling order (queue_position ascending).
-  As built: `state` and `status` take JobRow statuses. With neither, the default `state=queued,running,paused`
-  applies; `status=` alone selects exactly those statuses (so `status=failed` lists finished jobs); both together
-  intersect. `state=` (empty) means every job. `sort` is `queue` (default: running and paused jobs by start time,
-  then queued in scheduling order, then finished jobs newest first), or `[-]submitted|started|ended|name|priority|status|duration`
-  (`-` = descending); an unknown sort is 400. `type=cpu|gpu`, `q` as above.
+  As built [agreed with stream B]: `status` (alias `state`) is a comma list of JobRow statuses; empty or absent means the
+  live set `queued,running,paused`; `status=all` means every job. `total` is always returned. `sort` is `[-]` + one of
+  `position` (default order: running/paused first by start time, queued in scheduling order, finished newest first; alias `queue`),
+  `name|status|priority|worker|submitted|type|started|ended|duration` (`-` = descending); an unknown sort is 400 `bad_request`.
+  `type=cpu|gpu`, `q` as above.
 * JobRow (as built: `status` `running` covers offered, staging, running and uploading jobs, told apart by
   `phase` = `queued|handoff|offered|staging|running|stopping|pausing|uploading|paused|succeeded|failed|canceled`;
   `queue_wait_s` is the wait until the start, the wait so far for a queued job, or null when unknown; `duration_s`
@@ -137,7 +139,7 @@ cursor is only valid with the same `sort`/filters it came from. Error codes: `ba
   at most 1000 inputs are listed (`inputs_total` has the count). `attempts[].reason` is the attempt's end reason
   (`migrated`, `worker_lost`, `succeeded`, ...), `resumed_from_checkpoint` the checkpoint seq it started from, `exit_code`
   only for the last attempt of a finished job. `events` is the lifecycle subset of the job's event stream (everything
-  except guest output/log lines and heartbeats; `seq` is the event seq, shared with `/log`): the first 100 and the last
+  except guest output/log lines and heartbeats; `seq` is the 0-based line index, shared with `/log`): the first 100 and the last
   300, `events_truncated` says more exist, `events_total` counts all stored events. `metrics`: the four keys are always
   present, null when nothing was recorded. They come from the run's `run_end` event (or the latest heartbeat while it
   runs; `metrics.source` says which): `dispatches` = `dispatch` calls, `gpu_seconds` = time the guest was blocked in
@@ -149,22 +151,24 @@ cursor is only valid with the same `sort`/filters it came from. Error codes: `ba
   -> `{lines:[{seq,ts,stream,level,text}],next_seq,truncated:bool,total_lines}`; server-side filtering is
   for large logs; the UI also filters client-side over the loaded lines. Lines are capped per
   response; `text` is plain text (UI must never inject it as HTML).
-  As built: the server already stores every event the worker forwards (guest stdout/stderr lines, structured guest
-  logs, lifecycle and heartbeat events; DIST.md section 17), and a "line" is one stored event: `seq` is its gapless
-  per-job event seq (so seqs of log lines have gaps where other events are), `from` = return lines with seq > from
-  (default 0), `limit` default 500 max 5000, `next_seq` = the last event examined (pass it as `from` to continue),
-  `has_more` (extra) = the response stopped early (limit, or the per-request scan budget of 400k events / 3 s),
-  `total_lines` = number of stored events (an upper bound for the lines), `truncated` = the log is known to be
-  incomplete because the worker dropped events or output bytes (the `run_end`/`job_state` lines show the counters).
-  `stream` is `stdout|stderr` (guest output), `log` (structured guest log, `level` debug|info|warn|error, `text` =
-  message plus compact JSON fields) or `event` (everything else, rendered as `type key=value ...`, capped at 400
-  characters; `level` null); `stream=` filters (default: all four). `q` is a substring (case-insensitive unless
-  `case=1`); with `regex=1` it is a Go RE2 pattern (linear time; patterns over 512 characters or 4000 compiled
-  instructions are 400). Text is sanitised: invalid UTF-8 becomes U+FFFD, ANSI escape sequences are removed, other
-  control characters except tab become their Unicode control pictures (U+2400...), lines are capped at 16 KiB.
+  As built [agreed with stream B]: the server already stores every event the worker forwards (guest stdout/stderr lines,
+  structured guest logs, lifecycle and heartbeat events; DIST.md section 17), and a "line" is one stored event, so **`seq`
+  is dense and 0-based: line N is the Nth stored event** (an unfiltered log has `seq` 0..total_lines-1; with `q`/`stream`
+  filters the returned seqs are a subset). `from` = first line index wanted (default 0; lines with seq >= from),
+  `limit` default 500, max 5000, `next_seq` = the seq to pass as `from` for the next page (one past the last event examined),
+  `total_lines` always present = number of stored events, `truncated` = **more pages are available** (the response stopped at
+  `limit` or at the per-request scan budget of 400k events / 3 s; `has_more` is a synonym), `capped` (extra) = the log
+  itself is incomplete because the worker dropped events or output bytes (the `run_end`/`job_state` `event` lines carry the
+  counters as a visible marker). `stream` is `stdout|stderr` (guest output), `log` (structured guest log, `level`
+  debug|info|warn|error, `text` = message plus compact JSON fields) or `event` (everything else, rendered as
+  `type key=value ...`, capped at 400 characters; `level` null); `stream=` filters (default: all four). `q` is a substring
+  (case-insensitive unless `case=1`); with `regex=1` it is a **Go RE2** pattern (linear time; patterns over 512 characters
+  or 4000 compiled instructions are 400). Text is sanitised: invalid UTF-8 becomes U+FFFD, ANSI escape sequences are removed,
+  other control characters except tab become their Unicode control pictures (U+2400...), lines are capped at 16 KiB.
 * `GET /api/v1/jobs/{id}/log/stream` -> SSE tail (`event: line` with the same line object and `id:` = seq,
-  `event: end` with `{reason,next_seq}` once the job finished and everything was sent). Same filters, `from` or
-  the `Last-Event-ID` header resume after a seq; `retry: 3000`; heartbeat comment every 15 s; closed after 30 s of a
+  `event: end` with `{reason,next_seq}` once the job finished and everything was sent). Same filters; `from=SEQ` starts at
+  line index SEQ, so a client that has N lines connects with `from=N` and gets no duplicates; `Last-Event-ID: n` resumes
+  after line n [agreed with stream B]; `retry: 3000`; heartbeat comment every 15 s; closed after 30 s of a
   client not reading. Counts against the connection limits below.
 * `GET /api/v1/stream` -> SSE with `event: summary|worker|job` messages carrying the same objects
   (Worker / JobRow / summary) so the UI can update in place; `retry:` set; heartbeat comment every 15 s.
@@ -183,8 +187,8 @@ cursor is only valid with the same `sort`/filters it came from. Error codes: `ba
   whether to fetch them (the runtime enforces a size cap, default 256 MiB total).
   As built: the preview response also has `available:bool` and `reason`, `job_id`, and `package.{name,version,entry}`.
   When the preview is not possible (package missing from the store, not a readable gpurun package, over 256 MiB) the
-  answer is still 200 with `available:false`, a plain-text `reason` (the same text is `preview.reason` of the job
-  detail), `package:null` and empty lists. `args` is the manifest's args followed by the job's; `limits` =
+  answer is 409 `{"error":{"code":"preview_unavailable","message":<plain-text reason>}}` [agreed with stream B]; the same
+  text is `preview.reason` of the job detail (`preview:{available,reason}`). `args` is the manifest's args followed by the job's; `limits` =
   `{max_memory_pages,timeout_seconds,heartbeat_timeout_seconds,max_checkpoint_bytes[,max_output_bytes]}` with the
   job's overrides applied; `inputs` lists only inputs the server holds (shared-file-share inputs and
   garbage-collected blobs are skipped, each with a `notes` entry); `notes` also mentions WebGPU for GPU jobs and

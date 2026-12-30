@@ -262,7 +262,7 @@ var ErrBadQuery = errors.New("bad query")
 // JobCursor is a position in a sorted job list (opaque to clients; internal/web encodes it).
 type JobCursor struct {
 	Sort string     `json:"s"`
-	K    [3]float64 `json:"n"`
+	K    [4]float64 `json:"n"`
 	Str  string     `json:"k"`
 	ID   string     `json:"i"`
 }
@@ -291,7 +291,7 @@ type JobsPage struct {
 // sortKey orders rows; a cursor is the key of the last row of a page, so a page never depends on what
 // happened to the rows before it.
 type sortKey struct {
-	n   [3]float64
+	n   [4]float64
 	str string
 	id  string
 }
@@ -317,7 +317,7 @@ func (s *Server) sortKeyFn(sortName string, pos map[*job]int, now time.Time) (fu
 	desc := strings.HasPrefix(sortName, "-")
 	name := strings.TrimPrefix(sortName, "-")
 	ms := func(t time.Time) float64 { return float64(t.UnixMilli()) }
-	n1 := func(v float64, id string) sortKey { return sortKey{n: [3]float64{v}, id: id} }
+	n1 := func(v float64, id string) sortKey { return sortKey{n: [4]float64{v}, id: id} }
 	var f func(*job) sortKey
 	switch name {
 	case "queue", "":
@@ -328,17 +328,37 @@ func (s *Server) sortKeyFn(sortName string, pos map[*job]int, now time.Time) (fu
 		f = func(j *job) sortKey {
 			switch st := rowStatus(j); st {
 			case "running", "paused":
-				return sortKey{n: [3]float64{0, ms(j.started)}, id: j.id}
+				return sortKey{n: [4]float64{0, ms(j.started)}, id: j.id}
 			case "queued":
 				if s.cfg.SJFTiebreak {
-					return sortKey{n: [3]float64{1, float64(pos[j])}, id: j.id}
+					return sortKey{n: [4]float64{1, float64(pos[j])}, id: j.id}
 				}
-				return sortKey{n: [3]float64{1, -float64(j.priority), ms(j.created)}, id: j.id}
+				return sortKey{n: [4]float64{1, -float64(j.priority), float64(j.created.Unix()), float64(j.created.Nanosecond())}, id: j.id}
 			}
-			return sortKey{n: [3]float64{2, 5e12 - ms(j.finished)}, id: j.id}
+			return sortKey{n: [4]float64{2, 5e12 - ms(j.finished)}, id: j.id}
 		}
 		if desc {
 			return nil, false, fmt.Errorf("%w: sort=queue has no descending form", ErrBadQuery)
+		}
+	case "position":
+		// queued jobs by queue position; running and paused ones before them, finished ones after
+		f = func(j *job) sortKey {
+			switch rowStatus(j) {
+			case "queued":
+				return n1(float64(pos[j]), j.id)
+			case "running", "paused":
+				return n1(-1, j.id)
+			}
+			return n1(1e9, j.id)
+		}
+	case "worker":
+		f = func(j *job) sortKey { return sortKey{str: strings.ToLower(j.workerName), id: j.id} }
+	case "type":
+		f = func(j *job) sortKey {
+			if store.NeedsGPU(j.spec) {
+				return sortKey{str: "gpu", id: j.id}
+			}
+			return sortKey{str: "cpu", id: j.id}
 		}
 	case "submitted":
 		f = func(j *job) sortKey { return n1(ms(j.created), j.id) }

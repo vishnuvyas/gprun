@@ -86,6 +86,7 @@ type logResp struct {
 	} `json:"lines"`
 	NextSeq    uint64 `json:"next_seq"`
 	Truncated  bool   `json:"truncated"`
+	Capped     bool   `json:"capped"`
 	TotalLines uint64 `json:"total_lines"`
 	HasMore    bool   `json:"has_more"`
 }
@@ -127,14 +128,14 @@ func TestLogEndpoint(t *testing.T) {
 	eventually(t, 5*time.Second, "finished", func() bool { return c.job(id).Job.EndedAt != nil })
 
 	all := c.log(id, "")
-	if all.TotalLines < 12 || all.HasMore || all.Truncated {
+	if all.TotalLines < 12 || all.HasMore || all.Truncated || all.Capped {
 		t.Errorf("all: total %d more %v truncated %v", all.TotalLines, all.HasMore, all.Truncated)
 	}
 	var texts []string
 	last := uint64(0)
-	for _, l := range all.Lines {
-		if l.Seq <= last {
-			t.Errorf("seq not increasing: %d after %d", l.Seq, last)
+	for i, l := range all.Lines {
+		if l.Seq != uint64(i) { // dense and 0-based: line N is at index N
+			t.Errorf("line %d has seq %d", i, l.Seq)
 		}
 		last = l.Seq
 		texts = append(texts, l.Stream+"|"+l.Text)
@@ -151,8 +152,8 @@ func TestLogEndpoint(t *testing.T) {
 			t.Errorf("log lacks %q:\n%s", want, joined)
 		}
 	}
-	if all.NextSeq != last {
-		t.Errorf("next_seq %d, last line %d", all.NextSeq, last)
+	if all.NextSeq != last+1 || all.NextSeq != all.TotalLines {
+		t.Errorf("next_seq %d, last line %d, total %d", all.NextSeq, last, all.TotalLines)
 	}
 	// levels and timestamps
 	for _, l := range all.Lines {
@@ -237,8 +238,8 @@ func TestLogTruncatedMarker(t *testing.T) {
 	w.send(&pb.WorkerMessage{Msg: &pb.WorkerMessage_Result{Result: &pb.JobResult{JobId: o.JobId, Attempt: o.Attempt, Reason: "ok", EventsDropped: 12}}})
 	eventually(t, 5*time.Second, "finished", func() bool { return c.job(id).Job.EndedAt != nil })
 	r := c.log(id, "")
-	if !r.Truncated {
-		t.Error("truncated must be true when the worker dropped events")
+	if !r.Capped || r.Truncated {
+		t.Error("capped must be true when the worker dropped events (truncated only means more pages)")
 	}
 	txt := ""
 	for _, l := range r.Lines {

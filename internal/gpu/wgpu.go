@@ -3,6 +3,7 @@
 package gpu
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"time"
@@ -47,9 +48,31 @@ type wgpuDevice struct {
 	staging *wgpu.Buffer
 	stageSz uint64
 
+	// Integrity canary: every submitted chunk ends with a one-thread pass that increments
+	// epochBuf; canaryWant counts the chunks submitted. A mismatch at a readback means a
+	// submission was lost, and the device is failed instead of returning stale/zero data.
+	epochBuf    *wgpu.Buffer
+	canaryShd   *wgpu.ShaderModule
+	canaryPipe  *wgpu.ComputePipeline
+	canaryGroup *wgpu.BindGroup
+	canaryWant  uint32
+	lastVerify  time.Time
+
 	lastErr string
+	dead    string // non-empty: the device failed an integrity check; every call returns ErrDevice
 	closed  bool
 }
+
+const canaryWGSL = `
+@group(0) @binding(0) var<storage, read_write> epoch : array<atomic<u32>>;
+@compute @workgroup_size(1)
+fn main() { atomicAdd(&epoch[0], 1u); }
+`
+
+// verifyEvery bounds how often Sync pays for an integrity roundtrip. Reads verify every time
+// for free (the epoch rides along in the same copy), and the canary count is cumulative, so a
+// lost submission is always caught by the next check, however late.
+const verifyEvery = 50 * time.Millisecond
 
 // NewWGPU creates a Device backed by wgpu-native (Metal on macOS) on the adapter wgpu
 // considers best (high-performance). Workers use NewWGPUAt, one device per GPU slot.
@@ -159,8 +182,57 @@ func newWGPU(index int) (Device, error) {
 		}
 	}
 	d.queue = d.device.GetQueue()
+	if err := d.initCanary(); err != nil {
+		d.Close()
+		return nil, fmt.Errorf("gpu: integrity canary: %w", err)
+	}
 	d.mon = newProgressMonitor(d.device, d.queue)
 	return d, nil
+}
+
+func (d *wgpuDevice) initCanary() error {
+	var err error
+	d.epochBuf, err = d.device.CreateBuffer(&wgpu.BufferDescriptor{
+		Label: "epoch", Size: 16, Usage: wgpu.BufferUsageStorage | wgpu.BufferUsageCopySrc,
+	})
+	if err != nil {
+		return err
+	}
+	d.canaryShd, err = d.device.CreateShaderModule(&wgpu.ShaderModuleDescriptor{
+		WGSLDescriptor: &wgpu.ShaderModuleWGSLDescriptor{Code: canaryWGSL},
+	})
+	if err != nil {
+		return err
+	}
+	d.canaryPipe, err = d.device.CreateComputePipeline(&wgpu.ComputePipelineDescriptor{
+		Compute: wgpu.ProgrammableStageDescriptor{Module: d.canaryShd, EntryPoint: "main"},
+	})
+	if err != nil {
+		return err
+	}
+	layout := d.canaryPipe.GetBindGroupLayout(0)
+	defer layout.Release()
+	d.canaryGroup, err = d.device.CreateBindGroup(&wgpu.BindGroupDescriptor{
+		Layout:  layout,
+		Entries: []wgpu.BindGroupEntry{{Binding: 0, Buffer: d.epochBuf, Size: wgpu.WholeSize}},
+	})
+	return err
+}
+
+// guard returns the sticky failure, if the device has failed an integrity check.
+func (d *wgpuDevice) guard() Errno {
+	if d.dead != "" {
+		d.lastErr = d.dead
+		return ErrDevice
+	}
+	return OK
+}
+
+// failDevice marks the device unusable: GPU work was lost, so no result can be trusted.
+func (d *wgpuDevice) failDevice(format string, a ...any) Errno {
+	d.dead = "gpu device failed: " + fmt.Sprintf(format, a...)
+	d.lastErr = d.dead
+	return ErrDevice
 }
 
 func (d *wgpuDevice) fail(e Errno, format string, a ...any) Errno {
@@ -180,6 +252,9 @@ func (d *wgpuDevice) newHandle() Handle {
 func (d *wgpuDevice) LastError() string { return d.lastErr }
 
 func (d *wgpuDevice) BufferCreate(size uint64, usage uint32) (Handle, Errno) {
+	if e := d.guard(); e != OK {
+		return 0, e
+	}
 	if size > 1<<40 {
 		return 0, d.fail(ErrRange, "buffer size %d too large", size)
 	}
@@ -205,14 +280,25 @@ func (d *wgpuDevice) flush() Errno {
 	if d.enc == nil {
 		return OK
 	}
-	enc := d.enc
+	enc, passes := d.enc, d.passes
 	d.enc, d.passes = nil, 0
 	defer enc.Release()
+	// Canary: the last pass of every chunk bumps the epoch counter (see canaryWant).
+	pass := enc.BeginComputePass(nil)
+	pass.SetPipeline(d.canaryPipe)
+	pass.SetBindGroup(0, d.canaryGroup, nil)
+	pass.DispatchWorkgroups(1, 1, 1)
+	err := pass.End()
+	pass.Release()
+	if err != nil {
+		return d.fail(ErrValidation, "submit: canary: %v", err)
+	}
 	cmd, err := enc.Finish(nil)
 	if err != nil {
 		return d.fail(ErrValidation, "submit: %v", err)
 	}
-	d.mon.submit(cmd)
+	d.mon.submit(cmd, passes+1)
+	d.canaryWant++
 	cmd.Release()
 	return OK
 }
@@ -233,6 +319,9 @@ func (d *wgpuDevice) rangeCheck(b *bufEntry, offset uint64, n int) bool {
 }
 
 func (d *wgpuDevice) BufferWrite(buf Handle, offset uint64, data []byte) Errno {
+	if e := d.guard(); e != OK {
+		return e
+	}
 	b, ok := d.buffers[buf]
 	if !ok {
 		return d.fail(ErrInvalid, "buffer_write: invalid buffer handle %d", buf)
@@ -250,32 +339,35 @@ func (d *wgpuDevice) BufferWrite(buf Handle, offset uint64, data []byte) Errno {
 	end := (offset + uint64(len(data)) + 3) &^ 3
 	tmp := make([]byte, end-start)
 	if offset != start {
-		if e := d.readRaw(b, start, tmp[:4]); e != OK {
+		if e := d.readRaw(b.buf, start, tmp[:4]); e != OK {
 			return e
 		}
 	}
 	if offset+uint64(len(data)) != end {
-		if e := d.readRaw(b, end-4, tmp[len(tmp)-4:]); e != OK {
+		if e := d.readRaw(b.buf, end-4, tmp[len(tmp)-4:]); e != OK {
 			return e
 		}
 	}
 	copy(tmp[offset-start:], data)
+	d.mon.noteWrite(uint64(len(tmp)))
 	if err := d.queue.WriteBuffer(b.buf, start, tmp); err != nil {
 		return d.fail(ErrValidation, "buffer_write: %v", err)
 	}
 	return OK
 }
 
-// readRaw reads an aligned range (offset and len multiples of 4) using a staging buffer.
-func (d *wgpuDevice) readRaw(b *bufEntry, offset uint64, dst []byte) Errno {
+// readRaw reads an aligned range (offset and len multiples of 4) of src using a staging
+// buffer. The integrity epoch is copied along in the same command and checked.
+func (d *wgpuDevice) readRaw(src *wgpu.Buffer, offset uint64, dst []byte) Errno {
 	n := uint64(len(dst))
-	if d.staging == nil || d.stageSz < n {
+	need := n + 4 // + the epoch word
+	if d.staging == nil || d.stageSz < need {
 		if d.staging != nil {
 			d.staging.Destroy()
 			d.staging.Release()
 			d.staging = nil
 		}
-		sz := n
+		sz := need
 		if sz < 1<<16 {
 			sz = 1 << 16
 		}
@@ -296,33 +388,50 @@ func (d *wgpuDevice) readRaw(b *bufEntry, offset uint64, dst []byte) Errno {
 		return d.fail(ErrDevice, "command encoder: %v", err)
 	}
 	defer enc.Release()
-	if err := enc.CopyBufferToBuffer(b.buf, offset, d.staging, 0, n); err != nil {
+	if err := enc.CopyBufferToBuffer(src, offset, d.staging, 0, n); err != nil {
 		return d.fail(ErrValidation, "copy: %v", err)
+	}
+	if err := enc.CopyBufferToBuffer(d.epochBuf, 0, d.staging, n, 4); err != nil {
+		return d.fail(ErrValidation, "copy epoch: %v", err)
 	}
 	cmd, err := enc.Finish(nil)
 	if err != nil {
 		return d.fail(ErrValidation, "copy finish: %v", err)
 	}
-	d.queue.Submit(cmd)
+	d.mon.queue.Submit(cmd) // not a monitored job: this goroutine waits for it below
 	cmd.Release()
+	d.mon.pendingBytes = 0
 
 	status := wgpu.BufferMapAsyncStatusUnknown
-	if err := d.staging.MapAsync(wgpu.MapModeRead, 0, n, func(s wgpu.BufferMapAsyncStatus) { status = s }); err != nil {
+	if err := d.staging.MapAsync(wgpu.MapModeRead, 0, need, func(s wgpu.BufferMapAsyncStatus) { status = s }); err != nil {
 		return d.fail(ErrDevice, "map: %v", err)
 	}
-	d.device.Poll(true, nil)
+	if legacyBlockingWait {
+		d.device.Poll(true, nil)
+	} else {
+		pollUntil(d.device, func() bool { return status != wgpu.BufferMapAsyncStatusUnknown })
+	}
 	d.mon.markProgress()
 	if status != wgpu.BufferMapAsyncStatusSuccess {
 		return d.fail(ErrDevice, "map failed: status %v", status)
 	}
-	copy(dst, d.staging.GetMappedRange(0, uint(n)))
+	mapped := d.staging.GetMappedRange(0, uint(need))
+	copy(dst, mapped[:n])
+	got := binary.LittleEndian.Uint32(mapped[n:])
 	if err := d.staging.Unmap(); err != nil {
 		return d.fail(ErrDevice, "unmap: %v", err)
+	}
+	d.lastVerify = time.Now()
+	if got != d.canaryWant {
+		return d.failDevice("GPU work was lost: %d of %d submitted chunks executed (results are not trustworthy)", got, d.canaryWant)
 	}
 	return OK
 }
 
 func (d *wgpuDevice) BufferRead(buf Handle, offset uint64, dst []byte) Errno {
+	if e := d.guard(); e != OK {
+		return e
+	}
 	b, ok := d.buffers[buf]
 	if !ok {
 		return d.fail(ErrInvalid, "buffer_read: invalid buffer handle %d", buf)
@@ -339,10 +448,10 @@ func (d *wgpuDevice) BufferRead(buf Handle, offset uint64, dst []byte) Errno {
 	start := offset &^ 3
 	end := (offset + uint64(len(dst)) + 3) &^ 3
 	if start == offset && end-start == uint64(len(dst)) {
-		return d.readRaw(b, start, dst)
+		return d.readRaw(b.buf, start, dst)
 	}
 	tmp := make([]byte, end-start)
-	if e := d.readRaw(b, start, tmp); e != OK {
+	if e := d.readRaw(b.buf, start, tmp); e != OK {
 		return e
 	}
 	copy(dst, tmp[offset-start:])
@@ -365,6 +474,9 @@ func (d *wgpuDevice) dropGroup(key string) {
 }
 
 func (d *wgpuDevice) BufferDestroy(buf Handle) Errno {
+	if e := d.guard(); e != OK {
+		return e
+	}
 	b, ok := d.buffers[buf]
 	if !ok {
 		return d.fail(ErrInvalid, "buffer_destroy: invalid buffer handle %d", buf)
@@ -383,6 +495,9 @@ func (d *wgpuDevice) BufferDestroy(buf Handle) Errno {
 }
 
 func (d *wgpuDevice) ShaderCreate(wgsl string) (Handle, Errno) {
+	if e := d.guard(); e != OK {
+		return 0, e
+	}
 	if e := d.flush(); e != OK {
 		return 0, e
 	}
@@ -398,6 +513,9 @@ func (d *wgpuDevice) ShaderCreate(wgsl string) (Handle, Errno) {
 }
 
 func (d *wgpuDevice) PipelineCreate(shader Handle, entry string) (Handle, Errno) {
+	if e := d.guard(); e != OK {
+		return 0, e
+	}
 	m, ok := d.shaders[shader]
 	if !ok {
 		return 0, d.fail(ErrInvalid, "pipeline_create: invalid shader handle %d", shader)
@@ -447,6 +565,9 @@ func (d *wgpuDevice) bindGroup(ph Handle, p *pipeEntry, binds []Binding) (*wgpu.
 }
 
 func (d *wgpuDevice) Dispatch(pipeline Handle, binds []Binding, x, y, z uint32) Errno {
+	if e := d.guard(); e != OK {
+		return e
+	}
 	p, ok := d.pipelines[pipeline]
 	if !ok {
 		return d.fail(ErrInvalid, "dispatch: invalid pipeline handle %d", pipeline)
@@ -482,10 +603,18 @@ func (d *wgpuDevice) Dispatch(pipeline Handle, binds []Binding, x, y, z uint32) 
 }
 
 func (d *wgpuDevice) Sync() Errno {
+	if e := d.guard(); e != OK {
+		return e
+	}
 	if e := d.flush(); e != OK {
 		return e
 	}
 	d.mon.waitIdle()
+	if time.Since(d.lastVerify) >= verifyEvery {
+		// Integrity roundtrip: a tiny readback that also checks the epoch.
+		var w [4]byte
+		return d.readRaw(d.epochBuf, 0, w[:])
+	}
 	return OK
 }
 
@@ -515,6 +644,19 @@ func (d *wgpuDevice) Close() {
 		b.buf.Release()
 	}
 	d.pipelines, d.shaders, d.buffers = nil, nil, nil
+	if d.canaryGroup != nil {
+		d.canaryGroup.Release()
+	}
+	if d.canaryPipe != nil {
+		d.canaryPipe.Release()
+	}
+	if d.canaryShd != nil {
+		d.canaryShd.Release()
+	}
+	if d.epochBuf != nil {
+		d.epochBuf.Destroy()
+		d.epochBuf.Release()
+	}
 	if d.staging != nil {
 		d.staging.Destroy()
 		d.staging.Release()

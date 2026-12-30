@@ -25,6 +25,14 @@ const submitUsage = `usage: gpurun submit [--server HOST:PORT] [flags] PKG.tar [
   --tls-ca F, --tls-server-name N, --insecure   transport (plaintext needs --insecure)
   --input GUESTPATH=FILE    add a file as /in/GUESTPATH (repeatable)
   --input-dir DIR           add every regular file under DIR, by relative path (repeatable; symlinks skipped)
+  --input-lazy GUESTPATH=FILE
+                            like --input, but the worker loads the file lazily: the job starts at once, the guest
+                            sees a normal file of the right size, and 4 MiB blocks are fetched from the server
+                            when first read (cached on the worker for later reads and jobs). Best for big files
+                            a guest reads only in part; reads that never come cost nothing. A transfer error
+                            during the run fails the job (host_error) instead of delaying its start
+  --lazy                    make every uploaded input (--input, --input-dir, --input-lazy) lazy
+  --no-lazy                 never lazy, even on workers configured to load big inputs lazily (--lazy-min-size)
   --input-shared ROOT:REL[=GUESTPATH]
                             input read in place from the shared file share ROOT (a logical name; REL is the path
                             on the share; GUESTPATH defaults to REL). Nothing is uploaded: the worker uses its
@@ -55,6 +63,7 @@ type inputSpec struct {
 	Local string // file on this machine
 	// Shared inputs (--input-shared): Local is empty.
 	Root, Rel string // logical share name and path on the share
+	Lazy      pb.LazyMode
 }
 
 func (i inputSpec) shared() bool { return i.Root != "" }
@@ -65,6 +74,8 @@ type submitOpts struct {
 	guestArgs  []string
 	inputs     []inputSpec
 	inputDirs  []string
+	lazyAll    bool     // --lazy
+	noLazy     bool     // --no-lazy
 	shareFlags listFlag // --share ROOT=/local
 	verify     string   // --verify ("" = default)
 	fallback   bool     // --input-shared-fallback
@@ -80,7 +91,10 @@ type submitOpts struct {
 	out        string
 }
 
-type inputFlag struct{ list *[]inputSpec }
+type inputFlag struct {
+	list *[]inputSpec
+	lazy bool // --input-lazy
+}
 
 func (f inputFlag) String() string { return "" }
 func (f inputFlag) Set(v string) error {
@@ -91,7 +105,11 @@ func (f inputFlag) Set(v string) error {
 	if err := submit.ValidRelPath(g); err != nil {
 		return fmt.Errorf("guest path %q: %w", g, err)
 	}
-	*f.list = append(*f.list, inputSpec{Guest: g, Local: l})
+	in := inputSpec{Guest: g, Local: l}
+	if f.lazy {
+		in.Lazy = pb.LazyMode_LAZY_ON
+	}
+	*f.list = append(*f.list, in)
 	return nil
 }
 
@@ -140,7 +158,10 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	o.guestArgs = guestArgs
 	fl := newFlagSet("submit", stderr, submitUsage)
 	o.conn.bind(fl)
-	fl.Var(inputFlag{&o.inputs}, "input", "")
+	fl.Var(inputFlag{list: &o.inputs}, "input", "")
+	fl.Var(inputFlag{list: &o.inputs, lazy: true}, "input-lazy", "")
+	fl.BoolVar(&o.lazyAll, "lazy", false, "")
+	fl.BoolVar(&o.noLazy, "no-lazy", false, "")
 	var dirs listFlag
 	fl.Var(&dirs, "input-dir", "")
 	fl.Var(sharedInputFlag{&o.inputs}, "input-shared", "")
@@ -168,6 +189,10 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	switch {
 	case len(pos) != 1:
 		err = usagef("submit: want exactly one package (PKG.tar), got %d", len(pos))
+	case o.lazyAll && o.noLazy:
+		err = usagef("submit: --lazy and --no-lazy exclude each other")
+	case o.noLazy && o.hasLazyInput():
+		err = usagef("submit: --no-lazy contradicts --input-lazy")
 	case o.out != "" && !o.wait:
 		err = usagef("submit: --out needs --wait (or --follow)")
 	case o.conn.server == "":
@@ -238,21 +263,40 @@ func (o *submitOpts) localShares() (*shares.Set, error) {
 	return shares.New(m)
 }
 
+func (o *submitOpts) hasLazyInput() bool {
+	for _, in := range o.inputs {
+		if in.Lazy == pb.LazyMode_LAZY_ON {
+			return true
+		}
+	}
+	return false
+}
+
 // expandInputs resolves --input and --input-dir into the final, validated input list.
 func expandInputs(o *submitOpts) ([]inputSpec, int, error) {
 	var out []inputSpec
 	seen := map[string]string{}
-	add := func(g, l string) error {
+	mode := pb.LazyMode_LAZY_AUTO
+	switch {
+	case o.lazyAll:
+		mode = pb.LazyMode_LAZY_ON
+	case o.noLazy:
+		mode = pb.LazyMode_LAZY_OFF
+	}
+	add := func(g, l string, lazy pb.LazyMode) error {
 		if prev, dup := seen[g]; dup {
 			return fmt.Errorf("input path %q given twice (%s and %s)", g, prev, l)
 		}
 		seen[g] = l
-		out = append(out, inputSpec{Guest: g, Local: l})
+		if mode != pb.LazyMode_LAZY_AUTO {
+			lazy = mode
+		}
+		out = append(out, inputSpec{Guest: g, Local: l, Lazy: lazy})
 		return nil
 	}
 	for _, in := range o.inputs {
 		if in.shared() {
-			if err := add(in.Guest, in.Root+":"+in.Rel); err != nil {
+			if err := add(in.Guest, in.Root+":"+in.Rel, 0); err != nil {
 				return nil, 0, err
 			}
 			out[len(out)-1] = in
@@ -265,7 +309,7 @@ func expandInputs(o *submitOpts) ([]inputSpec, int, error) {
 		if !st.Mode().IsRegular() {
 			return nil, 0, fmt.Errorf("--input %s: %s is not a regular file", in.Guest, in.Local)
 		}
-		if err := add(in.Guest, in.Local); err != nil {
+		if err := add(in.Guest, in.Local, in.Lazy); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -297,7 +341,7 @@ func expandInputs(o *submitOpts) ([]inputSpec, int, error) {
 			if err := submit.ValidRelPath(g); err != nil {
 				return fmt.Errorf("%s: %w", p, err)
 			}
-			return add(g, p)
+			return add(g, p, pb.LazyMode_LAZY_AUTO)
 		})
 		if err != nil {
 			return nil, 0, fmt.Errorf("--input-dir %s: %w", dir, err)
@@ -395,7 +439,7 @@ func cmdSubmit(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return fail(stderr, rpcErr(err, &o.conn))
 		}
-		spec.Inputs = append(spec.Inputs, &pb.InputFile{Path: in.Guest, Blob: ref})
+		spec.Inputs = append(spec.Inputs, &pb.InputFile{Path: in.Guest, Blob: ref, Lazy: in.Lazy})
 	}
 	id, err := cli.Submit(ctx, spec)
 	if err != nil {

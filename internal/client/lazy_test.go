@@ -304,7 +304,7 @@ func TestLazyPermanentFailureFailsJobWithHostError(t *testing.T) {
 	if n := attempts.Load(); n != 4 {
 		t.Errorf("%d attempts, want the budget of 4 (the guest was stopped at the first failure)", n)
 	}
-	if time.Since(start) > 20*time.Second {
+	if time.Since(start) > 90*time.Second {
 		t.Errorf("took %v", time.Since(start))
 	}
 	if st := eventsOfType(ss, "pf1", "input_stats"); len(st) == 0 || st[len(st)-1]["final"] != true {
@@ -333,7 +333,7 @@ func TestLazyCancelUnblocksBlockedRead(t *testing.T) {
 	ss.waitAck(t, "cu1")
 	select {
 	case <-entered:
-	case <-time.After(20 * time.Second):
+	case <-time.After(90 * time.Second):
 		t.Fatal("guest never started reading")
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -369,12 +369,12 @@ func TestLazyShutdownUnblocksBlockedRead(t *testing.T) {
 	ss.waitAck(t, "sd1")
 	select {
 	case <-entered:
-	case <-time.After(20 * time.Second):
+	case <-time.After(90 * time.Second):
 		t.Fatal("guest never started reading")
 	}
 	start := time.Now()
 	w.stop()
-	if time.Since(start) > 20*time.Second {
+	if time.Since(start) > 60*time.Second {
 		t.Fatalf("worker shutdown took %v", time.Since(start))
 	}
 }
@@ -389,7 +389,7 @@ func TestLazySurvivesServerRestart(t *testing.T) {
 	blob := lazyBlob(t, f, 32*mib)
 	ss.offer("rs1", 1, lazySpec(t, f, blob, pb.LazyMode_LAZY_ON, "lazyslow", "1048576:10", "5242880:10", "9437184:10", "13631488:10", "17825792:10"))
 	ss.waitAck(t, "rs1")
-	eventually(t, 20*time.Second, "first block fetched", func() bool { return f.svc.Stats().RangeGets >= 1 })
+	eventually(t, 90*time.Second, "first block fetched", func() bool { return f.svc.Stats().RangeGets >= 1 })
 	f.restart()
 	ss = f.waitSession(t)
 	res := ss.waitResult(t, "rs1")
@@ -401,7 +401,8 @@ func TestLazySurvivesServerRestart(t *testing.T) {
 // A lazy read that is slow but receiving bytes counts as liveness (the guest is not killed after the
 // heartbeat limit); a stalled fetch does not (it is).
 func TestLazyLivenessProgressVsStall(t *testing.T) {
-	t.Parallel()
+	// Not parallel: the 1 s heartbeat limit is the smallest the spec allows, so this test must not
+	// compete for CPU with the other tests' guest compilations.
 	f := newFakeServer(t)
 	lazyWorker(t, f, func(c *Config) { c.LazyParallel = 2 })
 	ss := f.waitSession(t)

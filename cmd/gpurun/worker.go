@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"time"
 
 	"gpurun/internal/client"
 	"gpurun/internal/shares"
@@ -23,6 +24,18 @@ const clientUsage = `usage: gpurun client --server HOST:PORT [flags]
                             (never written); only NAME is announced to the server, never the path.
                             Files are verified before use (sha256 on first use, then size+mtime; the
                             result is remembered in <work-dir>/shares-index.json)
+  --lazy-min-size SIZE      load inputs of at least SIZE lazily (blocks fetched from the server on first read, the
+                            job starts at once) unless the submitter said --no-lazy. Default 0: only inputs the
+                            submitter marked lazy (--input-lazy/--lazy) are lazy; a good value for big-data
+                            workers is 1GiB. Cached and shared-file inputs are never lazy
+  --no-lazy                 never load inputs lazily (jobs asking for it get a normal download)
+  --lazy-block-size SIZE    lazy cache block size, a multiple of 1MiB (default 4MiB). Partial blobs cached with
+                            another block size are discarded
+  --lazy-parallel N         concurrent range streams for lazy inputs, worker-wide (default 4)
+  --lazy-readahead SIZE     after sequential reads, prefetch this much beyond the read (default 16MiB, 0 = off)
+  --lazy-fill               while a job holds a lazy input, also fetch its remaining blocks in the background
+                            (low priority); once complete it is verified and joins the normal blob cache
+  --lazy-stall-timeout D    abort (and retry) a range stream that delivers no data for this long (default 2m)
   --tls-ca F                trust this CA instead of the system roots
   --tls-server-name N       TLS server name to verify
   --insecure                plaintext connection (no TLS)
@@ -51,6 +64,17 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 	fl.Var(&shareFlags, "share", "")
 	cache := sizeFlag{n: 20 << 30}
 	fl.Var(&cache, "cache-size", "")
+	noLazy := fl.Bool("no-lazy", false, "")
+	lazyMin := sizeFlag{}
+	fl.Var(&lazyMin, "lazy-min-size", "")
+	lazyBlock := sizeFlag{n: 4 << 20}
+	fl.Var(&lazyBlock, "lazy-block-size", "")
+	lazyPar := fl.Int("lazy-parallel", 4, "")
+	lazyRA := sizeFlag{n: 16 << 20}
+	fl.Var(&lazyRA, "lazy-readahead", "")
+	lazyFill := fl.Bool("lazy-fill", false, "")
+	lazyStall := secondsFlag{secs: 120}
+	fl.Var(&lazyStall, "lazy-stall-timeout", "")
 	finish := fl.Bool("finish-jobs", false, "")
 	noGPU := fl.Bool("no-gpu", false, "")
 	allowSleep := fl.Bool("allow-sleep", false, "")
@@ -72,6 +96,18 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 		if cache.n > 1<<62 {
 			return usagef("--cache-size is too large")
 		}
+		if lazyBlock.n < 1<<20 || lazyBlock.n%(1<<20) != 0 || lazyBlock.n > 1<<30 {
+			return usagef("--lazy-block-size must be a multiple of 1MiB, at most 1GiB")
+		}
+		if *lazyPar < 1 {
+			return usagef("--lazy-parallel must be at least 1")
+		}
+		if lazyMin.n > 1<<62 || lazyRA.n > 1<<40 {
+			return usagef("--lazy-min-size / --lazy-readahead is too large")
+		}
+		if lazyStall.secs == 0 {
+			return usagef("--lazy-stall-timeout must be positive")
+		}
 		var serr error
 		if shareMap, serr = parseShares(shareFlags); serr != nil {
 			return usagef("%v", serr)
@@ -90,6 +126,8 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 				ServerAddr: cf.server, Token: tok, Insecure: cf.insecure,
 				Name: *name, WorkDir: *workDir, MaxJobs: *maxJobs, Labels: labels, Shares: shareMap,
 				CacheBytes: int64(cache.n), FinishJobs: *finish, NoGPU: *noGPU,
+				NoLazy: *noLazy, LazyMinSize: int64(lazyMin.n), LazyBlockSize: int64(lazyBlock.n), LazyParallel: *lazyPar,
+				LazyReadAhead: lazyRAValue(lazyRA.n), LazyFill: *lazyFill, LazyStallTimeout: time.Duration(lazyStall.secs) * time.Second,
 				NewDevice: newDevice, Version: version, Logger: logger,
 			}
 			if cfg.TLS, err = cf.tlsConfig(); err == nil && tok == "" {
@@ -101,6 +139,14 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 		return nil, fail(stderr, wrapCmd("client", err))
 	}
 	return &clientOpts{cfg: cfg, allowSleep: *allowSleep, logger: logger}, 0
+}
+
+// lazyRAValue maps --lazy-readahead to client.Config.LazyReadAhead (0 there means "default").
+func lazyRAValue(n uint64) int64 {
+	if n == 0 {
+		return -1
+	}
+	return int64(n)
 }
 
 // parseShares turns repeated NAME=/path flags into a map; names must be unique and valid.

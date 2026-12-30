@@ -28,6 +28,7 @@ const (
 )
 
 type e2eEnv struct {
+	srv     *server.Server
 	addr    string
 	tokFile string
 	dir     string
@@ -75,7 +76,7 @@ func startE2EShares(t *testing.T, withWorker bool, workerShares map[string]strin
 		t.Fatalf("server stopped: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	env := &e2eEnv{addr: lis.Addr().String(), dir: dir}
+	env := &e2eEnv{srv: srv, addr: lis.Addr().String(), dir: dir}
 	env.tokFile = writeFile(t, dir, "submit.token", e2eSubmitToken+"\n")
 
 	if withWorker {

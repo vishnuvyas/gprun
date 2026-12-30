@@ -284,15 +284,23 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 		if len(sp.GetArgs()) > 0 {
 			row("args", fmt.Sprintf("%q", sp.GetArgs()))
 		}
-		nShared := 0
+		nShared, nLazy := 0, 0
 		for _, in := range sp.GetInputs() {
 			if in.GetShared() != nil {
 				nShared++
 			}
+			if in.GetLazy() == pb.LazyMode_LAZY_ON {
+				nLazy++
+			}
 		}
-		if nShared > 0 {
+		switch {
+		case nShared > 0 && nLazy > 0:
+			row("inputs", fmt.Sprintf("%d (%d on a shared file share, %d lazy)", len(sp.GetInputs()), nShared, nLazy))
+		case nShared > 0:
 			row("inputs", fmt.Sprintf("%d (%d on a shared file share)", len(sp.GetInputs()), nShared))
-		} else {
+		case nLazy > 0:
+			row("inputs", fmt.Sprintf("%d (%d lazy)", len(sp.GetInputs()), nLazy))
+		default:
 			row("inputs", len(sp.GetInputs()))
 		}
 		if len(sp.GetParams()) > 0 {
@@ -322,6 +330,23 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 type inputSource struct {
 	Path, Source, Share, Verify, Staged, FallbackReason, Warning string
 	Bytes, Size, Seconds                                         float64
+	Lazy                                                         *lazyStats // lazy inputs: latest input_stats
+}
+
+// lazyStats is the latest input_stats event of a lazily loaded input.
+type lazyStats struct {
+	BytesFetched    float64 `json:"bytes_fetched"`
+	BlocksFetched   float64 `json:"blocks_fetched"`
+	BlocksTotal     float64 `json:"blocks_total"`
+	BlocksCacheHit  float64 `json:"blocks_cache_hit"`
+	BlocksShared    float64 `json:"blocks_shared"`
+	ReadaheadBlocks float64 `json:"readahead_blocks"`
+	ReadaheadHits   float64 `json:"readahead_hits"`
+	PresentBlocks   float64 `json:"present_blocks"`
+	Reads           float64 `json:"reads"`
+	StallSeconds    float64 `json:"stall_seconds"`
+	Complete        bool    `json:"complete"`
+	Final           bool    `json:"final"`
 }
 
 // jobInputSources replays the job's events for the input_source records (best effort: a job that
@@ -336,16 +361,25 @@ func jobInputSources(c *clientCtx, info *pb.JobInfo) []inputSource {
 		var m struct {
 			Type string `json:"type"`
 			inputSourceJSON
+			lazyStats
 		}
-		if json.Unmarshal(ev.GetJson(), &m) != nil || m.Type != "input_source" {
+		if json.Unmarshal(ev.GetJson(), &m) != nil {
 			return nil
 		}
-		is := m.inputSourceJSON.toSource()
-		if i, ok := last[is.Path]; ok {
-			out[i] = is
-		} else {
-			last[is.Path] = len(out)
-			out = append(out, is)
+		switch m.Type {
+		case "input_source":
+			is := m.inputSourceJSON.toSource()
+			if i, ok := last[is.Path]; ok {
+				out[i] = is
+			} else {
+				last[is.Path] = len(out)
+				out = append(out, is)
+			}
+		case "input_stats":
+			if i, ok := last[m.Path]; ok {
+				st := m.lazyStats
+				out[i].Lazy = &st
+			}
 		}
 		return nil
 	})
@@ -384,12 +418,31 @@ func printInputSources(w io.Writer, srcs []inputSource) {
 			if s.Staged == "copy" {
 				note += " (copied: symlink failed)"
 			}
+		case s.Source == "lazy":
+			note = lazyNote(s.Lazy)
 		case s.FallbackReason != "":
 			note = "fell back from " + s.Share + ": " + s.FallbackReason
 		}
 		fmt.Fprintf(tw, "  %s\t%s\t%s\t%.1fs\t%s\n", s.Path, s.Source, humanSize(uint64(s.Size)), s.Seconds, note)
 	}
 	tw.Flush()
+}
+
+// lazyNote summarizes a lazy input's stats: how much of the file was actually fetched.
+func lazyNote(l *lazyStats) string {
+	if l == nil {
+		return "loaded on demand (no stats yet)"
+	}
+	state := "running"
+	if l.Final {
+		state = "final"
+	}
+	note := fmt.Sprintf("fetched %s in %.0f/%.0f blocks, %.0f cache-hit, %.0f read-ahead-hit, stalled %.1fs, %.0f reads (%s)",
+		humanSize(uint64(l.BytesFetched)), l.BlocksFetched, l.BlocksTotal, l.BlocksCacheHit, l.ReadaheadHits, l.StallSeconds, l.Reads, state)
+	if l.Complete {
+		note += ", file complete"
+	}
+	return note
 }
 
 func shortDigest(d string) string {

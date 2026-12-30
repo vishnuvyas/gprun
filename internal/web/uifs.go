@@ -16,9 +16,10 @@ import (
 )
 
 // The UI is a set of static files embedded into the binary (no build step): internal/web/ui, owned
-// by the UI streams; this file only serves it.
+// by the UI streams; this file only serves it. Only the served files are embedded: ui/test (test scripts, fixture server and
+// screenshots, several MB) and ui/preview/test stay out of the binary.
 //
-//go:embed all:ui
+//go:embed ui/index.html ui/README.md ui/css ui/js ui/vendor ui/preview/*.js
 var uiEmbed embed.FS
 
 var mimeTypes = map[string]string{

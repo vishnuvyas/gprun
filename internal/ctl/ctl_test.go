@@ -164,3 +164,21 @@ func TestFlagsAndCommit(t *testing.T) {
 		t.Errorf("flags after commit %b", f)
 	}
 }
+
+func TestClearStopWithdrawsTheRequest(t *testing.T) {
+	c := New()
+	if c.ClearStop() {
+		t.Fatal("nothing to clear")
+	}
+	c.RequestStop()
+	if !c.StopRequested() || c.Flags()&FlagStopRequested == 0 {
+		t.Fatal("stop should be requested")
+	}
+	if !c.ClearStop() || c.StopRequested() || c.Flags()&FlagStopRequested != 0 {
+		t.Fatal("ClearStop should withdraw it")
+	}
+	c.RequestStop() // can be raised again
+	if c.Flags()&FlagStopRequested == 0 {
+		t.Fatal("re-request")
+	}
+}

@@ -19,7 +19,8 @@ const (
 	// FlagCheckpointRequested is set from a checkpoint request until the next successful commit.
 	FlagCheckpointRequested uint32 = 1 << 1
 	// FlagStopRequested asks the guest to finish its current step, checkpoint and exit with ExitStopped.
-	// It is never cleared.
+	// A guest must treat it as never cleared; only the host may withdraw it (ClearStop, an aborted
+	// migration) and only a guest that has not polled it yet is spared.
 	FlagStopRequested uint32 = 1 << 2
 )
 
@@ -342,6 +343,24 @@ func (c *Control) RequestStop() {
 	if !was {
 		c.emit(Event{Kind: EvStopRequested, At: time.Now()})
 	}
+}
+
+// ClearStop withdraws a stop request (an aborted migration). A guest that has not polled the flag
+// since the request never sees it; one that already did is committed to stopping, and the host
+// handles its exit-75 result as an ordinary stop.
+func (c *Control) ClearStop() bool {
+	c.mu.Lock()
+	was := c.stopReq
+	c.stopReq = false
+	c.mu.Unlock()
+	return was
+}
+
+// StopRequested reports whether a stop is currently requested.
+func (c *Control) StopRequested() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stopReq
 }
 
 // Flags is what control_poll returns.

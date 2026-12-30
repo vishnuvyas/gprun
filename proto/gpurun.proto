@@ -273,6 +273,56 @@ message JobInfo {
   // Current queue priority (JobSpec.priority at submit, then whatever Jobs.SetPriority set).
   // spec.priority is the value at submit time only.
   int32 priority = 40;
+  // Migration (DIST.md section 15; field numbers 60+ are used for this feature). migration is set
+  // from Jobs.Migrate (or a worker-initiated stop) until the job runs again on its destination.
+  MigrationInfo migration = 60;
+  // One record per attempt that started: worker, the checkpoint it started from, how it ended.
+  repeated AttemptRecord attempt_history = 61;
+  // Attempts abandoned because the worker was lost: what counts against max_attempts. A migration
+  // never changes it.
+  uint32 retries_used = 62;
+}
+
+// MigrationState is where a migration is. The job's JobStatus stays RUNNING (STOPPING, KILLING) or
+// QUEUED (HANDOFF); the state is what `jobs list` shows as a MIGRATING suffix.
+enum MigrationState {
+  MIGRATION_NONE = 0;
+  MIGRATION_STOPPING = 1;  // STOP_REQUESTED raised on the source worker, waiting for the guest to checkpoint and exit 75
+  MIGRATION_KILLING = 2;   // --force / --restart: the source attempt is being cancelled
+  MIGRATION_HANDOFF = 3;   // the source attempt ended; the job is queued for its destination, resuming from a checkpoint
+}
+
+// MigrationInfo is the persisted state of one migration of a job.
+message MigrationInfo {
+  MigrationState state = 1;
+  string reason = 2;  // who asked: "user", "drain", "worker_shutdown"
+  string source_worker_id = 3;
+  string source_worker_name = 4;
+  uint32 source_attempt = 5;
+  string target_worker = 6;                 // pin (name or id); empty = any suitable worker
+  repeated string exclude_worker_ids = 7;   // workers the job may not go to (the source)
+  bool force = 8;
+  bool restart = 9;
+  uint32 migrate_timeout_s = 10;
+  uint32 wait_timeout_s = 11;
+  google.protobuf.Timestamp requested = 12;
+  google.protobuf.Timestamp stop_deadline = 13;  // STOPPING: when the stop wait ends (abort, or kill with force)
+  google.protobuf.Timestamp pin_deadline = 14;   // HANDOFF: when the pin and the exclusion are dropped
+  uint64 checkpoint_seq = 15;   // HANDOFF: the checkpoint the destination resumes from (0 = from scratch)
+  uint64 checkpoint_step = 16;
+  bool allow_source = 17;
+}
+
+// AttemptRecord is one started attempt of a job (JobInfo.attempt_history).
+message AttemptRecord {
+  uint32 attempt = 1;
+  string worker_id = 2;
+  string worker_name = 3;
+  google.protobuf.Timestamp started = 4;
+  google.protobuf.Timestamp ended = 5;       // unset while it runs
+  string end_reason = 6;                     // "" while running; migrated, worker_lost, succeeded, failed, canceled, requeued
+  uint64 resumed_from_seq = 7;               // checkpoint seq the attempt started from (0 = fresh start)
+  uint64 resumed_from_step = 8;
 }
 
 // ---------- Jobs service (submitters) ----------
@@ -302,6 +352,50 @@ service Jobs {
   // wait_timeout_s > 0, waits for it to be committed and uploaded.
   rpc Checkpoint(CheckpointJobRequest) returns (CheckpointJobResponse);
   rpc Checkpoints(JobRef) returns (CheckpointsResponse);
+  // Migrate moves a running job to another worker (DIST.md section 15): the source worker raises
+  // STOP_REQUESTED, the guest checkpoints and exits 75, the job is re-queued with that checkpoint
+  // (original submit time and priority) excluding the source, optionally pinned to a target. The
+  // RPC returns once the stop was requested; progress is in the job's events and JobInfo.migration.
+  rpc Migrate(MigrateRequest) returns (MigrateResponse);
+  // DrainWorker stops offering work to a worker and, with migrate, moves its migratable jobs away.
+  rpc DrainWorker(DrainWorkerRequest) returns (DrainWorkerResponse);
+}
+
+message MigrateRequest {
+  string job_id = 1;
+  string target_worker = 2;      // name or id; empty = any other suitable worker
+  bool force = 3;                // if the guest does not stop in time: kill the attempt and resume from the latest existing checkpoint
+  bool restart = 4;              // allow starting from scratch (unsupported package, or --force with no checkpoint)
+  uint32 migrate_timeout_s = 5;  // how long the guest gets to stop; 0 = 300
+  uint32 wait_timeout_s = 6;     // how long the re-queued job waits for its destination; 0 = 600
+  bool allow_source = 7;         // the source worker may take the job back
+}
+message MigrateResponse {
+  JobStatus status = 1;
+  MigrationInfo migration = 2;
+  string message = 3;
+}
+
+message DrainWorkerRequest {
+  string worker = 1;             // name or id
+  bool migrate = 2;              // move the migratable running jobs away
+  bool restart = 3;              // jobs that cannot checkpoint are cancelled and restarted from scratch elsewhere
+  bool force = 4;                // migrations kill a guest that does not stop in time
+  uint32 migrate_timeout_s = 5;  // 0 = 300
+  bool undrain = 6;              // end the drain instead
+}
+message DrainSkipped {
+  string job_id = 1;
+  string reason = 2;
+}
+message DrainWorkerResponse {
+  string worker_id = 1;
+  string worker_name = 2;
+  bool draining = 3;
+  repeated string migrating_job_ids = 4;
+  repeated DrainSkipped skipped = 5;       // jobs left to finish (cannot be migrated)
+  repeated string running_job_ids = 6;     // everything still assigned to the worker
+  string message = 7;
 }
 
 message PauseRequest {
@@ -370,6 +464,9 @@ message WorkerInfo {
   uint32 gpu_slots_total = 10;
   uint32 gpu_slots_free = 11;
   repeated string paused_job_ids = 12;  // subset of running_job_ids that are PAUSING/PAUSED
+  bool draining = 60;                   // no new offers (drain requested, or the worker said Goodbye)
+  bool drain_migrate = 61;              // the drain moves its migratable jobs away
+  repeated string migrating_job_ids = 62;  // subset of running_job_ids that are being migrated
 }
 message WorkersResponse { repeated WorkerInfo workers = 1; }
 
@@ -435,6 +532,7 @@ message WorkerMessage {
     JobResult result = 6;
     Goodbye goodbye = 7;
     CheckpointCommitted checkpoint_committed = 8;
+    StopAck stop_ack = 60;
   }
 }
 
@@ -506,6 +604,11 @@ message JobResult {
   repeated OutputFile outputs = 7;  // all already uploaded via Blobs.Put
   bool outputs_partial = 8;         // job did not finish cleanly; these are whatever was in /out
   uint64 events_dropped = 9;        // live events dropped under backpressure (the worker's local log has them)
+  // reason "stopped" (exit 75 after STOP_REQUESTED): checkpoint is the attempt's final checkpoint,
+  // set only when all its blobs are in the server's store; checkpoint_seq is the highest seq the
+  // attempt committed locally (a checkpoint_seq above checkpoint.seq means the final upload failed).
+  CheckpointRef checkpoint = 60;
+  uint64 checkpoint_seq = 61;
 }
 
 message Goodbye {
@@ -524,6 +627,7 @@ message ServerMessage {
     PauseJob pause_job = 8;
     ResumeJob resume_job = 9;
     CheckpointRequest checkpoint_request = 10;
+    StopJob stop_job = 60;
   }
 }
 
@@ -541,6 +645,23 @@ message CheckpointRequest {
   string job_id = 1;
   uint32 attempt = 2;
   string request_id = 3;
+}
+
+// StopJob asks the worker to raise STOP_REQUESTED for the attempt (the guest finishes its step,
+// checkpoints and exits 75; the worker reports result reason "stopped"), or with withdraw to clear
+// the flag again if the guest has not acted on it (an aborted migration). The worker answers StopAck.
+message StopJob {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string reason = 3;
+  bool withdraw = 4;
+}
+message StopAck {
+  string job_id = 1;
+  uint32 attempt = 2;
+  bool accepted = 3;
+  string reason = 4;  // when refused (not running here, no checkpoint support, still staging)
+  bool withdraw = 5;  // answers a withdraw
 }
 
 message Welcome {

@@ -504,7 +504,7 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 			return 130, errors.New("interrupted")
 		}
 		reason = "guest_exit"
-		if ee.ExitCode() == ctl.ExitStopped && ctrl != nil && ctrl.Flags()&ctl.FlagStopRequested != 0 {
+		if ee.ExitCode() == ctl.ExitStopped && ctrl != nil && ctrl.StopEverRequested() {
 			reason = "stopped" // the guest honored STOP_REQUESTED: exit 75 = stopped for migration/eviction
 		}
 		return int(ee.ExitCode()), nil

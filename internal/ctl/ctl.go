@@ -95,6 +95,7 @@ type Control struct {
 	resumeCh  chan struct{} // closed when the current pause is lifted
 	ckptReq   bool
 	stopReq   bool
+	stopEver  bool       // a stop was requested at some point (even if withdrawn since)
 	done      []interval // closed paused intervals, oldest first (bounded)
 	collapsed time.Duration
 	collUntil time.Time // intervals ending before this were collapsed into `collapsed`
@@ -338,7 +339,7 @@ func (c *Control) RequestCheckpoint() {
 func (c *Control) RequestStop() {
 	c.mu.Lock()
 	was := c.stopReq
-	c.stopReq = true
+	c.stopReq, c.stopEver = true, true
 	c.mu.Unlock()
 	if !was {
 		c.emit(Event{Kind: EvStopRequested, At: time.Now()})
@@ -354,6 +355,14 @@ func (c *Control) ClearStop() bool {
 	c.stopReq = false
 	c.mu.Unlock()
 	return was
+}
+
+// StopEverRequested reports whether a stop was requested at any time, even if it was withdrawn since:
+// a guest that exits 75 then has still stopped for the host's sake (a late stop after an aborted migration).
+func (c *Control) StopEverRequested() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stopEver
 }
 
 // StopRequested reports whether a stop is currently requested.

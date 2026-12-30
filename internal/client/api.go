@@ -74,7 +74,10 @@ type Config struct {
 	// Additive tuning knobs (zero = default).
 	OutputPollInterval time.Duration // how often /out is measured against max_output_bytes (default 5s)
 	EventQueueSize     int           // per-job live event queue bound (default 8192)
-	ShutdownGrace      time.Duration // with !FinishJobs: how long cancelled jobs get to wind down (default 2m)
+	ShutdownGrace      time.Duration // with !FinishJobs: how long jobs get to stop (checkpoint-capable ones) or be cancelled (default 2m)
+	// StopUploadWait is how long a job stopped for migration waits for its final checkpoint to be
+	// uploaded before reporting its result (default 10m).
+	StopUploadWait time.Duration
 }
 
 // The implemented API (see stub.go):

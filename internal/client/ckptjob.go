@@ -18,6 +18,10 @@ import (
 
 const (
 	ckptUploadWait = 30 * time.Second // how long a finished job waits for its last checkpoint upload
+	// defaultStopUploadWait is how long a job that was stopped for migration waits for its final
+	// checkpoint to reach the server: unlike a periodic checkpoint it is the only copy of the job's
+	// progress, so it gets far longer (Config.StopUploadWait).
+	defaultStopUploadWait = 10 * time.Minute
 )
 
 // ckptState is a job's checkpoint bookkeeping.
@@ -47,6 +51,13 @@ func (c *ckptState) takeRequests() []string {
 	r := c.reqs
 	c.reqs = nil
 	return r
+}
+
+// committedSeq is the highest checkpoint seq the guest committed in this attempt.
+func (c *ckptState) committedSeq() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastSeq
 }
 
 func (c *ckptState) isSupported() bool {
@@ -186,6 +197,9 @@ func (w *worker) ckptSetup(j *job, ckptDir string, maxBytes uint64, rec interfac
 	j.ck.up = up
 	cm.OnCommit = func(m *ckpt.Manifest, mb *pb.BlobRef) {
 		ref := m.Ref(mb)
+		j.ck.mu.Lock()
+		j.ck.lastSeq = ref.Seq
+		j.ck.mu.Unlock()
 		j.protect(ckpt.AllDigests(ref)...)
 		up.enqueue(ref, j.ck.takeRequests())
 		select {
@@ -252,6 +266,7 @@ type ckptUploader struct {
 	cond    *sync.Cond
 	pending *pendingCkpt
 	busy    bool
+	lastOK  *pb.CheckpointRef // the newest checkpoint whose blobs are all on the server and whose report was queued
 	closed  bool
 	done    chan struct{}
 }
@@ -356,10 +371,82 @@ func (u *ckptUploader) upload(it *pendingCkpt) {
 			return
 		}
 		if s.send(w.bg, msg) == nil {
+			u.mu.Lock()
+			if u.lastOK == nil || it.ref.Seq > u.lastOK.Seq {
+				u.lastOK = it.ref
+			}
+			u.mu.Unlock()
 			w.log.Info("checkpoint uploaded", "job", j.key.String(), "seq", it.ref.Seq, "step", it.ref.Step,
 				"bytes", it.ref.TotalSize, "seconds", time.Since(start).Seconds())
 			return
 		}
 		dead = s
 	}
+}
+
+// finalCheckpoint is what a stopped attempt reports: the newest checkpoint that is fully uploaded
+// (nil if none) and the highest seq the guest committed (more than the first means an upload is missing).
+func (j *job) finalCheckpoint() (*pb.CheckpointRef, uint64) {
+	seq := j.ck.committedSeq()
+	up := j.ck.up
+	if up == nil {
+		return nil, seq
+	}
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	return up.lastOK, seq
+}
+
+// ---------- stop for migration ----------
+
+// onStopJob raises (or withdraws) STOP_REQUESTED for the attempt: the guest finishes its step,
+// commits a checkpoint and exits 75, which the worker reports as result reason "stopped".
+func (w *worker) onStopJob(s *session, m *pb.StopJob) {
+	j := w.jobFor(m.GetJobId(), m.GetAttempt())
+	ack := func(ok bool, why string) {
+		s.trySend(&pb.WorkerMessage{Msg: &pb.WorkerMessage_StopAck{StopAck: &pb.StopAck{
+			JobId: m.GetJobId(), Attempt: m.GetAttempt(), Accepted: ok, Reason: why, Withdraw: m.GetWithdraw()}}})
+	}
+	if j == nil {
+		w.log.Info("stop for a job we are not running", "job", m.GetJobId(), "attempt", m.GetAttempt())
+		ack(false, "the job is not running on this worker")
+		return
+	}
+	if m.GetWithdraw() {
+		cleared := j.ctl.ClearStop()
+		w.log.Info("stop request withdrawn", "job", j.key.String(), "was_set", cleared)
+		j.recP.Load().Emit("stop_withdrawn", map[string]any{"reason": m.GetReason()})
+		ack(true, "")
+		return
+	}
+	switch {
+	case j.phase() == pb.JobPhase_PHASE_STAGING:
+		ack(false, "the job is still staging")
+	case j.phase() == pb.JobPhase_PHASE_UPLOADING:
+		ack(false, "the guest already ended")
+	case !j.ck.isSupported():
+		ack(false, "the package does not support checkpoints (manifest checkpoint.supported is not set)")
+	default:
+		w.log.Info("stopping job for migration", "job", j.key.String(), "reason", m.GetReason())
+		j.ctl.Resume() // a paused guest is blocked at a host call and would never see the flag
+		j.ctl.RequestStop()
+		j.recP.Load().Emit("stop_requested", map[string]any{"reason": m.GetReason()})
+		ack(true, "")
+	}
+}
+
+// stopForShutdown asks every checkpoint-capable running job to stop (checkpoint and exit 75) instead
+// of cancelling it; it returns the jobs it asked.
+func (w *worker) stopForShutdown(jobs []*job) (asked []*job) {
+	for _, j := range jobs {
+		if j.phase() == pb.JobPhase_PHASE_RUNNING || j.phase() == pb.JobPhase_PHASE_PAUSING || j.phase() == pb.JobPhase_PHASE_PAUSED {
+			if j.ck.isSupported() {
+				j.ctl.Resume()
+				j.ctl.RequestStop()
+				j.recP.Load().Emit("stop_requested", map[string]any{"reason": "worker_shutdown"})
+				asked = append(asked, j)
+			}
+		}
+	}
+	return asked
 }

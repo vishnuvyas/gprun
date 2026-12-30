@@ -170,6 +170,9 @@ func newWorker(cfg Config) (*worker, error) {
 	if cfg.ShutdownGrace <= 0 {
 		cfg.ShutdownGrace = defaultShutdownWait
 	}
+	if cfg.StopUploadWait <= 0 {
+		cfg.StopUploadWait = defaultStopUploadWait
+	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -794,14 +797,37 @@ func (w *worker) shutdown() {
 	if s := w.currentSession(); s != nil {
 		s.send(w.bg, &pb.WorkerMessage{Msg: &pb.WorkerMessage_Goodbye{Goodbye: &pb.Goodbye{Reason: "shutdown"}}})
 	}
-	var deadline time.Time
+	var deadline, cancelAt time.Time
 	if !w.cfg.FinishJobs {
-		for _, j := range running {
-			j.requestCancel("worker_shutdown")
+		// Checkpoint-capable jobs are asked to stop (checkpoint, exit 75): the server re-queues them
+		// with that checkpoint and nothing is lost. They get 3/4 of the grace; whatever is still running
+		// then, and every job that cannot checkpoint, is cancelled as before (reported worker_shutdown).
+		asked := w.stopForShutdown(running)
+		isAsked := map[*job]bool{}
+		for _, j := range asked {
+			isAsked[j] = true
 		}
-		deadline = time.Now().Add(w.cfg.ShutdownGrace)
+		for _, j := range running {
+			if !isAsked[j] {
+				j.requestCancel("worker_shutdown")
+			}
+		}
+		now := time.Now()
+		deadline = now.Add(w.cfg.ShutdownGrace)
+		if len(asked) > 0 {
+			cancelAt = now.Add(w.cfg.ShutdownGrace * 3 / 4)
+		}
 	}
 	for w.numJobs() > 0 {
+		if !cancelAt.IsZero() && time.Now().After(cancelAt) {
+			w.log.Warn("jobs did not stop for the shutdown in time; cancelling them")
+			for _, j := range running {
+				if j.getEnd() == nil {
+					j.requestCancel("worker_shutdown")
+				}
+			}
+			cancelAt = time.Time{}
+		}
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			w.log.Warn("jobs did not stop within the shutdown grace; abandoning them")
 			for _, j := range running {

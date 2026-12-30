@@ -791,7 +791,17 @@ func (w *worker) process(j *job) *pb.JobResult {
 		rec.Close()
 	}
 	wait := ckptUploadWait // the last checkpoint is worth a moment unless the job was torn down
-	if j.workCtx.Err() != nil {
+	stopped := code == ctl.ExitStopped && j.ctl.StopEverRequested() && supported
+	switch {
+	case stopped && j.workCtx.Err() == nil:
+		// Stopped for migration (or the worker's shutdown): the final checkpoint is the job's only
+		// progress, so give its upload a long time. The guest has ended: say so.
+		wait = w.cfg.StopUploadWait
+		if w.isStopping() && w.cfg.ShutdownGrace < wait {
+			wait = w.cfg.ShutdownGrace
+		}
+		w.sendState(j, pb.JobPhase_PHASE_UPLOADING)
+	case j.workCtx.Err() != nil:
 		wait = 2 * time.Second
 	}
 	stopCkpt(wait)
@@ -810,6 +820,13 @@ func (w *worker) process(j *job) *pb.JobResult {
 	}
 	if reason == "ok" {
 		res.ExitCode = 0
+	}
+	if reason == "stopped" {
+		// Not a result: the attempt stopped on request. Its outputs are of no use (the next attempt
+		// resumes from the checkpoint); what the server needs is the final checkpoint.
+		res.OutputsPartial = true
+		res.Checkpoint, res.CheckpointSeq = j.finalCheckpoint()
+		return res
 	}
 
 	// Collect and store the outputs (whatever the outcome).

@@ -1074,6 +1074,10 @@ func TestAuthMatrix(t *testing.T) {
 			_, err := pb.NewJobsClient(e.dial(tok)).Workers(ctx, &pb.WorkersRequest{})
 			return err
 		}},
+		{"jobs", "SetPriority", func(tok string) error {
+			_, err := pb.NewJobsClient(e.dial(tok)).SetPriority(ctx, &pb.SetPriorityRequest{JobId: "x"})
+			return err
+		}},
 		{"jobs", "Watch", func(tok string) error {
 			st, err := pb.NewJobsClient(e.dial(tok)).Watch(ctx, &pb.WatchRequest{JobId: "x"})
 			if err != nil {

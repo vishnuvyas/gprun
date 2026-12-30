@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -64,6 +65,7 @@ type job struct {
 	slots       *pb.SlotAssignment // what the job holds on its worker, as the worker reported it
 	cooldown    map[string]time.Time
 	roots       *shareRoots // lazily computed (see sharesFor)
+	heldNote    string      // set by the scheduler: why a job that would fit is waiting (slots held for an earlier job)
 	priority    int32       // queue priority (higher first); starts as spec.priority, changed by SetPriority
 	events      uint64      // number of events stored for the job (== seq of the last one)
 	notify      chan struct{}
@@ -77,7 +79,11 @@ func isActive(st pb.JobStatus) bool {
 	return st >= pb.JobStatus_OFFERED && st <= pb.JobStatus_UPLOADING
 }
 
+// jobLess is the queue order: higher priority first, then FIFO by submit time, then id.
 func jobLess(a, b *job) bool {
+	if a.priority != b.priority {
+		return a.priority > b.priority
+	}
 	if a.created.Equal(b.created) {
 		return a.id < b.id
 	}
@@ -501,6 +507,9 @@ func (j *jobsSvc) List(ctx context.Context, req *pb.ListRequest) (*pb.ListRespon
 func (j *jobsSvc) Cancel(ctx context.Context, req *pb.JobRef) (*pb.CancelResponse, error) {
 	return j.s.cancel(req)
 }
+func (j *jobsSvc) SetPriority(ctx context.Context, req *pb.SetPriorityRequest) (*pb.SetPriorityResponse, error) {
+	return j.s.setPriority(req)
+}
 func (j *jobsSvc) Workers(ctx context.Context, req *pb.WorkersRequest) (*pb.WorkersResponse, error) {
 	return j.s.workersInfo(), nil
 }
@@ -623,6 +632,100 @@ func (s *Server) cancel(req *pb.JobRef) (*pb.CancelResponse, error) {
 		s.log.Info("cancel requested", "job", j.id, "status", j.status.String())
 	}
 	return &pb.CancelResponse{Status: j.status}, nil
+}
+
+// priorityEvent is the {"type":"priority_changed"} event of a job's log (`gpurun jobs get` shows the
+// history from these).
+type priorityEvent struct {
+	Type   string `json:"type"`
+	Old    int32  `json:"old"`
+	New    int32  `json:"new"`
+	Status string `json:"status"`
+	Time   string `json:"time"`
+}
+
+func clampPriority(v int64) int32 {
+	return int32(max(math.MinInt32, min(math.MaxInt32, v)))
+}
+
+// setPriority implements Jobs.SetPriority. A queued job is re-ordered at once; for a job that
+// already left the queue only the stored priority changes (it is used if the job is re-queued).
+func (s *Server) setPriority(req *pb.SetPriorityRequest) (*pb.SetPriorityResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j := s.jobs[req.GetJobId()]
+	if j == nil {
+		return nil, status.Errorf(codes.NotFound, "job %q not found", req.GetJobId())
+	}
+	if isTerminal(j.status) {
+		return nil, status.Errorf(codes.FailedPrecondition, "job %s already finished (%s): its priority can no longer change", j.id, j.status)
+	}
+	old := j.priority
+	var next int32
+	switch req.GetMode() {
+	case pb.PriorityMode_PRIORITY_SET:
+		next = req.GetValue()
+	case pb.PriorityMode_PRIORITY_ADD:
+		next = clampPriority(int64(old) + int64(req.GetValue()))
+	case pb.PriorityMode_PRIORITY_TOP, pb.PriorityMode_PRIORITY_BOTTOM:
+		// relative to the other queued jobs, so a job that is already first (or last) stays put
+		var hi, lo int32
+		n := 0
+		for _, q := range s.queue {
+			if q == j {
+				continue
+			}
+			if n == 0 || q.priority > hi {
+				hi = q.priority
+			}
+			if n == 0 || q.priority < lo {
+				lo = q.priority
+			}
+			n++
+		}
+		next = old
+		if n > 0 {
+			if req.GetMode() == pb.PriorityMode_PRIORITY_TOP && old <= hi {
+				next = clampPriority(int64(hi) + 1)
+			}
+			if req.GetMode() == pb.PriorityMode_PRIORITY_BOTTOM && old >= lo {
+				next = clampPriority(int64(lo) - 1)
+			}
+		}
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "unknown priority mode %d", req.GetMode())
+	}
+	if next != old {
+		queued := j.status == pb.JobStatus_QUEUED
+		if queued {
+			s.removeQueue(j) // before the key changes: the queue is searched by it
+		}
+		j.priority = next
+		if queued {
+			s.insertQueue(j)
+		}
+		ev := priorityEvent{Type: "priority_changed", Old: old, New: next, Status: j.status.String(), Time: s.now().UTC().Format(time.RFC3339Nano)}
+		js, _ := json.Marshal(ev)
+		attempt := uint32(0)
+		if j.offered {
+			attempt = j.attempt
+		}
+		s.appendEventLocked(j, attempt, js)
+		if err := s.persistLocked(j); err != nil {
+			// not durable: undo, so memory never gets ahead of the database
+			if queued {
+				s.removeQueue(j)
+			}
+			j.priority = old
+			if queued {
+				s.insertQueue(j)
+			}
+			return nil, status.Errorf(codes.Internal, "store job: %v", err)
+		}
+		s.log.Info("priority changed", "job", j.id, "old", old, "new", next, "status", j.status.String())
+		s.wake()
+	}
+	return &pb.SetPriorityResponse{OldPriority: old, NewPriority: next, Status: j.status, QueuePosition: s.qposLocked(j)}, nil
 }
 
 func (s *Server) workersInfo() *pb.WorkersResponse {

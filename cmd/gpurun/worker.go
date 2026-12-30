@@ -50,6 +50,8 @@ const clientUsage = `usage: gpurun client --server HOST:PORT [flags]
   --lazy-fill               while a job holds a lazy input, also fetch its remaining blocks in the background
                             (low priority); once complete it is verified and joins the normal blob cache
   --lazy-stall-timeout D    abort (and retry) a range stream that delivers no data for this long (default 2m)
+  --progress-interval D     how often a running job's live ETA (from the guest's heartbeat progress) is reported to
+                            the server (default 15s; it is also sent when the run starts and on pause/resume)
   --tls-ca F                trust this CA instead of the system roots
   --tls-server-name N       TLS server name to verify
   --insecure                plaintext connection (no TLS)
@@ -94,6 +96,7 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 	lazyFill := fl.Bool("lazy-fill", false, "")
 	lazyStall := secondsFlag{secs: 120}
 	fl.Var(&lazyStall, "lazy-stall-timeout", "")
+	progressEvery := fl.Duration("progress-interval", 15*time.Second, "")
 	finish := fl.Bool("finish-jobs", false, "")
 	noGPU := fl.Bool("no-gpu", false, "")
 	allowSleep := fl.Bool("allow-sleep", false, "")
@@ -149,6 +152,9 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 		if lazyStall.secs == 0 {
 			return usagef("--lazy-stall-timeout must be positive")
 		}
+		if *progressEvery < time.Second {
+			return usagef("--progress-interval must be at least 1s")
+		}
 		var serr error
 		if shareMap, serr = parseShares(shareFlags); serr != nil {
 			return usagef("%v", serr)
@@ -170,7 +176,7 @@ func parseClient(args []string, stderr io.Writer) (*clientOpts, int) {
 				CacheBytes: int64(cache.n), FinishJobs: *finish, NoGPU: *noGPU,
 				NoLazy: *noLazy, LazyMinSize: int64(lazyMin.n), LazyBlockSize: int64(lazyBlock.n), LazyParallel: *lazyPar,
 				LazyReadAhead: lazyRAValue(lazyRA.n), LazyFill: *lazyFill, LazyStallTimeout: time.Duration(lazyStall.secs) * time.Second,
-				GPUs: gpuProvider, Version: version, Logger: logger,
+				GPUs: gpuProvider, Version: version, Logger: logger, ProgressInterval: *progressEvery,
 			}
 			if cfg.TLS, err = cf.tlsConfig(); err == nil && tok == "" {
 				logger.Warn("no worker token configured (--token-file or $GPURUN_TOKEN); only a --insecure-no-auth server will accept this worker")

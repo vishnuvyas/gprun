@@ -125,7 +125,7 @@ gpurun db-check (--data-dir DIR | --db FILE) [--quick] [--backup-to FILE]       
 gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--work-dir DIR]
                [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
                [--label k=v]... [--cache-size 20GiB] [--tls-ca F] [--insecure] [--allow-sleep]
-               [--finish-jobs] [--no-gpu] [--share NAME=/local/path]...     # --max-jobs N: deprecated alias of --cpu-slots
+               [--finish-jobs] [--no-gpu] [--share NAME=/local/path]... [--progress-interval D]    # --max-jobs N: deprecated alias of --cpu-slots
 gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...]
                [--input GUESTPATH=LOCALFILE]... [--input-dir DIR] [--param k=v]... [--name N] [--label k=v]...
                [--input-shared ROOT:REL[=GUESTPATH]]... [--share ROOT=/local]... [--verify P] [--input-shared-fallback]
@@ -932,7 +932,7 @@ by more than 2x when classes differ 4x. The tests fail outside tolerance bands, 
 ### 15.4 Live ETA (worker)
 
 The worker feeds every guest `heartbeat(step, total)` into `eta.Live` (`runner.Config.OnProgress`; the event log still coalesces
-heartbeats to one per 10 s, this does not) and reports a `JobProgress` to the server every `--progress-interval` (15 s; the
+heartbeats to one per 10 s, this does not) and reports a `JobProgress` to the server every `gpurun client --progress-interval` (default 15 s;
 `client.Config.ProgressInterval`), once when the run starts and at once when the job is paused or resumed. A report has
 `elapsed_active_s`, `fraction` (when the guest reports a total), `remaining_p50_s/p80_s`, `basis`, step/total, `paused_s` and the
 predictions made at 25/50/75 %.

@@ -51,6 +51,14 @@ func (p *eventPrinter) print(ev *pb.JobEvent) error {
 			}
 		}
 		fmt.Fprintln(p.stderr, out)
+	case "eta_revised":
+		rem, _ := m["remaining_p50_s"].(float64)
+		basis, _ := m["basis"].(string)
+		line := fmt.Sprintf("[eta] %s left (basis %s", approxDur(rem), basis)
+		if f, ok := m["fraction"].(float64); ok && f > 0 {
+			line += fmt.Sprintf(", %.0f%% done", 100*f)
+		}
+		fmt.Fprintln(p.stderr, line+")")
 	default:
 		fmt.Fprintln(p.stderr, summarizeEvent(typ, m))
 	}
@@ -156,6 +164,9 @@ func jobSummary(info *pb.JobInfo, outDir string) string {
 		if f, ok := tsTime(info.GetFinished()); ok {
 			fmt.Fprintf(&b, " elapsed=%s", humanDuration(f.Sub(s)))
 		}
+	}
+	if e := info.GetEta(); info.GetStatus() == pb.JobStatus_SUCCEEDED && e.GetActualActiveS() > 0 && e.GetPrior().GetKnown() {
+		fmt.Fprintf(&b, " active=%s (estimated %s, p80 %s)", approxDur(e.GetActualActiveS()), approxDur(e.GetPrior().GetP50Seconds()), approxDur(e.GetPrior().GetP80Seconds()))
 	}
 	if n := len(info.GetOutputs()); n > 0 {
 		var total uint64

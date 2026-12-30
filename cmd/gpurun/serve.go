@@ -30,6 +30,11 @@ const serveUsage = `usage: gpurun serve --data-dir DIR [flags]
   --reconnect-grace DUR     how long a lost worker's running job waits for it (default 15m)
   --max-attempts N          default attempts per job after worker loss (default 3)
   --max-output SIZE         default output limit per job (default 4GiB)
+  --history-keep N          finished runs kept per package for runtime estimates (default 200; sqlite store only,
+                            --store files has no run history and estimates fall back to hints and heuristics)
+  --sjf-tiebreak            among queued jobs of EQUAL priority offer the one with the shorter estimated runtime
+                            first (unknown estimates stay FIFO behind known ones; a job that waited over 1h is not
+                            overtaken any more). Default off: strict FIFO within a priority
   --log-level L             debug|info|warn|error (default info)
 `
 
@@ -71,6 +76,8 @@ func parseServe(args []string, stderr io.Writer) (*serveOpts, int) {
 	storeKind := fl.String("store", server.StoreSQLite, "")
 	dbPath := fl.String("db-path", "", "")
 	dbSync := fl.String("db-sync", "full", "")
+	histKeep := fl.Int("history-keep", 200, "")
+	sjf := fl.Bool("sjf-tiebreak", false, "")
 	if ok, code := parseFlags(fl, args); !ok {
 		return nil, code
 	}
@@ -91,6 +98,11 @@ func parseServe(args []string, stderr io.Writer) (*serveOpts, int) {
 	default:
 		return nil, fail(stderr, wrapCmd("serve", usagef("--db-sync must be full or normal, got %q", *dbSync)))
 	}
+	if *histKeep < 1 {
+		return nil, fail(stderr, wrapCmd("serve", usagef("--history-keep must be at least 1")))
+	}
+	opts.cfg.HistoryKeep = *histKeep
+	opts.cfg.SJFTiebreak = *sjf
 	opts.cfg.Store = *storeKind
 	opts.cfg.DBPath = *dbPath
 	opts.cfg.DBSynchronous = strings.ToUpper(*dbSync)

@@ -177,6 +177,17 @@ func (c *Client) SetPriority(ctx context.Context, jobID string, mode pb.Priority
 	return c.jobs.SetPriority(ctx, &pb.SetPriorityRequest{JobId: jobID, Mode: mode, Value: value})
 }
 
+// EtaReport asks the server how its runtime estimates compared with what the finished runs took
+// (pkg "" = every package).
+func (c *Client) EtaReport(ctx context.Context, pkg string) (*pb.EtaReportResponse, error) {
+	var out *pb.EtaReportResponse
+	err := retry(ctx, func() (err error) {
+		out, err = c.jobs.EtaReport(ctx, &pb.EtaReportRequest{Package: pkg})
+		return err
+	})
+	return out, err
+}
+
 // Workers lists registered workers.
 func (c *Client) Workers(ctx context.Context) ([]*pb.WorkerInfo, error) {
 	var out *pb.WorkersResponse

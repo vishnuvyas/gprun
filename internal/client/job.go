@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"gpurun/internal/blobs"
+	"gpurun/internal/ckpt"
+	"gpurun/internal/ctl"
 	"gpurun/internal/events"
 	"gpurun/internal/gpu"
 	"gpurun/internal/node"
@@ -75,6 +77,13 @@ type job struct {
 	end         *runEnd
 	forceExited bool
 	lazy        *lazyJob // nil until the inputs are planned
+
+	// Pause/resume/checkpoint (DIST.md section 12).
+	ctl          *ctl.Control
+	ck           *ckptState
+	resume       *pb.CheckpointRef // the checkpoint this attempt starts from, nil on a fresh start
+	recP         atomic.Pointer[events.Recorder]
+	ckptLimitHit atomic.Bool
 }
 
 func (j *job) phase() pb.JobPhase { return pb.JobPhase(j.ph.Load()) }
@@ -212,6 +221,20 @@ func (w *worker) accept(o *pb.JobOffer) (j *job, existing bool, reason string, b
 	if reason != "" {
 		return nil, false, reason, false
 	}
+	if r := o.GetResumeFrom(); r != nil {
+		if err := ckpt.ValidateRef(r); err != nil {
+			return nil, false, "invalid resume_from checkpoint: " + err.Error(), false
+		}
+		need := uint64(0)
+		for _, f := range r.Files {
+			if !w.store.Has(f.Blob.Digest) {
+				need += f.Blob.Size
+			}
+		}
+		if free := node.Available(w.workDir).GetDiskFreeBytes(); need > 0 && free > 0 && need > free {
+			return nil, false, fmt.Sprintf("insufficient disk for the checkpoint: %d bytes needed, %d free", need, free), false
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if old, ok := w.jobs[key]; ok {
@@ -239,6 +262,19 @@ func (w *worker) accept(o *pb.JobOffer) (j *job, existing bool, reason string, b
 		alloc: alloc,
 	}
 	j.ph.Store(int32(pb.JobPhase_PHASE_STAGING))
+	j.ctl, j.ck = ctl.New(), newCkptState()
+	// Whatever changes the pause state (a PauseJob/ResumeJob message, the guest reaching a pause
+	// point, an abandoned pause) is reported to the server from the Control's current state.
+	j.ctl.Subscribe(func(e ctl.Event) {
+		switch e.Kind {
+		case ctl.EvPauseRequested, ctl.EvPaused, ctl.EvResumed, ctl.EvPauseCanceled:
+			w.reportPause(j)
+		}
+	})
+	if r := o.GetResumeFrom(); r != nil {
+		j.resume = r
+		j.digests = append(append([]string(nil), j.digests...), ckpt.AllDigests(r)...)
+	}
 	w.jobs[key] = j
 	return j, false, "", false
 }
@@ -565,9 +601,16 @@ func (w *worker) process(j *job) *pb.JobResult {
 	if err != nil {
 		return w.failure(j, "host_error", err, true)
 	}
-	if j.device() == nil {
+	supported := p.Manifest.Checkpoint.Supported
+	j.ck.mu.Lock()
+	j.ck.supported = supported
+	j.ck.mu.Unlock()
+	if j.resume != nil && !supported {
+		return w.failure(j, "host_error", errors.New("the job resumes from a checkpoint but the package does not declare checkpoint support"), true)
+	}
+	if j.device() == nil && !supported {
 		// Without a GPU slot the guest has no gpu module and would only trap at instantiation:
-		// say what is wrong instead.
+		// say what is wrong instead. (A checkpoint-capable package gets the module without a device.)
 		if uses, _ := pkg.ImportsModule(p.Wasm, "gpu"); uses {
 			return w.failure(j, "host_error", errors.New("the guest imports the gpu module but the job holds no GPU slot: submit it with requirements.gpu (gpurun submit --require-gpu)"), true)
 		}
@@ -585,6 +628,9 @@ func (w *worker) process(j *job) *pb.JobResult {
 	if v := lim.GetHeartbeatTimeoutSeconds(); v > 0 {
 		m.Limits.HeartbeatTimeoutSeconds = int(v)
 	}
+	if v := lim.GetMaxCheckpointBytes(); v > 0 {
+		m.Limits.MaxCheckpointBytes = int64(v)
+	}
 	p2 := *p
 	p2.Manifest = &m
 	maxOut := lim.GetMaxOutputBytes()
@@ -592,20 +638,38 @@ func (w *worker) process(j *job) *pb.JobResult {
 		maxOut = DefaultMaxOutputBytes
 	}
 
+	jobDoc := vfs.JobDoc{
+		JobID: j.key.id, Name: spec.Name, Attempt: int(j.key.attempt), Args: spec.Args,
+		Params: spec.Params, Labels: spec.Labels, Submitter: spec.Submitter,
+		Limits: vfs.Limits{
+			TimeoutSeconds: uint32(m.Limits.TimeoutSeconds), HeartbeatTimeoutSeconds: uint32(m.Limits.HeartbeatTimeoutSeconds),
+			MaxOutputBytes: maxOut,
+		},
+	}
+	var ckptFiles []vfs.CkptFile
+	minInterval := time.Duration(m.Checkpoint.MinIntervalSeconds) * time.Second
+	if supported {
+		jobDoc.Checkpoint = &vfs.CheckpointDoc{MaxBytes: uint64(m.Limits.MaxCheckpointBytes),
+			MinIntervalSeconds: uint32(m.Checkpoint.MinIntervalSeconds), EverySeconds: spec.GetCheckpoint().GetEverySeconds()}
+	}
+	if r := j.resume; r != nil {
+		jobDoc.Resume = &vfs.ResumeDoc{CheckpointID: r.CheckpointId, Seq: r.Seq, Step: r.Step}
+		if len(r.Meta) > 0 {
+			jobDoc.Resume.Meta = r.Meta
+		}
+		for _, f := range r.Files {
+			ckptFiles = append(ckptFiles, vfs.CkptFile{Path: f.Path, Digest: f.Blob.Digest})
+		}
+	}
 	w.stageMu.RLock()
 	layout, err := vfs.Prepare(vfs.Spec{
-		Dir: j.dir,
-		Job: vfs.JobDoc{
-			JobID: j.key.id, Name: spec.Name, Attempt: int(j.key.attempt), Args: spec.Args,
-			Params: spec.Params, Labels: spec.Labels, Submitter: spec.Submitter,
-			Limits: vfs.Limits{
-				TimeoutSeconds: uint32(m.Limits.TimeoutSeconds), HeartbeatTimeoutSeconds: uint32(m.Limits.HeartbeatTimeoutSeconds),
-				MaxOutputBytes: maxOut,
-			},
-		},
-		Node:   w.nodeDoc(j),
-		Inputs: vfsInputs(plans),
-		Store:  w.store,
+		Dir:       j.dir,
+		Job:       jobDoc,
+		Node:      w.nodeDoc(j),
+		Inputs:    vfsInputs(plans),
+		Store:     w.store,
+		CkptFiles: ckptFiles,
+		CkptStore: w.store,
 	})
 	w.stageMu.RUnlock()
 	if err != nil {
@@ -639,9 +703,19 @@ func (w *worker) process(j *job) *pb.JobResult {
 			j.q.push(line)
 		})
 		w.emitInputSources(j, rec, plans)
+		j.recP.Store(rec)
+		if r := j.resume; r != nil {
+			rec.Emit("resume_from", map[string]any{"checkpoint_id": r.CheckpointId, "seq": r.Seq, "step": r.Step,
+				"from_attempt": r.Attempt, "bytes": r.TotalSize, "files": len(r.Files)})
+		}
+	}
+	stopCkpt := func(time.Duration) {}
+	if supported {
+		stopCkpt = w.ckptSetup(j, layout.CkptDir(), uint64(m.Limits.MaxCheckpointBytes), rec, minInterval)
 	}
 
 	w.sendState(j, pb.JobPhase_PHASE_RUNNING)
+	w.reportPause(j) // a pause requested while the job was staging takes effect at the first host call
 	runCtx, runCancel := context.WithCancel(j.workCtx)
 	var wd sync.WaitGroup
 	if len(lz.inputs) > 0 {
@@ -660,6 +734,29 @@ func (w *worker) process(j *job) *pb.JobResult {
 			go func() { defer wd.Done(); lz.statsLoop(runCtx, rec) }()
 		}
 	}
+	if supported && m.Limits.MaxCheckpointBytes > 0 {
+		// /ckpt may hold a new checkpoint next to the previous one while it is being written, so the
+		// hard stop is twice the commit-time limit.
+		wd.Add(1)
+		go func() {
+			defer wd.Done()
+			hard := uint64(m.Limits.MaxCheckpointBytes) * 2
+			t := time.NewTicker(w.cfg.OutputPollInterval)
+			defer t.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-t.C:
+					if ckpt.DirSize(layout.CkptDir()) > hard {
+						j.ckptLimitHit.Store(true)
+						runCancel()
+						return
+					}
+				}
+			}
+		}()
+	}
 	wd.Add(1)
 	go func() {
 		defer wd.Done()
@@ -672,6 +769,7 @@ func (w *worker) process(j *job) *pb.JobResult {
 	start := time.Now()
 	code, runErr := runner.Run(runCtx, &p2, j.device(), runner.Config{
 		Rec:              rec,
+		Control:          j.ctl,
 		Slots:            j.slotsRecord(),
 		CompilationCache: w.wasmCache,
 		FS:               layout.FS,
@@ -692,6 +790,11 @@ func (w *worker) process(j *job) *pb.JobResult {
 		rec.SetSink(nil)
 		rec.Close()
 	}
+	wait := ckptUploadWait // the last checkpoint is worth a moment unless the job was torn down
+	if j.workCtx.Err() != nil {
+		wait = 2 * time.Second
+	}
+	stopCkpt(wait)
 
 	reason, errStr := w.decideReason(j, code, runErr)
 	if f := lz.failure(); f != nil && j.cancelReason() == "" {
@@ -793,6 +896,13 @@ func (w *worker) decideReason(j *job, code int, runErr error) (reason, errStr st
 		reason = "canceled"
 		if j.cancelReason() == "worker_shutdown" {
 			reason = "worker_shutdown"
+		}
+	}
+	if j.ckptLimitHit.Load() && (reason == "canceled" || reason == "ok") {
+		reason = "output_limit"
+		errStr = "the checkpoint directory /ckpt grew beyond twice max_checkpoint_bytes"
+		if code == 0 {
+			code = 1
 		}
 	}
 	if j.limitHit.Load() && (reason == "canceled" || reason == "ok") {

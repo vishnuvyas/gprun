@@ -175,8 +175,8 @@ func TestCancelWhilePausedEndsTheGuest(t *testing.T) {
 func TestCPUGuestCannotBePausedPromptly(t *testing.T) {
 	c := ctl.New()
 	ctx, cancel := context.WithCancel(context.Background())
-	_, done := startPausable(t, ctx, c, "", "spin")
-	time.Sleep(100 * time.Millisecond)
+	out, done := startPausable(t, ctx, c, "", "spin")
+	waitFor(t, "guest start", func() bool { return strings.Contains(out.String(), "spinning") })
 	c.Pause()
 	if c.WaitState(ctx, ctl.Paused, 300*time.Millisecond) {
 		t.Fatal("a guest that never calls the host cannot reach a pause point")

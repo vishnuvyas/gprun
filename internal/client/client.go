@@ -736,6 +736,12 @@ func (w *worker) dispatch(s *session, m *pb.ServerMessage) {
 		w.onCancel(x.Cancel)
 	case *pb.ServerMessage_ResultAck:
 		w.onResultAck(x.ResultAck)
+	case *pb.ServerMessage_PauseJob:
+		w.onPause(x.PauseJob)
+	case *pb.ServerMessage_ResumeJob:
+		w.onResume(x.ResumeJob)
+	case *pb.ServerMessage_CheckpointRequest:
+		w.onCheckpointRequest(s, x.CheckpointRequest)
 	case *pb.ServerMessage_Drain:
 		w.log.Info("server requested drain", "reason", x.Drain.GetReason())
 		w.mu.Lock()
@@ -851,6 +857,9 @@ func (w *worker) gc() {
 	w.mu.Lock()
 	for _, j := range w.jobs {
 		for _, d := range j.digests {
+			protect[d] = true
+		}
+		for _, d := range j.protected() { // checkpoints this job took: kept while it runs
 			protect[d] = true
 		}
 	}

@@ -318,7 +318,15 @@ func (s *Server) loadJobs() error {
 		j := &job{id: info.JobId, spec: info.Spec, status: info.Status, workerID: rec.WorkerID, workerName: info.WorkerName,
 			attempt: rec.Attempt, offered: rec.Offered, lost: rec.Lost, maxAttempts: rec.MaxAttempts,
 			exitCode: info.ExitCode, reason: info.Reason, errMsg: info.Error, outputs: info.Outputs,
-			cancelReq: rec.CancelReq, slots: info.Slots, log: lg, notify: make(chan struct{}), dir: dir}
+			cancelReq: rec.CancelReq, slots: info.Slots, ckpts: info.Checkpoints, log: lg, notify: make(chan struct{}), dir: dir}
+		if j.status == pb.JobStatus_PAUSING || j.status == pb.JobStatus_PAUSED {
+			// Pause is not a lifecycle status (pause.go): the job is RUNNING and a pause is wanted.
+			j.pause = pauseState{wanted: true, workerPhase: pb.JobPhase_PHASE_PAUSING}
+			if j.status == pb.JobStatus_PAUSED {
+				j.pause.workerPhase = pb.JobPhase_PHASE_PAUSED
+			}
+			j.status = pb.JobStatus_RUNNING
+		}
 		if info.Created != nil {
 			j.created = info.Created.AsTime()
 		}
@@ -497,16 +505,7 @@ func (s *Server) retain() {
 		}
 		s.order = kept
 	}
-	ref := map[string]bool{}
-	for _, j := range s.jobs {
-		ref[j.spec.GetPackage().GetDigest()] = true
-		for _, in := range j.spec.Inputs {
-			ref[in.Blob.GetDigest()] = true
-		}
-		for _, o := range j.outputs {
-			ref[o.Blob.GetDigest()] = true
-		}
-	}
+	ref := s.referencedLocked()
 	s.mu.Unlock()
 
 	var stale []string

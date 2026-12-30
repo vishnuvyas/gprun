@@ -274,7 +274,7 @@ func (s *Server) scheduleLocked() {
 			continue
 		}
 		if !s.send(best.sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Offer{Offer: &pb.JobOffer{
-			JobId: j.id, Attempt: j.attempt, Spec: j.spec}}}) {
+			JobId: j.id, Attempt: j.attempt, Spec: j.spec, ResumeFrom: j.latestCkpt()}}}) {
 			drop(best)
 			continue
 		}

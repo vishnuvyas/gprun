@@ -175,6 +175,9 @@ func (s *Server) handleMsg(sess *session, m *pb.WorkerMessage) error {
 	if r := m.GetResult(); r != nil {
 		return s.onResult(sess, r)
 	}
+	if c := m.GetCheckpointCommitted(); c != nil {
+		return s.onCheckpointCommitted(sess, c)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	w := sess.w
@@ -205,7 +208,18 @@ func (s *Server) handleMsg(sess *session, m *pb.WorkerMessage) error {
 			j.slots = proto.Clone(st.Slots).(*pb.SlotAssignment)
 			s.persistLocked(j)
 		}
-		s.advanceLocked(j, st.GetPhase(), "")
+		switch st.GetPhase() {
+		case pb.JobPhase_PHASE_PAUSING, pb.JobPhase_PHASE_PAUSED:
+			s.advanceLocked(j, pb.JobPhase_PHASE_RUNNING, "") // a paused job is a running one
+			s.pauseReportLocked(j, st.GetPhase(), st.GetNote())
+		case pb.JobPhase_PHASE_RUNNING:
+			s.advanceLocked(j, st.GetPhase(), "")
+			if j.pause.workerPhase != pb.JobPhase_PHASE_RUNNING {
+				s.pauseReportLocked(j, st.GetPhase(), st.GetNote())
+			}
+		default:
+			s.advanceLocked(j, st.GetPhase(), "")
+		}
 	case *pb.WorkerMessage_Event:
 		ev := x.Event
 		j := s.ownedLocked(w, ev.GetJobId(), ev.GetAttempt())
@@ -378,7 +392,16 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 		if wasOrphan {
 			s.emitStateLocked(j, "worker reattached", nil)
 		}
-		s.advanceLocked(j, rj.Phase, "worker reattached")
+		reported := rj.Phase
+		switch reported {
+		case pb.JobPhase_PHASE_PAUSING, pb.JobPhase_PHASE_PAUSED:
+			s.advanceLocked(j, pb.JobPhase_PHASE_RUNNING, "worker reattached")
+		default:
+			s.advanceLocked(j, rj.Phase, "worker reattached")
+		}
+		if j.status == pb.JobStatus_RUNNING {
+			s.reconcilePauseLocked(j, pause2(reported))
+		}
 		if j.cancelReq {
 			s.send(sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Cancel{Cancel: &pb.Cancel{
 				JobId: j.id, Attempt: j.attempt, Reason: "canceled by request"}}})
@@ -571,6 +594,17 @@ func (s *Server) onResult(sess *session, r *pb.JobResult) error {
 		e.ExitCode = &exit
 		e.EventsDropped = r.EventsDropped
 	})
+	if st == pb.JobStatus_SUCCEEDED {
+		s.dropCkptsLocked(j) // nothing can resume from them any more
+	}
 	ack(true, nil)
 	return nil
+}
+
+// pause2 maps a worker phase to the pause phase space {RUNNING, PAUSING, PAUSED}.
+func pause2(p pb.JobPhase) pb.JobPhase {
+	if p == pb.JobPhase_PHASE_PAUSING || p == pb.JobPhase_PHASE_PAUSED {
+		return p
+	}
+	return pb.JobPhase_PHASE_RUNNING
 }

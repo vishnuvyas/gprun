@@ -62,7 +62,9 @@ type job struct {
 	cancelReq   bool
 	orphaned    bool
 	orphanUntil time.Time
-	slots       *pb.SlotAssignment // what the job holds on its worker, as the worker reported it
+	slots       *pb.SlotAssignment  // what the job holds on its worker, as the worker reported it
+	pause       pauseState          // pause/resume (pause.go)
+	ckpts       []*pb.CheckpointRef // committed checkpoints, oldest first (at most `keep`)
 	cooldown    map[string]time.Time
 	roots       *shareRoots // lazily computed (see sharesFor)
 	log         *eventLog
@@ -131,8 +133,9 @@ func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
 	info := &pb.JobInfo{
 		JobId:         j.id,
 		Spec:          j.spec,
-		Status:        j.status,
+		Status:        effStatus(j),
 		WorkerName:    j.workerName,
+		Checkpoints:   j.ckpts,
 		Created:       timestamppb.New(j.created),
 		ExitCode:      j.exitCode,
 		Reason:        j.reason,
@@ -240,7 +243,7 @@ func (s *Server) appendEventLocked(j *job, attempt uint32, js []byte) {
 }
 
 func (s *Server) emitStateLocked(j *job, reason string, extra func(*stateEvent)) {
-	ev := stateEvent{Type: "job_state", Status: j.status.String(), Worker: j.workerName, Attempt: j.attempt,
+	ev := stateEvent{Type: "job_state", Status: effStatus(j).String(), Worker: j.workerName, Attempt: j.attempt,
 		Reason: reason, Time: s.now().UTC().Format(time.RFC3339Nano)}
 	if !j.offered {
 		ev.Attempt = 0
@@ -264,6 +267,7 @@ func (s *Server) setStatusLocked(j *job, st pb.JobStatus, reason string, extra f
 	}
 	if isTerminal(st) {
 		j.finished = s.now()
+		j.pause.reset()
 		j.orphaned = false
 		delete(s.orphans, j)
 	}
@@ -287,6 +291,7 @@ func (s *Server) requeueLocked(j *job, reason string, bump bool) {
 	j.started = time.Time{}
 	j.slots = nil
 	j.orphaned = false
+	j.pause.reset() // the next attempt starts running; a pause does not follow a job to another worker
 	delete(s.orphans, j)
 	if bump {
 		j.attempt++
@@ -450,6 +455,14 @@ func (s *Server) validateSpec(spec *pb.JobSpec) error {
 	if err := checkPaths("inputs", paths); err != nil {
 		return err
 	}
+	if c := spec.Checkpoint; c != nil {
+		if c.Keep > 100 {
+			return fmt.Errorf("checkpoint.keep %d is more than the limit of 100", c.Keep)
+		}
+		if c.EverySeconds > 0 && !c.Supported {
+			return fmt.Errorf("checkpoint.every_seconds needs a package that declares checkpoint support")
+		}
+	}
 	if r := spec.Requirements; r != nil {
 		if len(r.Worker) > maxFieldLen {
 			return fmt.Errorf("requirements.worker too long")
@@ -543,6 +556,18 @@ func (j *jobsSvc) Cancel(ctx context.Context, req *pb.JobRef) (*pb.CancelRespons
 func (j *jobsSvc) Workers(ctx context.Context, req *pb.WorkersRequest) (*pb.WorkersResponse, error) {
 	return j.s.workersInfo(), nil
 }
+func (j *jobsSvc) Pause(ctx context.Context, req *pb.PauseRequest) (*pb.PauseResponse, error) {
+	return j.s.pause(req)
+}
+func (j *jobsSvc) Resume(ctx context.Context, req *pb.JobRef) (*pb.PauseResponse, error) {
+	return j.s.resume(req)
+}
+func (j *jobsSvc) Checkpoint(ctx context.Context, req *pb.CheckpointJobRequest) (*pb.CheckpointJobResponse, error) {
+	return j.s.checkpointJob(ctx, req)
+}
+func (j *jobsSvc) Checkpoints(ctx context.Context, req *pb.JobRef) (*pb.CheckpointsResponse, error) {
+	return j.s.listCheckpoints(req)
+}
 func (j *jobsSvc) Watch(req *pb.WatchRequest, stream pb.Jobs_WatchServer) error {
 	return j.s.watch(req, stream)
 }
@@ -628,7 +653,7 @@ func (s *Server) list(req *pb.ListRequest) (*pb.ListResponse, error) {
 	resp := &pb.ListResponse{}
 	for i := len(s.order) - 1; i >= 0 && len(resp.Jobs) < limit; i-- {
 		j := s.order[i]
-		if len(want) > 0 && !want[j.status] {
+		if len(want) > 0 && !want[effStatus(j)] {
 			continue
 		}
 		if p := req.GetNamePrefix(); p != "" && !strings.HasPrefix(j.spec.Name, p) {
@@ -684,10 +709,14 @@ func (s *Server) workersInfo() *pb.WorkersResponse {
 		v := w.slotView()
 		wi.CpuSlotsTotal, wi.CpuSlotsFree = uint32(v.totalCPU), uint32(v.freeCPU)
 		wi.GpuSlotsTotal, wi.GpuSlotsFree = uint32(v.totalGPU), uint32(v.freeGPU)
-		for id := range w.running {
+		for id, j := range w.running {
 			wi.RunningJobIds = append(wi.RunningJobIds, id)
+			if st := effStatus(j); st == pb.JobStatus_PAUSING || st == pb.JobStatus_PAUSED {
+				wi.PausedJobIds = append(wi.PausedJobIds, id)
+			}
 		}
 		sort.Strings(wi.RunningJobIds)
+		sort.Strings(wi.PausedJobIds)
 		resp.Workers = append(resp.Workers, wi)
 	}
 	sort.Slice(resp.Workers, func(a, b int) bool {

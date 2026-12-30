@@ -168,8 +168,12 @@ func TestPauseExcludesWatchdogClock(t *testing.T) {
 func TestPausingGuestStillWatchdogged(t *testing.T) {
 	p := pausablePkg(t, `{"name":"pz","entry":"main.wasm"}`)
 	r := startPausable(t, p, gpu.NewFake(), Config{HeartbeatTimeout: 300 * time.Millisecond}, context.Background(), "spin")
-	time.Sleep(50 * time.Millisecond)
-	r.c.Pause()
+	for end := time.Now().Add(20 * time.Second); !strings.Contains(r.out.String(), "spinning"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("guest never started")
+		}
+	}
+	r.c.Pause() // the guest is in a pure CPU loop: the pause cannot take effect, so the watchdog must still act
 	r.wait(20 * time.Second)
 	if r.code != ExitCodeHeartbeatStall {
 		t.Fatalf("code %d err %v", r.code, r.err)

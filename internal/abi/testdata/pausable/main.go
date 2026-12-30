@@ -50,7 +50,8 @@ func main() {
 			time.Sleep(20 * time.Millisecond)
 		}
 		fmt.Println("done")
-	case "spin": // never calls the host
+	case "spin": // never calls the host (after announcing itself)
+		fmt.Println("spinning")
 		x := 0
 		for {
 			x++

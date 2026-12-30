@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"gpurun/internal/blobs"
 	"gpurun/internal/ctl"
 	"gpurun/internal/pb"
@@ -216,14 +218,14 @@ func TestRefRoundTripAndValidate(t *testing.T) {
 	if n := len(AllDigests(got)); n != 2 {
 		t.Errorf("digests %d (file + manifest)", n)
 	}
-	bad := *got
+	bad := proto.Clone(got).(*pb.CheckpointRef)
 	bad.TotalSize = 1
-	if ValidateRef(&bad) == nil {
+	if ValidateRef(bad) == nil {
 		t.Error("total_size mismatch accepted")
 	}
-	bad2 := *got
+	bad2 := proto.Clone(got).(*pb.CheckpointRef)
 	bad2.Files = []*pb.OutputFile{{Path: "../x", Blob: got.Files[0].Blob}}
-	if ValidateRef(&bad2) == nil {
+	if ValidateRef(bad2) == nil {
 		t.Error("path escape accepted")
 	}
 }

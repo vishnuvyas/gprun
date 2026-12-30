@@ -99,7 +99,7 @@ func TestJobDocResumeRendering(t *testing.T) {
 	var back struct {
 		Resume struct {
 			CheckpointID string          `json:"checkpoint_id"`
-			Seq, Step    uint64          `json:"seq"`
+			Seq          uint64          `json:"seq"`
 			Meta         json.RawMessage `json:"meta"`
 		} `json:"resume"`
 	}

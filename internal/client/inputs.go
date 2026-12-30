@@ -10,6 +10,7 @@ import (
 
 	"gpurun/internal/blobs"
 	"gpurun/internal/blockcache"
+	"gpurun/internal/ckpt"
 	"gpurun/internal/pb"
 	"gpurun/internal/shares"
 	"gpurun/internal/vfs"
@@ -106,6 +107,9 @@ func (w *worker) useShared(ctx context.Context, p *inputPlan, sh *pb.SharedPath)
 // Blobs.Get), retrying transient failures, and records per-input timing in the plans.
 func (w *worker) fetchStream(j *job, plans []*inputPlan) error {
 	digests := []string{j.spec.Package.Digest}
+	if j.resume != nil {
+		digests = append(digests, ckpt.AllDigests(j.resume)...) // checkpoint blobs behave like inputs
+	}
 	byDigest := map[string][]*inputPlan{}
 	for _, p := range plans {
 		if p.source == srcStream {

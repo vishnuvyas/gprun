@@ -58,6 +58,12 @@ const submitUsage = `usage: gpurun submit [--server HOST:PORT] [flags] PKG.tar [
   --timeout S               overall time limit, seconds or a duration like 90m
   --heartbeat-timeout S     guest liveness limit, seconds or a duration
   --max-output SIZE         output size limit (e.g. 2GiB)
+  --expected-duration D     your own estimate of the job's ACTIVE run time (seconds or a duration like 90m), used
+                            for the runtime estimate when there is no run history for the package (the package
+                            manifest may carry "eta_hint": {"fixed_seconds", "seconds_per_input_mib"} instead).
+                            Submit sends only sizes, counts and hashes of the package and inputs (never file
+                            contents) so the server can estimate the runtime from earlier runs; the estimate and,
+                            while queued, the expected start are printed to stderr
   --checkpoint-every DUR    ask the guest for a checkpoint every DUR (e.g. 10m; at least the package's
                             checkpoint.min_interval_seconds); the guest takes it at its next safe point. The package
                             must declare checkpoint.supported. After a lost worker the next attempt resumes from the latest one
@@ -100,6 +106,7 @@ type submitOpts struct {
 	hbTimeout  secondsFlag
 	maxOut     sizeFlag
 	maxCkpt    sizeFlag
+	expected   secondsFlag
 	ckptEvery  time.Duration
 	wait       bool
 	out        string
@@ -194,6 +201,7 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	fl.Var(&o.maxOut, "max-output", "")
 	fl.DurationVar(&o.ckptEvery, "checkpoint-every", 0, "")
 	fl.Var(&o.maxCkpt, "max-checkpoint", "")
+	fl.Var(&o.expected, "expected-duration", "")
 	fl.BoolVar(&o.wait, "wait", false, "")
 	follow := fl.Bool("follow", false, "")
 	fl.StringVar(&o.out, "out", "", "")
@@ -476,11 +484,17 @@ func cmdSubmit(args []string, stdout, stderr io.Writer) int {
 		}
 		spec.Inputs = append(spec.Inputs, &pb.InputFile{Path: in.Guest, Blob: ref, Lazy: in.Lazy})
 	}
+	spec.Eta = buildEtaFeatures(p, spec, etaOpts{ExpectedSeconds: float64(o.expected.secs)})
 	id, err := cli.Submit(ctx, spec)
 	if err != nil {
 		return fail(stderr, rpcErr(err, &o.conn))
 	}
 	fmt.Fprintln(stdout, id)
+	if info, gerr := cli.Get(ctx, id); gerr == nil { // best effort: estimates are a courtesy
+		for _, l := range etaSubmitLines(info, time.Now()) {
+			fmt.Fprintln(stderr, l)
+		}
+	}
 	if !o.wait {
 		return 0
 	}

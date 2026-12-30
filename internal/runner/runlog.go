@@ -13,6 +13,7 @@ const guestBeatEventInterval = 10 * time.Second
 // from the guest's goroutine, so it needs no locking of its own.
 type guestObserver struct {
 	rec        *events.Recorder
+	onProgress func(step, total int64) // Config.OnProgress: every heartbeat, not coalesced
 	lastBeat   time.Time
 	suppressed uint64
 }
@@ -38,6 +39,9 @@ func (o *guestObserver) Log(e abi.LogEntry) {
 // Guest heartbeats are coalesced to at most one event per 10 s (runs last hours); the latest values are
 // always visible in the host heartbeat via Stats.
 func (o *guestObserver) Heartbeat(step, total int64) {
+	if o.onProgress != nil {
+		o.onProgress(step, total)
+	}
 	now := time.Now()
 	if now.Sub(o.lastBeat) < guestBeatEventInterval {
 		o.suppressed++

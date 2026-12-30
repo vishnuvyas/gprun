@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,7 +31,7 @@ func TestDBCheckAndBackup(t *testing.T) {
 	if code := realMain([]string{"db-check", "--data-dir", dir}, &out, &errb); code != 0 {
 		t.Fatalf("%d %s %s", code, out.String(), errb.String())
 	}
-	for _, want := range []string{"integrity     ok", "schema        version 1", "jobs", "wal"} {
+	for _, want := range []string{"integrity     ok", fmt.Sprintf("schema        version %d", sqlitestore.SchemaVersion()), "jobs", "wal"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %q in:\n%s", want, out.String())
 		}

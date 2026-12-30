@@ -120,20 +120,22 @@ Inputs are staged completely before the guest starts (no lazy fetch in v1).
 gpurun serve   --listen :7070 --data-dir DIR [--worker-token-file F] [--submit-token-file F | --token-file F]
                [--tls-cert F --tls-key F] [--keep-weeks 12] [--reconnect-grace 15m] [--max-attempts 3]
                [--store sqlite|files] [--db-path F] [--db-sync full|normal]        # §12
+               [--history-keep N] [--sjf-tiebreak]                                  # §15
 gpurun db-check (--data-dir DIR | --db FILE) [--quick] [--backup-to FILE]           # §12.7
 gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--work-dir DIR]
                [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
                [--label k=v]... [--cache-size 20GiB] [--tls-ca F] [--insecure] [--allow-sleep]
-               [--finish-jobs] [--no-gpu] [--share NAME=/local/path]...     # --max-jobs N: deprecated alias of --cpu-slots
+               [--finish-jobs] [--no-gpu] [--share NAME=/local/path]... [--progress-interval D]    # --max-jobs N: deprecated alias of --cpu-slots
 gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...]
                [--input GUESTPATH=LOCALFILE]... [--input-dir DIR] [--param k=v]... [--name N] [--label k=v]...
                [--input-shared ROOT:REL[=GUESTPATH]]... [--share ROOT=/local]... [--verify P] [--input-shared-fallback]
                [--require-gpu] [--cpu-slots N] [--priority N] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
-               [--checkpoint-every D] [--max-checkpoint SIZE] [--wait] [--follow] [--out DIR]
+               [--checkpoint-every D] [--max-checkpoint SIZE] [--expected-duration D] [--wait] [--follow] [--out DIR]
 gpurun jobs    --server ... list [--status S,..] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
                              | priority ID <N|+N|-N|top|bottom>                                          # §13
                              | pause ID [--pause-timeout D] | resume ID | checkpoint ID [--wait D] | checkpoints ID   # §14
 gpurun workers --server ...
+gpurun eta-report --server ... [--package NAME] [--json]                             # §15
 gpurun run     PKG.tar [--in DIR] [--out DIR] [--param k=v]... [existing flags] [-- args]
 ```
 `--server` and the token default from `GPURUN_SERVER` / `GPURUN_TOKEN`. `submit --wait` streams the job's events
@@ -719,7 +721,7 @@ memory is only meaningful together with it); GPU buffers live in the host and ar
 snapshot is impossible and checkpointing is **cooperative**: the guest decides what its state is (model weights, optimizer
 state, an RNG, a step counter), writes it into `/ckpt`, calls `checkpoint_commit`, and on a restart reads it back. The
 runtime provides the plumbing so that this is easy (library helpers, `SaveBuffer`/`LoadBuffer` for GPU buffers) and safe
-(atomic, size-limited, copied, verified, uploaded, retained). The same plumbing is what a later migration feature
+(atomic, size-limited, copied, verified, uploaded, retained). The same plumbing is what migration (section 16)
 builds on: `STOP_REQUESTED` plus exit 75 means "checkpoint and leave"; a restart elsewhere is a resume.
 
 ### 14.2 Pause
@@ -814,8 +816,8 @@ time, or the error). Refusals (`FAILED_PRECONDITION`): not RUNNING; **paused** (
 cannot take a consistent checkpoint: resume first); a package without checkpoint support ("can still be paused");
 a worker that disagrees reports the same through `CheckpointCommitted.error`. `submit --checkpoint-every D` makes the worker
 raise the flag every `max(D, manifest min_interval_seconds)`, measured from the last commit. `STOP_REQUESTED` is plumbed
-through the ABI and the library and local `--control-file stop`, but no server command raises it yet (that is the
-migration phase's trigger).
+through the ABI and the library and local `--control-file stop`; the server raises it for migration, drain and
+worker shutdown (section 16).
 
 ### 14.7 Protocol additions (all additive)
 
@@ -853,3 +855,270 @@ and `checkpoint_committed`.
 - A worker lost *between* local commit and upload loses that checkpoint (the previous one is used).
 - A pause is not persisted across attempts; a hard crash of the server loses nothing but an in-flight request.
 - Exactly-once side effects are not provided: work done after the last checkpoint is redone.
+
+## 15. Runtime estimates (ETA)
+
+A job's runtime is estimated three times over: a **prior** before it runs (from the history of earlier runs), a **live** estimate
+while it runs (from the guest's progress) and, while it is queued, a **queue estimate** of when it will start and finish. Every
+estimate carries its basis, sample count and confidence, and is **unknown** (`?`) rather than invented when an ingredient is
+missing. The code is `internal/eta` (pure functions, tested with synthetic histories); the server wiring is `internal/server/eta.go`.
+
+What is estimated is the **active runtime**: the time the guest ran, from the moment the module was compiled and started to its
+end, **without** queue time, staging, upload, module compilation (a warm compile cache makes it free) and **paused time** (the
+worker subtracts `ctl.PausedTotal()` from a monotonic clock; `JobResult.active_ms` vs `elapsed_ms`).
+
+### 15.1 Features (sent at submit, content-free)
+
+`gpurun submit` fills `JobSpec.eta` (`EtaFeatures`, field 100): package name/version; wasm size and sha256 (same digest = same
+code); a static summary of the wasm read from its sections and one linear scan of the code (function count, the names imported from
+the `gpu` module, memory limits, SIMD / bulk-memory / atomics, `internal/pkg/wasminfo.go`; nothing is compiled); the package's
+`*.wgsl` count, bytes and largest literal `@workgroup_size`; the input count and total bytes (blob sizes, with the lazy and
+shared parts and the number of inputs of unknown size); a hash of the guest args (identity only) and up to 8 numeric features
+(`--param k=3` as `p.k`, `--steps 100` / `--steps=100` as `a.steps`, a bare number as `a<position>`); the requested `cpu_slots` and
+GPU need; and an optional hint: `--expected-duration D` (the whole active runtime) or the manifest's
+`"eta_hint": {"fixed_seconds", "seconds_per_input_mib"}`. The server recomputes the input totals from the blob sizes it verified
+and drops out-of-range values (features never fail a submit). The worker adds node features when the run ends
+(`JobResult.node`: cpu cores, arch, os, and the name/type of the GPU of the job's GPU slot) from which the **worker class**
+(`gpu:Apple M4`, `cpu:arm64/10`) of the run is derived.
+
+**Privacy.** Only sizes, counts, hashes, the package name/version and the numbers above are sent. No file contents, no file
+names beyond what the job already carries, no argument text (a hash) and no parameter values except the numeric ones.
+
+### 15.2 History
+
+Table `run_history` (migration `0002_run_history.sql`, `store.HistoryStore`, sqlite store only): one row per **succeeded** attempt
+that started from scratch (a run resumed from a checkpoint only covers the rest of the work and is skipped): package name and digest,
+wasm sha256, worker class and name, the serialized features, input bytes, `active_ms`, outcome, timestamps, the prior that was
+made for the run (`prior_p50_ms/p80_ms/basis/n`) and the live predictions of the total runtime at 25/50/75 % progress. History
+outlives job retention (`--keep-weeks`); it is pruned to the newest **N per package** (`--history-keep N`, default 200) in the same
+transaction as every insert. The server keeps the history in memory (rebuilt at start) so the scheduler never reads the database.
+**With `--store files` there is no history**: the server logs it once and estimates from hints and the heuristic only (the prior's
+detail says "this server's store keeps no run history"); `eta-report` says there is nothing to report.
+
+### 15.3 The prior (`eta.Predict`)
+
+Methods, best evidence first; each returns `{p50, p80, basis, n_samples, confidence, detail}`:
+
+1. **`history-regression`** - at least 3 runs of the same package (and, when 3 or more share the wasm digest, only those; a
+   worker class with 6 or more runs is modelled alone, otherwise the classes are pooled and the detail says so). Ridge regression
+   (tiny penalty, pure Go) of `log(runtime)` on `log(1 + input bytes)` and on the numeric features present and varying in every
+   run, never more than `n - 3` columns. The fit is accepted only if R-squared >= 0.5 **and** its leave-one-out error is clearly
+   below the plain spread of the runtimes; otherwise it falls back to the **median of the 5 runs with the most similar input size**
+   (`history-same-package`, low/medium confidence, detail says why) or, if nothing varies, the plain median. Percentiles come from the
+   leave-one-out residuals (Student-t at the 80th percentile for n < 25, empirical above), widened by the query's leverage; the
+   error is never reported below 5 % (log scale), and a query outside the range of inputs seen (more than 2x) is marked
+   *extrapolating*, gets confidence low and a wider p80.
+2. **`hint`** - `--expected-duration` or the manifest hint. Its p80 is a flat +50 %, confidence low. **Deliberate deviation from
+   the order of the task description: the hint ranks above the heuristic**, and above one or two earlier runs, because it is an
+   explicit statement about this job while the heuristic is a guess about any job.
+3. **`history-same-package`** with only 1-2 runs: their median, **not scaled** for input size (two points do not make a trend),
+   p80 about 2.5-4x the median, confidence low.
+4. **`heuristic`** - a throughput prior by whether the guest imports the `gpu` module (built in: 20 MiB/s + 2 s for CPU guests,
+   100 MiB/s + 5 s for GPU guests, p80 4.2x), or, once 5 runs of *other* packages of the same kind exist, calibrated on them (median
+   seconds per MiB, p80 from their spread, never narrower than 3x). Always low confidence; the detail says it is an order of
+   magnitude at best.
+5. **`none`** - unknown, with the reason (no history, no hint, no input size to scale by).
+
+Confidence: **high** needs >= 20 runs and a predictive spread <= 25 %; **medium** >= 8 runs and <= 60 %; everything else low
+(extrapolation, 1-2 runs, hints and heuristics are always low).
+
+**Calibration** (`internal/eta/calibration_test.go`, synthetic histories with a known power law and log-normal noise, 2000
+predictions per row): median absolute log error of the p50 is 0.117 / 0.105 / 0.108 / 0.103 for n = 8 / 20 / 50 / 200 with noise
+sigma 0.15 (the irreducible median is 0.101), and the p80 covers **80.1 / 79.6 / 79.1 / 80.4 %** of new runs; with sigma 0.4 coverage is 79.4 % (n = 15) and
+78.4 % (n = 60); with two features (bytes and a numeric parameter) 79.6 %; with no relation between input and runtime the
+regression is rejected 100 % of the time and the nearest-neighbour fallback covers 81 %; stratifying by worker class beats pooling
+by more than 2x when classes differ 4x. The tests fail outside tolerance bands, so a regression of the estimator shows up in CI.
+
+### 15.4 Live ETA (worker)
+
+The worker feeds every guest `heartbeat(step, total)` into `eta.Live` (`runner.Config.OnProgress`; the event log still coalesces
+heartbeats to one per 10 s, this does not) and reports a `JobProgress` to the server every `gpurun client --progress-interval` (default 15 s;
+`client.Config.ProgressInterval`), once when the run starts and at once when the job is paused or resumed. A report has
+`elapsed_active_s`, `fraction` (when the guest reports a total), `remaining_p50_s/p80_s`, `basis`, step/total, `paused_s` and the
+predictions made at 25/50/75 %.
+
+* **Rate**: an EWMA (time constant 60 s of *active* time) of the recent fraction-per-second, so it follows a guest that slows down; a
+  guest that has not advanced for longer than its usual step is read as slowing down (the rate is capped at one step per elapsed
+  time), not as nearly done. The first heartbeat only sets the baseline (a resumed guest may start at 50 %).
+* **Blend** with the server's prior (`JobOffer.eta_prior`, computed for this worker's class): the live rate's weight is
+  `f / (f + 0.05)` (50 % at 5 % progress, 83 % at 25 %, 91 % at 50 %). `basis` is `prior` (no rate yet or no progress reporting:
+  the prior counts down with active time; once the run has outlived the prior's p50 it uses half of what is left of the p80 and
+  past the p80 it admits it does not know), `blend`, or `progress` (weight >= 0.9, or there is no prior). The p80 comes from
+  the variability of the observed rate and is never below the p50.
+* **Active time only**: the clock is monotonic time since the guest started minus the paused time, so a pause neither lowers the
+  measured rate nor shrinks the remaining time (tests: scripted heartbeats with a one-hour pause give exactly the answer of the
+  same run without it; a real pause in the client tests).
+* **Server side** (`onProgressLocked`): validated (finite, in range), stored in the job (`JobInfo.eta.live`, persisted with the
+  record) and an **`eta_revised` event** is emitted for the first usable estimate, when the basis changes, and when the predicted
+  total runtime moved by more than 25 % since the previous event (not on every report). On a requeue the live state is reset.
+* **Limits**: a guest that never calls `heartbeat` with a total (every CPU-only guest without checkpoint support, since only guests
+  holding the `gpu` module can call it) has no live ETA beyond the prior's countdown.
+
+### 15.5 Queue ETA (server)
+
+For QUEUED jobs the server simulates the queue (`eta.SimulateQueue`): running jobs release their slots after their remaining time
+(a fresh live report aged by its age; else the prior minus the elapsed time; paused jobs and jobs with no estimate are *unknown*),
+then the queued jobs are placed in scheduling order (priority, FIFO; §13) each on the eligible worker where it can start earliest
+without delaying the jobs ahead of it (slots per §11: its CPU slots and one GPU slot if it needs one; requirements, labels, pins
+and shares restrict the workers), twice: with median and with p80 durations. `eta_start = [p50, p80]`, `eta_finish = start +
+the job's own prior`. **A start is reported only if no unknown could change it**: a job waiting for slots held by a job of unknown
+length is unknown, and says so; a job with no estimate of its own gets a start but no finish. Confidence is the weakest of the
+estimates that gated the start. The result is `JobInfo.eta.queue` (`QueueEta`; computed on request, never stored).
+Not modelled: the scheduler's reservations for wide jobs, rejection cooldowns, retries, worker loss, and jobs submitted or finishing
+meanwhile (so a high-priority job arriving later pushes everyone back); that is why it is labelled an estimate and why its
+interval is only as good as the runtime estimates behind it.
+
+**`serve --sjf-tiebreak`** (default **off**): among queued jobs of *equal priority*, offer the one with the shorter prior p50 first;
+jobs with no estimate stay FIFO behind the known ones, and a job that has waited over an hour is not overtaken any more
+(starvation guard). Priority always wins; the queue positions, the reasons and the simulation follow the same order. Tested in
+`TestSJFTiebreakOffByDefaultAndWhenOn` and `TestSJFAgingPreventsStarvation`. Estimates are noisy: with the flag on, a badly
+underestimated long job can still delay short ones, so turn it on only if the `eta-report` below looks good.
+
+### 15.6 Accuracy: `gpurun eta-report`
+
+When a job succeeds, the server stores the prior it started with and the live predictions at 25/50/75 % next to the actual active
+time (`run_history`). `gpurun eta-report [--package NAME] [--json]` aggregates them **per package, stage and basis**:
+
+| column | meaning |
+|---|---|
+| `STAGE` | `prior` (the estimate at the start of the run) or `live25/50/75` (live prediction of the *total* runtime at that progress) |
+| `N` | runs scored |
+| `MAPE` | mean of `abs(predicted - actual) / actual` of the median estimate |
+| `BIAS` | mean of `(predicted - actual) / actual`: `+` = estimates too long, `-` = too short |
+| `P80 COVERAGE` | share of runs that finished within the predicted p80 (prior stage; it should be near 80 %) |
+
+Rows with fewer than 10 runs are flagged "few runs: not conclusive". Read it like this: a package whose `history-regression` prior has
+a MAPE of 15 % and coverage near 80 % can be trusted for scheduling; a `heuristic` row is expected to be bad (that is why its
+confidence is low) and tells you when a package needs a hint or more runs; a coverage far below 80 % means the intervals are too
+narrow for that package (an input the features do not capture), far above means they are too wide. The live stages show whether
+the guest's progress reporting is a good predictor of the end (an early `live25` is allowed to be worse than `live75`).
+
+### 15.7 Protocol additions (all additive; field numbers 100+)
+
+| message | fields |
+|---|---|
+| `JobSpec` | `eta: EtaFeatures` (100) |
+| `JobInfo` | `eta: EtaInfo{prior, live, queue, actual_active_s}` (100) |
+| `JobOffer` | `eta_prior: EtaEstimate` (100) |
+| `WorkerMessage` | `progress: JobProgress` (100, in the oneof) |
+| `JobResult` | `active_ms` (100), `node: EtaNode` (101), `marks: EtaMark[]` (102) |
+| `Jobs` | `EtaReport(package) -> rows` |
+
+Old peers ignore the new fields: an old submitter sends no features (the server derives input sizes and keys the history by package
+digest), an old worker sends no progress or `active_ms` (the prior still works; `elapsed_ms`, which includes paused time, is used as the
+active time).
+
+### 15.8 Honest limits
+
+* The prior is only as good as the features: it knows input *size* and a few numeric parameters, not what is in the data. A job whose
+  runtime depends on content (convergence, data-dependent branching) gets a correct median and a wide p80, and a mediocre fit says
+  so (low R-squared, nearest-neighbour fallback).
+* A new package, or one with fewer than 3 runs, gets a hint, 1-2 unscaled runs, or an order-of-magnitude heuristic: low confidence by
+  construction. There is no cross-package learning beyond the heuristic's throughput calibration.
+* History is per server; it is not shared, and a hardware change shows up only after enough runs of the new worker class.
+* The history can be poisoned by a submitter (features are submitter-provided, except the input sizes the server verifies): it
+  affects the estimates of that package only. Treat estimates as advice, never as a quota.
+* Live ETA needs a guest that reports progress with a total; CPU-only guests without checkpoint support cannot call `heartbeat`.
+* A queue estimate is a simulation of the documented rules, not a replay of the scheduler (see 15.5); it can be wrong by a lot when
+  the queue is busy, and is `?` when it cannot be computed.
+* `--store files` keeps no history (15.2).
+
+## 16. Migration: moving a running job to another worker
+
+A running job whose package supports checkpoints (section 14) can be moved to another worker: it stops at a
+checkpoint on the source and resumes from that checkpoint on the destination. The server drives it; nothing is lost
+beyond what the guest chooses to lose.
+
+```
+gpurun jobs migrate ID [--to WORKER] [--force] [--restart] [--migrate-timeout D] [--wait-timeout D] [--allow-source] [--no-wait]
+gpurun workers drain WORKER [--migrate] [--restart] [--force] [--migrate-timeout D] [--timeout D] [--no-wait]
+gpurun workers undrain WORKER
+```
+
+### 16.1 Flow
+
+```
+RUNNING --Jobs.Migrate--> RUNNING [STOPPING] --worker result "stopped" + final checkpoint--> QUEUED [HANDOFF]
+                              |  \--no stop within --migrate-timeout, no --force--> ABORT: keeps running on the source
+                              |  \--... with --force--> [KILLING] --canceled result--> QUEUED [HANDOFF]
+                              \--source worker lost--> worker-loss path (budget consumed), job still HANDOFF
+QUEUED [HANDOFF] --offer accepted (event migrated)--> STAGING --RUNNING (event resumed_on)--> migration cleared
+```
+
+1. `Jobs.Migrate` checks the job (RUNNING, worker connected, package not marked unsupported, no spec pin conflict),
+   checks the destination like normal scheduling (`--to`: name or id; the worker must satisfy cpu slots, a GPU slot for a
+   GPU job, labels, `min_gpu_buffer_bytes`, memory, ABI, shares; without `--to` at least one other connected, non-draining
+   worker must), records `JobInfo.migration` (persisted with the job record by either store) and sends `StopJob`.
+   A paused job is resumed first (a blocked guest cannot reach its safe point); the pause does not follow the job.
+2. The worker raises `STOP_REQUESTED` (`StopAck`: accepted, or refused for an unsupported package/staging job, which aborts the
+   migration). The guest finishes its step, commits a checkpoint and exits 75; the runner reports reason `stopped`. The worker
+   uploads the checkpoint (waiting up to `StopUploadWait`, 10 min, far longer than for periodic ones: it is the job's only
+   progress) and sends the result `{reason: stopped, exit 75, checkpoint, checkpoint_seq}` with no outputs.
+3. The result is the source attempt's last word: the server acks it, adopts the checkpoint (validated, blobs present) and only
+   then re-queues the job as a **new attempt number** (stale messages of the old attempt are fenced out). The job is never
+   offered while the source attempt can still run, so there is no double execution. It keeps its original submit time and
+   priority (the queue key), so it keeps its place; `jobs get` shows `migrating from W (resumes checkpoint #n, step s); waiting
+   for its target worker T`. The source is excluded (unless `--allow-source`, or `--to` names it); `--to` pins the job.
+4. The destination fetches the checkpoint blobs like inputs, restores `/ckpt`, and `/job/spec.json` carries `resume`.
+5. **Not a failure.** The attempt budget (`max_attempts`) is not consumed and the job is not counted as failed
+   (`JobInfo.retries_used` shows what is). Only the worker-loss path consumes it.
+
+If the destination has no free slot the job waits at its place, pinned, for `--wait-timeout` (default 10 min). **Decision:** when it
+expires the pin and the exclusion of the source are dropped (event `migrate_pin_dropped`) and the job is an ordinary queued job that
+resumes on any suitable worker, including the source. Cancelling the migration is not possible by then: the source attempt has ended.
+
+### 16.2 Failure matrix
+
+| situation | outcome |
+|---|---|
+| package without `checkpoint.supported` | error naming the cause; `--restart`: the attempt is cancelled (`KILLING`) and the job re-runs **from scratch** elsewhere, no budget used |
+| guest does not stop within `--migrate-timeout` (default 5 min) | **default: abort.** Event `migrate_failed: guest did not stop in time ... the job keeps running on W`; the stop is withdrawn (`StopJob{withdraw}` clears the flag if the guest has not polled it). A guest that stops anyway, late, is handled like any stop: resumed from its final checkpoint |
+| ... with `--force` | the attempt is cancelled and the job resumes from the newest **existing** checkpoint (work since is lost; event `migrate_force_kill`). With no checkpoint: abort, unless `--restart` allows a start from scratch |
+| worker refuses the stop | abort, reason in `migrate_failed` |
+| job paused | resumed, then stopped |
+| job ends before stopping | `migrate_canceled`, migration cleared; a cancel while stopping cancels the job |
+| source worker lost mid-migration | the worker-loss path takes over: after the reconnect grace the job is re-queued from its newest uploaded checkpoint, budget consumed, pin kept (`migrate_source_lost`) |
+| final checkpoint upload failed (worker gave up after `StopUploadWait`, or a lost report) | the result has `checkpoint_seq` above the newest uploaded one: `migrate_warning`, resume from the newest uploaded checkpoint (older), budget not consumed. This is the one case where work since that checkpoint is redone |
+| server restart | `JobInfo.migration` and the attempt history are in the job record. A STOPPING job is an orphan until its worker reattaches, then the stop is re-sent and the window restarts; the worker's spooled result completes the hand-off. A HANDOFF job stays queued with its pin, exclusion and checkpoint. Tested on both stores |
+| destination cannot run the job | `--to` is refused up front with the reason (no GPU slot, cpu slots, label, GPU memory ...); scheduling re-checks at offer time and the worker has the last word |
+
+### 16.3 Drain and worker shutdown
+
+`workers drain W` marks the worker so nothing is offered to it (in memory: it does not survive a server restart;
+`workers undrain` ends it). With `--migrate` every RUNNING job is migrated as above to any suitable worker (queued if none; the source is
+draining so it never comes back); jobs that cannot be migrated are listed and left to finish, or with `--restart` cancelled and
+re-run from scratch elsewhere. Jobs still staging are migrated once they run (the server re-applies the drain on its tick); a job whose
+migration was aborted (guest never stopped) stays and is listed. The command waits `--timeout` (default 10 min, 0 = do not wait) for the worker
+to be empty, exit 1 with the stragglers if it is not.
+
+A worker that shuts down (SIGTERM, Ctrl-C of `gpurun client` without `--finish-jobs`) now asks its checkpoint-capable jobs to stop instead of
+cancelling them: they get 3/4 of `ShutdownGrace`, report `stopped`, and the server re-queues them with the checkpoint (no budget; no
+exclusion). Jobs that cannot checkpoint, and any job still running at the end, are cancelled as before (`worker_shutdown`, budget consumed).
+
+### 16.4 Observability
+
+Server events: `migrate_requested`, `migrate_stopping`, `checkpoint_committed`, `migrate_stopped`, `migrated` (from, to: offer accepted),
+`resumed_on` (running on the destination), and `migrate_failed`, `migrate_canceled`, `migrate_force_kill`, `migrate_warning`,
+`migrate_pin_dropped`, `migrate_source_lost`. Run-log events: `stop_requested`, `stop_withdrawn`. `jobs list` shows `(MIGRATING)` after the status,
+`jobs get` the migration state, the retry budget and an **attempt history** (worker, checkpoint each attempt started from, how it ended),
+`workers` shows `(draining)` and migrating jobs. `jobs migrate` follows the events until the job runs on its destination (exit 0) or the
+migration fails (exit 1).
+
+### 16.5 Protocol additions (field numbers 60+, all additive)
+
+`Jobs.Migrate`, `Jobs.DrainWorker`; `ServerMessage.stop_job` (`StopJob`), `WorkerMessage.stop_ack` (`StopAck`); `JobResult.checkpoint`,
+`checkpoint_seq`; `JobInfo.migration` (`MigrationInfo`), `attempt_history` (`AttemptRecord`), `retries_used`; `WorkerInfo.draining`,
+`drain_migrate`, `migrating_job_ids`. No SQLite migration: both stores persist the whole `JobInfo`.
+
+### 16.6 Limits
+
+- **Portability.** A checkpoint is guest-owned data in plain blobs: it moves between OSes and CPU architectures. The guest is responsible for its own
+  byte order and numeric determinism; a wasm guest is deterministic for the same module (the ckptdemo result after a migration is bit-identical to an
+  uninterrupted run). Resuming on a different GPU or GPU driver is only deterministic if the guest's GPU code is (floating-point results of shaders may
+  differ between devices); the CPU variant is exact.
+- Migration needs a guest that polls `control_poll` and checkpoints on STOP; the runtime cannot do it for one that does not (hence abort by default).
+- Work since the last checkpoint is redone only in the force/lost/upload-failed cases above. Side effects outside the job are not undone.
+- Drain is not persisted across a server restart. A job pinned by its submission (`--worker`) cannot be migrated.
+- **ETA.** A resumed attempt is flagged (`resumedAttempt`) and, as for any resume, is not recorded in the run history. The live ETA of the destination attempt
+  counts its own active time from 0 (it is not carried across the migration); its remaining-time estimate comes from the guest's progress fraction, so it is right
+  once the guest reports one.

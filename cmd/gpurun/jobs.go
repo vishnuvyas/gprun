@@ -41,6 +41,8 @@ const jobsUsage = `usage: gpurun jobs [--server HOST:PORT ...] <command>
                                                                   exits 75, and the job resumes elsewhere in its original queue
                                                                   place. See 'gpurun jobs migrate -h'
   fetch  ID [--out DIR]                                           download a finished job's outputs
+The ETA column (and "get") shows time left for a running job ("~12m left"), "starts ~12m" for a queued one
+and "?" when the estimate has an unknown ingredient; estimates are never exact: see "gpurun eta-report".
 Connection flags (--server, --token-file, --tls-ca, --tls-server-name, --insecure) go before or after
 the command; defaults come from $GPURUN_SERVER and $GPURUN_TOKEN.
 Statuses: queued, offered, staging, running, uploading, succeeded, failed, canceled, pausing, paused.
@@ -409,7 +411,7 @@ func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tPRIO\tSTATUS\tWORKER\tSUBMITTED\tRUNTIME\tEXIT\tCHECKPOINT")
+	fmt.Fprintln(tw, "ID\tNAME\tPRIO\tSTATUS\tWORKER\tSUBMITTED\tRUNTIME\tETA\tEXIT\tCHECKPOINT")
 	for _, j := range jobs {
 		st := j.GetStatus().String()
 		if j.GetStatus() == pb.JobStatus_QUEUED && j.GetQueuePosition() > 0 {
@@ -439,7 +441,7 @@ func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
 		if worker == "" {
 			worker = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", j.GetJobId(), dash(j.GetSpec().GetName()), j.GetPriority(), st, worker, sub, runtime, exit, ckptSummary(j, now))
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.GetJobId(), dash(j.GetSpec().GetName()), j.GetPriority(), st, worker, sub, runtime, etaCell(j, now), exit, ckptSummary(j, now))
 	}
 	tw.Flush()
 }
@@ -480,6 +482,7 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 	if m := j.GetMigration(); m != nil && m.GetState() != pb.MigrationState_MIGRATION_NONE {
 		row("migration", migrationSummary(m))
 	}
+	printEtaDetail(tw, j, time.Now())
 	if n := len(j.GetCheckpoints()); n > 0 {
 		row("checkpoints", fmt.Sprintf("%d kept, newest %s", n, ckptSummary(j, time.Now())))
 	}

@@ -29,17 +29,18 @@ const usage = `usage:
 Distributed mode (one server, any number of GPU workers, submitters; see DIST.md):
   gpurun serve   --data-dir DIR [--listen :7070] [--token-file F | --worker-token-file F --submit-token-file F]
                  [--tls-cert F --tls-key F] [--keep-weeks N] [--reconnect-grace DUR] [--max-attempts N] [--max-output SIZE]
-                 [--store sqlite|files] [--db-path FILE] [--db-sync full|normal]
+                 [--store sqlite|files] [--db-path FILE] [--db-sync full|normal] [--history-keep N] [--sjf-tiebreak]
   gpurun db-check --data-dir DIR | --db FILE [--quick] [--backup-to FILE]     (inspect / back up the server database)
   gpurun client  --server HOST:PORT [--token-file F] [--name N] [--work-dir DIR] [--label k=v]...
                  [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
                  [--cache-size SIZE] [--tls-ca F] [--insecure] [--finish-jobs] [--no-gpu] [--allow-sleep]
   gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...] [--input GUESTPATH=FILE]... [--input-dir DIR]
                  [--param k=v]... [--name N] [--label k=v]... [--require-gpu] [--cpu-slots N] [--worker NAME] [--timeout S]
-                 [--heartbeat-timeout S] [--max-output SIZE] [--wait|--follow] [--out DIR]
+                 [--heartbeat-timeout S] [--max-output SIZE] [--expected-duration D] [--wait|--follow] [--out DIR]
   gpurun jobs    --server HOST:PORT list [--status S,...] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
   gpurun jobs    --server HOST:PORT migrate ID [--to WORKER] [--force] [--restart] [--migrate-timeout DUR]
   gpurun workers --server HOST:PORT [--json] | drain WORKER [--migrate] [--timeout DUR] | undrain WORKER
+  gpurun eta-report --server HOST:PORT [--package NAME] [--json]     (how good were the runtime estimates?)
   (--server and the token default to $GPURUN_SERVER and $GPURUN_TOKEN; plaintext needs --insecure; 'gpurun <cmd> -h' for details)
 
 Every run records structured events (lifecycle, host and guest heartbeats, guest logs,
@@ -98,6 +99,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return cmdJobs(args[1:], stdout, stderr)
 	case "workers":
 		return cmdWorkers(args[1:], stdout, stderr)
+	case "eta-report":
+		return cmdEtaReport(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		fmt.Fprint(stdout, usage)
 		return 0

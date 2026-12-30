@@ -233,6 +233,8 @@ func (s *Server) handleMsg(sess *session, m *pb.WorkerMessage) error {
 		}
 	case *pb.WorkerMessage_StopAck:
 		s.onStopAckLocked(w, x.StopAck)
+	case *pb.WorkerMessage_Progress:
+		s.onProgressLocked(w, x.Progress)
 	case *pb.WorkerMessage_Event:
 		ev := x.Event
 		j := s.ownedLocked(w, ev.GetJobId(), ev.GetAttempt())
@@ -629,11 +631,13 @@ func (s *Server) onResult(sess *session, r *pb.JobResult) error {
 	if j.started.IsZero() {
 		j.started = s.now()
 	}
+	s.etaResultLocked(j, r)
 	s.setStatusLocked(j, st, reason, func(e *stateEvent) {
 		e.ExitCode = &exit
 		e.EventsDropped = r.EventsDropped
 	})
 	if st == pb.JobStatus_SUCCEEDED {
+		s.recordRunLocked(j, r, w)
 		s.dropCkptsLocked(j) // nothing can resume from them any more
 	}
 	ack(true, nil)

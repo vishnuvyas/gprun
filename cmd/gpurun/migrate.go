@@ -14,7 +14,7 @@ import (
 )
 
 const migrateUsage = `usage: gpurun jobs migrate ID [--to WORKER] [--force] [--restart] [--migrate-timeout DUR] [--wait-timeout DUR] [--allow-source] [--no-wait]
-Moves a RUNNING job to another worker through a checkpoint (DIST.md section 15):
+Moves a RUNNING job to another worker through a checkpoint (DIST.md section 16):
   1. the server tells the job's worker to stop it; the worker raises STOP_REQUESTED for the guest;
   2. the guest finishes its step, commits a checkpoint and exits 75; the worker uploads the checkpoint;
   3. the job is re-queued as a new attempt that resumes from that checkpoint, with its ORIGINAL submit

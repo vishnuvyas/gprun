@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"strings"
 )
@@ -43,6 +44,14 @@ type Checkpoint struct {
 	MinIntervalSeconds int `json:"min_interval_seconds"`
 }
 
+// EtaHint is the package author's rough model of the active runtime (DIST.md section 15):
+// fixed_seconds + seconds_per_input_mib * (input MiB). Either may be 0. It is only used when there
+// is no run history for the package; it never overrides measurements.
+type EtaHint struct {
+	FixedSeconds       float64 `json:"fixed_seconds"`
+	SecondsPerInputMiB float64 `json:"seconds_per_input_mib"`
+}
+
 // Manifest describes a package.
 type Manifest struct {
 	Name    string   `json:"name"`
@@ -52,6 +61,8 @@ type Manifest struct {
 	Limits  Limits   `json:"limits"`
 	// Checkpoint declares support for checkpoint/resume. Absent = unsupported.
 	Checkpoint Checkpoint `json:"checkpoint"`
+	// EtaHint is an optional runtime hint for the estimator. Absent = none.
+	EtaHint *EtaHint `json:"eta_hint,omitempty"`
 }
 
 // ParseManifest decodes and validates manifest JSON, applying limit defaults.
@@ -69,6 +80,15 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	if m.Limits.MaxMemoryPages < 0 || m.Limits.TimeoutSeconds < 0 || m.Limits.HeartbeatTimeoutSeconds < 0 ||
 		m.Limits.MaxCheckpointBytes < 0 || m.Checkpoint.MinIntervalSeconds < 0 {
 		return nil, errors.New("manifest: limits must not be negative")
+	}
+	if h := m.EtaHint; h != nil {
+		if h.FixedSeconds < 0 || h.SecondsPerInputMiB < 0 || math.IsNaN(h.FixedSeconds) || math.IsNaN(h.SecondsPerInputMiB) ||
+			math.IsInf(h.FixedSeconds, 0) || math.IsInf(h.SecondsPerInputMiB, 0) {
+			return nil, errors.New("manifest: eta_hint values must be finite and not negative")
+		}
+		if h.FixedSeconds == 0 && h.SecondsPerInputMiB == 0 {
+			m.EtaHint = nil
+		}
 	}
 	if m.Limits.MaxMemoryPages == 0 {
 		m.Limits.MaxMemoryPages = DefaultMaxMemoryPages

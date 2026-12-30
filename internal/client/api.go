@@ -77,7 +77,8 @@ type Config struct {
 	ShutdownGrace      time.Duration // with !FinishJobs: how long jobs get to stop (checkpoint-capable ones) or be cancelled (default 2m)
 	// StopUploadWait is how long a job stopped for migration waits for its final checkpoint to be
 	// uploaded before reporting its result (default 10m).
-	StopUploadWait time.Duration
+	StopUploadWait   time.Duration
+	ProgressInterval time.Duration // how often a running job's live ETA is reported to the server (default 15s)
 }
 
 // The implemented API (see stub.go):

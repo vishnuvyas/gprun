@@ -89,7 +89,7 @@ func Inspect(ctx context.Context, path string, quick bool) (*Report, error) {
 		}
 		rows.Close()
 	}
-	for _, tbl := range []string{"jobs", "events", "job_blobs", "blob_use"} {
+	for _, tbl := range []string{"jobs", "events", "job_blobs", "blob_use", "run_history"} {
 		var n int64
 		if err := one(&n, "SELECT COUNT(*) FROM "+tbl); err != nil {
 			if rep.SchemaVersion < rep.LatestVersion || errors.Is(err, sql.ErrNoRows) {

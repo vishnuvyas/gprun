@@ -31,6 +31,8 @@ type Config struct {
 	MaxAttempts           int           // default for JobLimits.max_attempts (default 3)
 	DefaultMaxOutputBytes uint64        // default 4 GiB
 	KeepWeeks             int           // finished-job retention (default 12; 0 = forever)
+	HistoryKeep           int           // run-history entries kept per package for runtime estimates (default 200)
+	SJFTiebreak           bool          // among equal priorities, offer jobs with a shorter estimated runtime first (DIST.md section 15)
 
 	Logger *slog.Logger // default: discard
 	Now    func() time.Time

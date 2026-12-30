@@ -70,13 +70,22 @@ type job struct {
 	heldNote    string      // set by the scheduler: why a job that would fit is waiting (slots held for an earlier job)
 	priority    int32       // queue priority (higher first); starts as spec.priority, changed by SetPriority
 	events      uint64      // number of events stored for the job (== seq of the last one)
-	notify      chan struct{}
-
 	// Migration (migrate.go).
 	mig       *pb.MigrationInfo   // nil = not migrating
 	attempts  []*pb.AttemptRecord // started attempts, oldest first
 	endWhy    string              // end reason for the attempt record closed by the next requeue/terminal change
 	stopAcked bool                // the worker acknowledged the StopJob of the current migration (not persisted)
+
+	// Runtime estimates (eta.go).
+	prior          *pb.EtaEstimate // whole-run active-runtime estimate (cached; see priorLocked)
+	priorGen       uint64          // history generation it was computed from
+	priorClass     string          // worker class it is for ("" = pooled)
+	live           *pb.JobProgress // latest live report from the worker
+	liveEvTotal    float64         // predicted total runtime at the last eta_revised event
+	liveEvBasis    string          // its basis ("" = no event yet)
+	actualActive   float64         // active seconds of the finished run
+	resumedAttempt bool            // the current attempt was offered a checkpoint to resume from
+	notify         chan struct{}
 }
 
 func isTerminal(st pb.JobStatus) bool {
@@ -155,6 +164,9 @@ func (s *Server) baseInfoLocked(j *job) *pb.JobInfo {
 	if j.offered {
 		info.Attempts = j.attempt
 	}
+	if j.prior != nil || j.live != nil || j.actualActive > 0 {
+		info.Eta = &pb.EtaInfo{Prior: j.prior, Live: j.live, ActualActiveS: j.actualActive}
+	}
 	if isActive(j.status) || isTerminal(j.status) {
 		info.Slots = j.slots
 	}
@@ -168,6 +180,15 @@ func (s *Server) baseInfoLocked(j *job) *pb.JobInfo {
 }
 
 func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
+	return s.infoWithQueueEta(j, qpos, nil)
+}
+
+// infoWithQueueEta is infoLocked with a precomputed queue simulation (list computes it once for all
+// jobs); nil computes it for this job when it is queued.
+func (s *Server) infoWithQueueEta(j *job, qpos uint32, qe map[*job]*pb.QueueEta) *pb.JobInfo {
+	if j.status == pb.JobStatus_QUEUED {
+		s.priorLocked(j, "") // refresh when the history changed since submit
+	}
 	info := s.baseInfoLocked(j)
 	info.QueuePosition = qpos
 	if j.status == pb.JobStatus_QUEUED {
@@ -177,6 +198,15 @@ func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
 				note += "; " + info.QueueReason
 			}
 			info.QueueReason = note
+		}
+		if qe == nil {
+			qe = s.queueEtasLocked()
+		}
+		if q := qe[j]; q != nil {
+			if info.Eta == nil {
+				info.Eta = &pb.EtaInfo{}
+			}
+			info.Eta.Queue = q
 		}
 	}
 	return info
@@ -283,7 +313,8 @@ func (s *Server) requeueLocked(j *job, reason string, bump bool) {
 	j.started = time.Time{}
 	j.slots = nil
 	j.orphaned = false
-	j.pause.reset() // the next attempt starts running; a pause does not follow a job to another worker
+	j.live, j.liveEvTotal, j.liveEvBasis = nil, 0, "" // the next attempt measures afresh
+	j.pause.reset()                                   // the next attempt starts running; a pause does not follow a job to another worker
 	delete(s.orphans, j)
 	if bump {
 		j.attempt++
@@ -581,6 +612,7 @@ func (s *Server) submit(req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
 	if err := s.checkBlobs(spec); err != nil {
 		return nil, err
 	}
+	finalizeEta(spec)
 	if spec.Limits == nil {
 		spec.Limits = &pb.JobLimits{}
 	}
@@ -608,6 +640,7 @@ func (s *Server) submit(req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
 		priority: spec.Priority, notify: make(chan struct{})}
 	s.jobs[id] = j
 	s.order = append(s.order, j)
+	s.priorLocked(j, "")
 	if err := s.setStatusLocked(j, pb.JobStatus_QUEUED, "submitted", nil); err != nil {
 		// Not durable: do not acknowledge a job that a crash would forget.
 		s.removeQueue(j)
@@ -633,6 +666,14 @@ func (s *Server) qposLocked(j *job) uint32 {
 	if j.status != pb.JobStatus_QUEUED {
 		return 0
 	}
+	if s.cfg.SJFTiebreak {
+		for i, q := range s.queueOrderLocked() {
+			if q == j {
+				return uint32(i + 1)
+			}
+		}
+		return 0
+	}
 	if i := s.queueIndex(j); i >= 0 {
 		return uint32(i + 1)
 	}
@@ -654,6 +695,10 @@ func (s *Server) list(req *pb.ListRequest) (*pb.ListResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	resp := &pb.ListResponse{}
+	var qe map[*job]*pb.QueueEta
+	if len(s.queue) > 0 && (len(want) == 0 || want[pb.JobStatus_QUEUED]) {
+		qe = s.queueEtasLocked()
+	}
 	for i := len(s.order) - 1; i >= 0 && len(resp.Jobs) < limit; i-- {
 		j := s.order[i]
 		if len(want) > 0 && !want[effStatus(j)] {
@@ -662,7 +707,10 @@ func (s *Server) list(req *pb.ListRequest) (*pb.ListResponse, error) {
 		if p := req.GetNamePrefix(); p != "" && !strings.HasPrefix(j.spec.Name, p) {
 			continue
 		}
-		resp.Jobs = append(resp.Jobs, s.infoLocked(j, s.qposLocked(j)))
+		if qe == nil {
+			qe = map[*job]*pb.QueueEta{} // no queued job in view: nothing to simulate
+		}
+		resp.Jobs = append(resp.Jobs, s.infoWithQueueEta(j, s.qposLocked(j), qe))
 	}
 	return resp, nil
 }

@@ -189,6 +189,17 @@ func (c *Client) DrainWorker(ctx context.Context, req *pb.DrainWorkerRequest) (*
 	return c.jobs.DrainWorker(ctx, req)
 }
 
+// EtaReport asks the server how its runtime estimates compared with what the finished runs took
+// (pkg "" = every package).
+func (c *Client) EtaReport(ctx context.Context, pkg string) (*pb.EtaReportResponse, error) {
+	var out *pb.EtaReportResponse
+	err := retry(ctx, func() (err error) {
+		out, err = c.jobs.EtaReport(ctx, &pb.EtaReportRequest{Package: pkg})
+		return err
+	})
+	return out, err
+}
+
 // Workers lists registered workers.
 func (c *Client) Workers(ctx context.Context) ([]*pb.WorkerInfo, error) {
 	var out *pb.WorkersResponse

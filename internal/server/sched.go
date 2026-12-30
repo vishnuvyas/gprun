@@ -115,7 +115,7 @@ func (s *Server) queueReasonLocked(j *job) string {
 	// jobs of HIGHER priority is told so: waiting behind older jobs of equal priority is the
 	// ordinary FIFO case, and the position says it.
 	higher := 0
-	for _, q := range s.queue[:pos-1] {
+	for _, q := range s.queueOrderLocked()[:pos-1] {
 		if q.priority > j.priority {
 			higher++
 		}
@@ -285,7 +285,15 @@ func (s *Server) scheduleLocked() {
 		}
 	}
 	res := map[*worker]slotRes{}
-	owner := map[*worker]*job{} // the queued job that holds back each worker's free slots
+	owner := map[*worker]*job{}   // the queued job that holds back each worker's free slots
+	order := s.queueOrderLocked() // s.queue itself unless --sjf-tiebreak reorders equal priorities
+	copied := s.cfg.SJFTiebreak && len(s.queue) > 1
+	walk := func() []*job { // the live queue shrinks as jobs are offered; a reordered copy does not
+		if copied {
+			return order
+		}
+		return s.queue
+	}
 	for _, q := range s.queue {
 		q.heldNote = ""
 	}
@@ -297,8 +305,8 @@ func (s *Server) scheduleLocked() {
 			}
 		}
 	}
-	for i := 0; i < len(s.queue) && len(live) > 0; {
-		j := s.queue[i]
+	for i := 0; i < len(walk()) && len(live) > 0; {
+		j := walk()[i]
 		var best *worker
 		for _, w := range live {
 			if s.canOffer(j, w, now, views[w], res[w]) && (best == nil || s.better(j, w, best)) {
@@ -311,17 +319,24 @@ func (s *Server) scheduleLocked() {
 			i++
 			continue
 		}
+		_, needG0 := jobNeed(j)
 		if !s.send(best.sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Offer{Offer: &pb.JobOffer{
-			JobId: j.id, Attempt: j.attempt, Spec: j.spec, ResumeFrom: j.latestCkpt()}}}) {
+			JobId: j.id, Attempt: j.attempt, Spec: j.spec, ResumeFrom: j.latestCkpt(),
+			// the estimate for the hardware this job is about to run on
+			EtaPrior: s.priorLocked(j, workerClassOf(best.caps, needG0))}}}) {
 			drop(best)
 			continue
 		}
 		j.workerID, j.workerName = best.id, best.name
 		j.offered = true
+		j.resumedAttempt = j.latestCkpt() != nil
 		j.slots = nil
 		best.running[j.id] = j
 		s.setStatusLocked(j, pb.JobStatus_OFFERED, "offered to "+best.name, nil)
-		// the job left the queue: index i now holds the next one
+		// the job left the queue: index i now holds the next one (in a reordered copy it does not)
+		if copied {
+			i++
+		}
 		v := views[best]
 		needC, needG := jobNeed(j)
 		v.freeCPU -= needC

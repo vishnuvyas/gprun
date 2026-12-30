@@ -79,6 +79,12 @@ type Config struct {
 	// stall or cancellation) just before the guest starts. Host calls that can block (lazy input
 	// reads) use it to give up when the run is being torn down.
 	OnRunContext func(ctx context.Context)
+	// OnGuestStart, if set, is called once when the module is compiled and the guest is about to run
+	// (so the caller can time the guest without the compilation, which a warm cache makes free).
+	OnGuestStart func()
+	// OnProgress, if set, is called on the guest's goroutine for every heartbeat(step, total) call
+	// (the event log coalesces them, this does not). It must return quickly. Used for the live ETA.
+	OnProgress func(step, total int64)
 	// NoOutputCapture stops the guest's stdout/stderr from being recorded in the event log
 	// (it is still passed through to the terminal). Capture is on whenever Rec is set.
 	NoOutputCapture bool
@@ -364,8 +370,8 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 	}
 	if regDev != nil && reg != nil {
 		var opts []abi.Option
-		if rec != nil {
-			opts = append(opts, abi.WithObserver(&guestObserver{rec: rec}))
+		if rec != nil || cfg.OnProgress != nil {
+			opts = append(opts, abi.WithObserver(&guestObserver{rec: rec, onProgress: cfg.OnProgress}))
 		}
 		if ctrl != nil {
 			opts = append(opts, abi.WithControl(ctrl))
@@ -384,6 +390,9 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 		return 1, fmt.Errorf("compiling %s: %w", p.Manifest.Entry, err)
 	}
 	rec.Emit("guest_start", map[string]any{"compile_ms": float64(time.Since(start).Microseconds()) / 1e3})
+	if cfg.OnGuestStart != nil {
+		cfg.OnGuestStart()
+	}
 
 	if ctrl != nil {
 		// A paused guest blocks at its next write, too.

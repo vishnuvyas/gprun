@@ -15,7 +15,7 @@ import (
 	"gpurun/internal/pb"
 )
 
-// Migration (DIST.md section 15). A migration moves a running job to another worker through a
+// Migration (DIST.md section 16). A migration moves a running job to another worker through a
 // checkpoint: STOP_REQUESTED on the source, the guest checkpoints and exits 75, the worker uploads the
 // checkpoint and reports result reason "stopped", and the server re-queues the job as a new attempt
 // that resumes from it. The job's lifecycle status stays RUNNING (while stopping) and then QUEUED

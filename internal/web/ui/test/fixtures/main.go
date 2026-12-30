@@ -303,18 +303,7 @@ func (s *State) init() {
 	s.recompute(now)
 }
 
-func (s *State) recompute(now time.Time) {
-	// slots, queue positions, health numbers
-	for _, w := range s.workers {
-		_ = w
-	}
-	pos := 1
-	for _, j := range s.jobs {
-		if j.Status == "queued" {
-			_ = pos
-		}
-	}
-}
+func (s *State) recompute(now time.Time) {}
 
 // ---------------------------------------------------------------- serialization
 
@@ -502,7 +491,7 @@ func (j *Job) logLine(seq int) map[string]any {
 		text = "\ttabbed\tcolumns\there   multiple   spaces   preserved"
 	default:
 		m := normalMsgs[int(h>>3)%len(normalMsgs)]
-		n := strings.Count(m, "%d")
+		n := strings.Count(m, "%")
 		args := make([]any, n)
 		for i := range args {
 			args[i] = int(h>>uint(i*3))%4096 + seq%100
@@ -1094,6 +1083,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8099", "listen address")
 	uiDir := flag.String("ui", "", "directory with the UI files (default: auto-detect internal/web/ui)")
 	needAuth := flag.Bool("auth", false, "require login with the fixture token (\""+fixtureToken+"\")")
+	stub := flag.Bool("stub-preview", true, "serve test/stub-player.js at /preview/player.js when ui/preview/player.js does not exist")
 	tickEvery := flag.Duration("tick", 1500*time.Millisecond, "state mutation period")
 	flag.Parse()
 	if *uiDir == "" {
@@ -1166,6 +1156,19 @@ func main() {
 			return
 		}
 		st.handleAPI(w, r)
+	})
+	mux.HandleFunc("/preview/player.js", func(w http.ResponseWriter, r *http.Request) {
+		real := filepath.Join(*uiDir, "preview", "player.js")
+		if _, err := os.Stat(real); err == nil {
+			http.ServeFile(w, r, real)
+			return
+		}
+		if *stub {
+			w.Header().Set("Content-Type", "text/javascript")
+			http.ServeFile(w, r, filepath.Join(*uiDir, "test", "stub-player.js"))
+			return
+		}
+		http.NotFound(w, r)
 	})
 	mux.Handle("/", http.FileServer(http.Dir(*uiDir)))
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

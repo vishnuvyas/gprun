@@ -1,0 +1,120 @@
+/* Design tokens. The theme is always resolved by js/theme.js to one concrete value on <html data-theme>:
+   light | dark | hc (high contrast). "system" follows prefers-color-scheme / prefers-contrast at runtime.
+   test/contrast.mjs parses THIS file and checks every foreground/background pair (WCAG 2.x ratios).
+   Status colors are decoration: every status also has a WORD, a glyph silhouette, a border style
+   and a fill tier (see css/app.css, js/glyphs.js). */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --surface: #f4f4f4;
+  --fg: #111111;
+  --fg-strong: #000000;
+  --fg-muted: #474747;
+  --link: #0b3d91;
+  --border: #595959;
+  --divider: #d0d0d0; /* decorative only; never the only cue for anything */
+  --focus: #0033cc;
+  --accent: #0b3d91;
+  --on-accent: #ffffff;
+  --inverse-bg: #000000;
+  --inverse-fg: #ffffff;
+  --mark-bg: #ffe14d;
+  --mark-fg: #000000;
+  --mark-cur-bg: #000000;
+  --mark-cur-fg: #ffffff;
+  --sel-bg: #dbe6ff;
+  --sel-fg: #000000;
+  --bar-fill: #1f1f1f;
+  --bar-track: #ffffff;
+  --st-succeeded: #2a7d3d;
+  --st-running: #1a5fb4;
+  --st-queued: #5e4b8b;
+  --st-paused: #8a4b00;
+  --st-failed: #4d0010;
+  --st-canceled: #444444;
+  --st-ok: #2a7d3d;
+  --st-warn: #7a5200;
+  --st-critical: #4d0010;
+  --st-unknown: #444444;
+  --st-online: #2a7d3d;
+  --st-offline: #4d0010;
+  --st-draining: #006060;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #121212;
+  --surface: #1e1e1e;
+  --fg: #f2f2f2;
+  --fg-strong: #ffffff;
+  --fg-muted: #c4c4c4;
+  --link: #8ab4ff;
+  --border: #9a9a9a;
+  --divider: #3a3a3a;
+  --focus: #ffd54a;
+  --accent: #8ab4ff;
+  --on-accent: #000000;
+  --inverse-bg: #ffffff;
+  --inverse-fg: #000000;
+  --mark-bg: #5c5000;
+  --mark-fg: #ffffff;
+  --mark-cur-bg: #ffffff;
+  --mark-cur-fg: #000000;
+  --sel-bg: #2b3f6b;
+  --sel-fg: #ffffff;
+  --bar-fill: #e8e8e8;
+  --bar-track: #121212;
+  --st-succeeded: #3f9f5a;
+  --st-running: #7db4ff;
+  --st-queued: #b9a6f0;
+  --st-paused: #ffb066;
+  --st-failed: #ffffff;
+  --st-canceled: #c8c8c8;
+  --st-ok: #3f9f5a;
+  --st-warn: #ffe066;
+  --st-critical: #ffffff;
+  --st-unknown: #c8c8c8;
+  --st-online: #3f9f5a;
+  --st-offline: #ffffff;
+  --st-draining: #66e0e0;
+}
+
+[data-theme="hc"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --surface: #000000;
+  --fg: #ffffff;
+  --fg-strong: #ffffff;
+  --fg-muted: #ffffff;
+  --link: #ffff66;
+  --border: #ffffff;
+  --divider: #808080;
+  --focus: #ffff00;
+  --accent: #ffff66;
+  --on-accent: #000000;
+  --inverse-bg: #ffffff;
+  --inverse-fg: #000000;
+  --mark-bg: #ffff00;
+  --mark-fg: #000000;
+  --mark-cur-bg: #000000;
+  --mark-cur-fg: #ffffff;
+  --sel-bg: #ffffff;
+  --sel-fg: #000000;
+  --bar-fill: #ffffff;
+  --bar-track: #000000;
+  --st-succeeded: #ffffff;
+  --st-running: #ffffff;
+  --st-queued: #ffffff;
+  --st-paused: #ffffff;
+  --st-failed: #ffffff;
+  --st-canceled: #ffffff;
+  --st-ok: #ffffff;
+  --st-warn: #ffffff;
+  --st-critical: #ffffff;
+  --st-unknown: #ffffff;
+  --st-online: #ffffff;
+  --st-offline: #ffffff;
+  --st-draining: #ffffff;
+}

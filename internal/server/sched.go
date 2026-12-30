@@ -99,47 +99,64 @@ func countShares(w *worker, roots []string) int {
 	return n
 }
 
-// queueReasonLocked explains why a queued job has not been offered yet, when the cause is a
-// missing share (the one requirement a submitter cannot see from the worker list alone).
+// queueReasonLocked explains why a queued job has not been offered yet, when the cause is one a
+// submitter cannot see from the worker list alone: a missing share, or slots (the job needs
+// more cpu slots than any worker has, or every suitable worker's slots are taken).
 func (s *Server) queueReasonLocked(j *job) string {
-	need := s.sharesFor(j).need
-	if len(need) == 0 {
-		return ""
-	}
-	connected, ok := 0, 0
-	for _, w := range s.workers {
-		if w.sess == nil || w.caps == nil {
-			continue
+	if need := s.sharesFor(j).need; len(need) > 0 {
+		connected, ok := 0, 0
+		for _, w := range s.workers {
+			if w.sess == nil || w.caps == nil {
+				continue
+			}
+			connected++
+			if hasShares(w, need) {
+				ok++
+			}
 		}
-		connected++
-		if hasShares(w, need) {
-			ok++
+		list := strings.Join(need, ", ")
+		switch {
+		case connected == 0:
+			return fmt.Sprintf("needs shared file share(s) %s; no worker is connected", list)
+		case ok == 0:
+			return fmt.Sprintf("needs shared file share(s) %s; none of the %d connected worker(s) advertise all of them", list, connected)
 		}
 	}
-	list := strings.Join(need, ", ")
-	switch {
-	case connected == 0:
-		return fmt.Sprintf("needs shared file share(s) %s; no worker is connected", list)
-	case ok == 0:
-		return fmt.Sprintf("needs shared file share(s) %s; none of the %d connected worker(s) advertise all of them", list, connected)
-	}
-	return ""
+	return s.slotReasonLocked(j)
 }
 
-// fits reports whether worker w may be offered job j now.
-func (s *Server) canOffer(j *job, w *worker, now time.Time) bool {
+// canOffer reports whether worker w may be offered job j now (shares included). v is w's slot
+// usage and res the slots held back on w for an older job (see scheduleLocked).
+func (s *Server) canOffer(j *job, w *worker, now time.Time, v slotView, res slotRes) bool {
 	if need := s.sharesFor(j).need; len(need) > 0 && (w.caps == nil || !hasShares(w, need)) {
 		return false
 	}
-	return fits(j, w, now)
+	return fitsRes(j, w, now, v, res)
 }
 
 // fits checks everything except shares.
-func fits(j *job, w *worker, now time.Time) bool {
-	if w.sess == nil || w.draining || w.caps == nil || len(w.running) >= w.maxJobs() {
+func fits(j *job, w *worker, now time.Time) bool { return fitsRes(j, w, now, w.slotView(), slotRes{}) }
+
+// fitsRes is fits with the worker's slot view and `res` slots held back for an older job.
+func fitsRes(j *job, w *worker, now time.Time, v slotView, res slotRes) bool {
+	if w.sess == nil || w.draining || w.caps == nil {
 		return false
 	}
 	if until, ok := j.cooldown[w.id]; ok && now.Before(until) {
+		return false
+	}
+	return matches(j, w) && slotsFree(j, w, v, res)
+}
+
+// matches checks every requirement that does not depend on what the worker is doing right now:
+// capabilities, labels, pinning and the slot capacity the worker has at all.
+func matches(j *job, w *worker) bool {
+	return w.caps != nil && slotsCapable(j, w) && matchesIgnoringSlots(j, w)
+}
+
+// matchesIgnoringSlots is matches without the slot-capacity condition.
+func matchesIgnoringSlots(j *job, w *worker) bool {
+	if w.caps == nil {
 		return false
 	}
 	r := j.spec.Requirements
@@ -163,9 +180,6 @@ func fits(j *job, w *worker, now time.Time) bool {
 		if r.MinCpuCores > cores {
 			return false
 		}
-	}
-	if r.MinGpuBufferBytes > 0 && (c.Gpu == nil || c.Gpu.MaxBufferSize < r.MinGpuBufferBytes) {
-		return false
 	}
 	if r.MinAbiVersion > c.AbiVersion {
 		return false
@@ -194,17 +208,23 @@ func (s *Server) better(j *job, a, b *worker) bool {
 }
 
 func better(j *job, a, b *worker) bool {
-	if !j.spec.GetRequirements().GetGpu() {
+	needC, needG := jobNeed(j)
+	if !needG {
 		ag, bg := a.caps.Gpu != nil, b.caps.Gpu != nil
 		if ag != bg {
 			return !ag
+		}
+		// Among GPU workers, do not strand GPU slots: a CPU job that leaves fewer cores than
+		// idle GPUs makes those GPUs unusable until it ends.
+		if sa, sb := strandedGPU(a, needC), strandedGPU(b, needC); sa != sb {
+			return sa < sb
 		}
 	}
 	if ma, mb := workerMem(a), workerMem(b); ma != mb {
 		return ma > mb
 	}
-	if len(a.running) != len(b.running) {
-		return len(a.running) < len(b.running)
+	if fa, fb := a.slotView().freeCPU, b.slotView().freeCPU; fa != fb {
+		return fa > fb
 	}
 	if a.name != b.name {
 		return a.name < b.name
@@ -212,52 +232,100 @@ func better(j *job, a, b *worker) bool {
 	return a.id < b.id
 }
 
-// scheduleLocked offers queued jobs, FIFO among those that fit, one offer per free worker slot.
+// scheduleLocked offers queued jobs, FIFO among those that fit, as long as workers have free
+// slots. A job that is blocked only because a worker lacks free CPU slots (a multi-core job
+// waiting for cores) reserves the free slots of the worker closest to fitting it, so younger
+// jobs cannot keep it waiting forever by always taking the slots that free up.
 func (s *Server) scheduleLocked() {
 	if len(s.queue) == 0 || s.closing {
 		return
 	}
 	now := s.now()
-	var cands []*worker
+	var live []*worker
+	views := map[*worker]slotView{}
 	for _, w := range s.workers {
-		if w.sess != nil && !w.draining && w.caps != nil && len(w.running) < w.maxJobs() {
-			cands = append(cands, w)
+		if w.sess != nil && !w.draining && w.caps != nil {
+			if v := w.slotView(); v.freeCPU > 0 {
+				live = append(live, w)
+				views[w] = v
+			}
 		}
 	}
-	for i := 0; i < len(s.queue) && len(cands) > 0; {
+	res := map[*worker]slotRes{}
+	drop := func(w *worker) {
+		for k, x := range live {
+			if x == w {
+				live = append(live[:k], live[k+1:]...)
+				return
+			}
+		}
+	}
+	for i := 0; i < len(s.queue) && len(live) > 0; {
 		j := s.queue[i]
 		var best *worker
-		for _, w := range cands {
-			if s.canOffer(j, w, now) && (best == nil || s.better(j, w, best)) {
+		for _, w := range live {
+			if s.canOffer(j, w, now, views[w], res[w]) && (best == nil || s.better(j, w, best)) {
 				best = w
 			}
 		}
 		if best == nil {
+			s.reserveLocked(j, live, now, views, res)
 			i++
 			continue
 		}
 		if !s.send(best.sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Offer{Offer: &pb.JobOffer{
 			JobId: j.id, Attempt: j.attempt, Spec: j.spec}}}) {
-			for k, w := range cands {
-				if w == best {
-					cands = append(cands[:k], cands[k+1:]...)
-					break
-				}
-			}
+			drop(best)
 			continue
 		}
 		j.workerID, j.workerName = best.id, best.name
 		j.offered = true
+		j.slots = nil
 		best.running[j.id] = j
 		s.setStatusLocked(j, pb.JobStatus_OFFERED, "offered to "+best.name, nil)
 		// the job left the queue: index i now holds the next one
-		if len(best.running) >= best.maxJobs() {
-			for k, w := range cands {
-				if w == best {
-					cands = append(cands[:k], cands[k+1:]...)
-					break
-				}
-			}
+		v := views[best]
+		needC, needG := jobNeed(j)
+		v.freeCPU -= needC
+		if needG {
+			v.freeGPU--
+		}
+		views[best] = v
+		if v.freeCPU <= 0 {
+			drop(best)
 		}
 	}
+}
+
+// reserveLocked holds back, for job j (which no worker could take), the free CPU slots of the
+// suitable worker that has the most of them, when the CPU slots are what j is waiting for.
+func (s *Server) reserveLocked(j *job, live []*worker, now time.Time, views map[*worker]slotView, res map[*worker]slotRes) {
+	needC, needG := jobNeed(j)
+	var target *worker
+	for _, w := range live {
+		if until, ok := j.cooldown[w.id]; ok && now.Before(until) {
+			continue
+		}
+		if need := s.sharesFor(j).need; len(need) > 0 && !hasShares(w, need) {
+			continue
+		}
+		if !matches(j, w) || views[w].freeCPU-res[w].cpu >= needC {
+			continue // cannot ever run it, or the cpu slots are not what blocks it
+		}
+		if target == nil || views[w].freeCPU-res[w].cpu > views[target].freeCPU-res[target].cpu ||
+			(views[w].freeCPU-res[w].cpu == views[target].freeCPU-res[target].cpu && s.better(j, w, target)) {
+			target = w
+		}
+	}
+	if target == nil {
+		return
+	}
+	r := res[target]
+	if free := views[target].freeCPU - r.cpu; free > 0 {
+		r.cpu += free
+	}
+	if needG && views[target].freeGPU-r.gpu > 0 {
+		r.gpu++
+	}
+	res[target] = r
 }

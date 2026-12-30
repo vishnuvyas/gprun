@@ -62,6 +62,7 @@ type job struct {
 	cancelReq   bool
 	orphaned    bool
 	orphanUntil time.Time
+	slots       *pb.SlotAssignment // what the job holds on its worker, as the worker reported it
 	cooldown    map[string]time.Time
 	roots       *shareRoots // lazily computed (see sharesFor)
 	log         *eventLog
@@ -142,6 +143,9 @@ func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
 	}
 	if j.offered {
 		info.Attempts = j.attempt
+	}
+	if isActive(j.status) || isTerminal(j.status) {
+		info.Slots = j.slots
 	}
 	if j.status == pb.JobStatus_QUEUED {
 		info.QueueReason = s.queueReasonLocked(j)
@@ -281,6 +285,7 @@ func (s *Server) requeueLocked(j *job, reason string, bump bool) {
 	}
 	j.workerID, j.workerName = "", ""
 	j.started = time.Time{}
+	j.slots = nil
 	j.orphaned = false
 	delete(s.orphans, j)
 	if bump {
@@ -442,6 +447,9 @@ func (s *Server) validateSpec(spec *pb.JobSpec) error {
 	if r := spec.Requirements; r != nil {
 		if len(r.Worker) > maxFieldLen {
 			return fmt.Errorf("requirements.worker too long")
+		}
+		if r.CpuSlots > maxSlots {
+			return fmt.Errorf("requirements.cpu_slots %d is more than the limit of %d", r.CpuSlots, maxSlots)
 		}
 		if err := checkStringMap("requirements.labels", r.Labels, maxLabels, maxLabelsBytes); err != nil {
 			return err
@@ -666,6 +674,9 @@ func (s *Server) workersInfo() *pb.WorkersResponse {
 		if !w.lastSeen.IsZero() {
 			wi.LastSeen = timestamppb.New(w.lastSeen)
 		}
+		v := w.slotView()
+		wi.CpuSlotsTotal, wi.CpuSlotsFree = uint32(v.totalCPU), uint32(v.freeCPU)
+		wi.GpuSlotsTotal, wi.GpuSlotsFree = uint32(v.totalGPU), uint32(v.freeGPU)
 		for id := range w.running {
 			wi.RunningJobIds = append(wi.RunningJobIds, id)
 		}

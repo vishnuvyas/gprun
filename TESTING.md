@@ -13,7 +13,8 @@ One package at a time (`-p 1`), wall time: `cmd/gpurun` ~12 min (the multi-proce
 suite: guests that run for tens of seconds on purpose, so that migration, pause and crash tests have
 a window to act in), `internal/runner` ~3 min, `internal/abi` ~1.5 min (compiling guests), then
 `internal/client` ~45 s, `internal/server` ~40 s, `internal/vfs` ~25 s; every other package is under
-15 s. `-p 2` overlaps the slow ones: the whole suite is about 14 minutes.
+15 s. `make test-race` (`-p 2`) measured 12 minutes wall for the whole suite, which is cmd/gpurun's time
+plus a little: that one package is the critical path.
 
 Go's default 10 minute per-binary timeout is not enough for `cmd/gpurun` under -race, which is why
 the Makefile passes `-timeout 45m` (the timeout lives in the Make target, not in the tests).

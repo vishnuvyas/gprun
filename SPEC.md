@@ -155,10 +155,22 @@ clearly alive while the GPU works through its backlog. A GPU that has stopped co
 gives no progress, so the clock runs out. A single kernel that itself runs longer than the limit also shows no
 progress until it finishes, so such packages must raise `heartbeat_timeout_seconds`.
 
-To make progress observable the wgpu backend submits recorded dispatches in **chunks** (initially 16 compute
-passes, adapting between 1 and 64 so a chunk takes roughly 0.1-2 s) instead of one batch at `sync`; a monitor
-goroutine waits for each submission and stamps its completion. Call order is unchanged. One consequence: if a
+To make progress observable the wgpu backend submits recorded dispatches in **chunks** (initially 8 compute
+passes, adapting between 1 and 64 so a chunk takes roughly 60 ms) instead of one batch at `sync`; a monitor
+goroutine polls the device (non-blocking) and stamps completions. Call order is unchanged. One consequence: if a
 `dispatch` fails validation, only the current unsubmitted chunk is discarded, earlier chunks have already run.
+
+**Bounded in flight.** wgpu-native's blocking wait gives up after 5 s yet reports the queue empty, after which
+queued work that depends on queue-write staging memory is silently lost (a training loop with ~40 queued steps
+lost every step after the 40th). The backend therefore never uses a blocking wait: all waits are polling loops.
+A non-blocking poll only observes "queue empty", so the host also bounds what it lets queue up: before a
+submission it blocks until the queue has drained when the unfinished passes are estimated to hold ~250 ms of GPU
+work (or 256 submissions, or 256 MB of queued writes). Progress stamps therefore arrive at least every ~250 ms
+while the GPU works, at a cost of one short GPU bubble per drain (under 1% in the 1000-step benchmark pattern).
+**Integrity canary.** Every submitted chunk ends with a one-thread pass that bumps an epoch counter; every
+`buffer_read` (and `sync`, at most every 50 ms) compares it with the number of chunks submitted. A mismatch means
+GPU work was lost: the call fails with `ErrDevice` ("GPU work was lost: N of M submitted chunks executed") and the
+device stays failed, instead of returning zeros.
 
 If the deadline passes the host terminates the guest and `gpurun` exits **125**:
 

@@ -332,14 +332,19 @@ func TestSingleflightConcurrentReaders(t *testing.T) {
 	c, _ := newCache(t, src, nil)
 	h := mustOpen(t, c, src, HandleOptions{})
 	var wg sync.WaitGroup
+	start := make(chan struct{}) // all readers are released together
 	for i := 0; i < 32; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			<-start
 			readCheck(t, h, data, 4*mib+i*100, 5000)
 		}(i)
 	}
-	time.Sleep(100 * time.Millisecond)
+	close(start)
+	// The fetch is under way (blocked at the gate); whether a reader joins that flight or arrives
+	// after it landed, exactly one fetch may result.
+	waitFor(t, "the fetch to start", func() bool { return src.calls.Load() == 1 })
 	close(src.gate)
 	wg.Wait()
 	if n := src.calls.Load(); n != 1 {
@@ -394,10 +399,10 @@ func TestReadAheadSequential(t *testing.T) {
 	for off := 0; off < 24*mib; off += step {
 		readCheck(t, h, data, off, step)
 		if off == 3*mib { // let read-ahead land
-			time.Sleep(50 * time.Millisecond)
+			waitIdle(t, h.e)
 		}
 	}
-	time.Sleep(50 * time.Millisecond)
+	waitIdle(t, h.e)
 	s := h.Snapshot()
 	if s.RAHits == 0 || s.RAFetched == 0 {
 		t.Fatalf("no read-ahead happened: %+v", s)
@@ -412,7 +417,7 @@ func TestReadAheadSequential(t *testing.T) {
 	for _, b := range []int{9, 2, 7, 0, 11, 4} {
 		readCheck(t, h2, data, b*4*mib+5, 10)
 	}
-	time.Sleep(50 * time.Millisecond)
+	waitIdle(t, h2.e)
 	if p, _, _ := c2.Has(src2.digest); p != 6 {
 		t.Errorf("random reads of 6 blocks left %d present (read-ahead leaked)", p)
 	}
@@ -510,20 +515,15 @@ func TestCancelUnblocksRead(t *testing.T) {
 	defer h.Close()
 	done := make(chan error, 1)
 	go func() { _, err := h.ReadAt(make([]byte, 10), 0); done <- err }()
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, "the fetch to reach the (closed) gate", func() bool { return src.calls.Load() == 1 })
 	select {
 	case <-done:
 		t.Fatal("read returned before cancel")
 	default:
 	}
 	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("err = %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancel did not unblock the read")
+	if err := <-done; !errors.Is(err, context.Canceled) { // a cancel that does not unblock hangs here
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -553,7 +553,7 @@ func TestLivenessAdvancesWithBytes(t *testing.T) {
 	}
 	start := time.Now()
 	readCheck(t, h, data, 0, 10)
-	if lp := h.LastProgress(); lp.Before(start) || time.Since(lp) > 5*time.Second {
+	if lp := h.LastProgress(); lp.Before(start) || lp.After(time.Now()) {
 		t.Fatalf("LastProgress %v", lp)
 	}
 }
@@ -706,20 +706,13 @@ func TestBackgroundFill(t *testing.T) {
 	c, _ := newCache(t, src, func(cfg *Config) { cfg.Store = store; cfg.Fill = true })
 	h := mustOpen(t, c, src, HandleOptions{})
 	readCheck(t, h, data, 9*mib, 10)
-	deadline := time.Now().Add(10 * time.Second)
-	for !store.Has(src.digest) {
-		if time.Now().After(deadline) {
-			p, tot, _ := c.Has(src.digest)
-			t.Fatalf("fill did not complete: %d/%d blocks", p, tot)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, "the background fill to promote the blob", func() bool { return store.Has(src.digest) })
 	// without --fill nothing is fetched beyond what is read
 	src2 := newFakeSource(t, data)
 	c2, _ := newCache(t, src2, nil)
 	h2 := mustOpen(t, c2, src2, HandleOptions{})
 	readCheck(t, h2, data, 9*mib, 10)
-	time.Sleep(100 * time.Millisecond)
+	waitIdle(t, h2.e)
 	if p, _, _ := c2.Has(src2.digest); p != 1 {
 		t.Fatalf("%d blocks present without fill", p)
 	}
@@ -749,4 +742,78 @@ func TestOpenErrors(t *testing.T) {
 	if _, err := New(Config{Dir: t.TempDir(), Source: src, BlockSize: 1000}); err == nil {
 		t.Error("block size not a multiple of the granule accepted")
 	}
+}
+
+// racingRemoveAll is os.RemoveAll with a flush forced into the middle of it: the directory's files
+// are already unlinked, then a flush runs (as the periodic flusher or a handle release may at any
+// moment), then the directory itself is removed. A flush that is allowed to write there leaves
+// meta.tmp/meta behind and the final rmdir fails. A flush that is excluded (it blocks until the
+// removal is over) cannot, so we give it a bounded chance to finish and carry on.
+func racingRemoveAll(e *entry, flushRan *atomic.Bool) func(string) error {
+	return func(dir string) error {
+		ents, _ := os.ReadDir(dir)
+		for _, d := range ents {
+			os.Remove(filepath.Join(dir, d.Name()))
+		}
+		e.markDirty()
+		done := make(chan struct{})
+		go func() { e.flush(); close(done) }()
+		select {
+		case <-done:
+			flushRan.Store(true)
+		case <-time.After(300 * time.Millisecond): // blocked behind the removal: the fixed behaviour
+		}
+		return os.Remove(dir) // the excluded flush finishes after we return and finds the entry dead
+	}
+}
+
+// Regression: a flush concurrent with promotion (or eviction after a whole-file mismatch) must not
+// write into the partial's directory while it is being removed.
+func TestPromotionExcludesConcurrentFlush(t *testing.T) {
+	for _, mismatch := range []bool{false, true} {
+		data := pattern(5 * mib)
+		src := newFakeSource(t, data)
+		if mismatch {
+			bad := append([]byte(nil), data...)
+			bad[mib] ^= 1
+			src = newFakeSource(t, bad)
+			src.digest = blobs.DigestBytes(data)
+			data = bad
+		}
+		store, _ := blobs.Open(t.TempDir())
+		c, _ := newCache(t, src, func(cfg *Config) { cfg.Store = store; cfg.FlushEvery = time.Hour })
+		h := mustOpen(t, c, src, HandleOptions{})
+		var ran atomic.Bool
+		c.removeAll = racingRemoveAll(h.e, &ran)
+		readCheck(t, h, data, 0, len(data))
+		err := h.Finish(context.Background())
+		if mismatch != (err != nil) {
+			t.Fatalf("mismatch=%v: Finish = %v", mismatch, err)
+		}
+		if _, err := os.Stat(c.dirOf(src.digest)); err == nil {
+			t.Errorf("mismatch=%v: partial directory remains (a flush wrote into it while it was removed; flush completed during removal: %v)", mismatch, ran.Load())
+		}
+		if c.Partials() != 0 {
+			t.Errorf("mismatch=%v: %d partials", mismatch, c.Partials())
+		}
+	}
+}
+
+// waitFor polls cond until it holds. There is no deadline of its own: a condition that never comes
+// true is a hang, reported by the go test timeout with every goroutine's stack.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for !cond() {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// waitIdle returns once no fetch, promotion or fill goroutine of e is running and nothing is in flight.
+func waitIdle(t *testing.T, e *entry) {
+	t.Helper()
+	waitFor(t, "the entry to go idle", func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.act == 0 && len(e.inflight) == 0
+	})
 }

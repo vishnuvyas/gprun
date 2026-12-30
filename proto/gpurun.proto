@@ -213,6 +213,10 @@ message JobSpec {
   // queue is FIFO by submit time. Changeable later with Jobs.SetPriority. (Field numbers 20+ are
   // used for this feature so concurrent additions to the message do not collide.)
   int32 priority = 20;
+  // Runtime-estimate features (DIST.md section 15): sizes, counts and hashes only, never file
+  // contents. Filled by `gpurun submit`; the server recomputes what it can from the spec. Field
+  // numbers 100+ are used by the ETA feature so concurrent additions do not collide.
+  EtaFeatures eta = 100;
 }
 
 // Server-side job status.
@@ -273,6 +277,106 @@ message JobInfo {
   // Current queue priority (JobSpec.priority at submit, then whatever Jobs.SetPriority set).
   // spec.priority is the value at submit time only.
   int32 priority = 40;
+  // Runtime and queue estimates (DIST.md section 15). Absent on jobs of a server that predates them.
+  EtaInfo eta = 100;
+}
+
+// ---------- ETA (DIST.md section 15) ----------
+
+// EtaHint is what the submitter or the package author knows about the runtime. expected_seconds
+// (`gpurun submit --expected-duration`) is the active runtime of the whole job; fixed_seconds and
+// seconds_per_input_mib come from the package manifest's "eta_hint". Zero = not given.
+message EtaHint {
+  double expected_seconds = 1;
+  double fixed_seconds = 2;
+  double seconds_per_input_mib = 3;
+}
+
+// EtaFeatures are the cheap, content-free facts about a job the estimator regresses on.
+message EtaFeatures {
+  uint32 version = 1;  // feature schema version (1)
+  string package_name = 2;
+  string package_version = 3;
+  uint64 wasm_bytes = 4;
+  string wasm_sha256 = 5;  // hex, of the wasm binary: same digest = same code
+  uint32 wasm_funcs = 6;   // defined + imported functions
+  repeated string gpu_imports = 7;  // functions imported from the "gpu" module (sorted)
+  uint32 memory_min_pages = 8;
+  uint32 memory_max_pages = 9;  // 0 = no maximum declared
+  bool simd = 10;
+  bool bulk_memory = 11;
+  bool atomics = 12;
+  uint32 shader_count = 13;  // *.wgsl files in the package
+  uint64 shader_bytes = 14;
+  uint32 max_workgroup_invocations = 15;  // largest @workgroup_size product found, 0 = none found
+  uint32 input_count = 16;
+  uint64 input_bytes = 17;           // all inputs (blob sizes; shared inputs by stat when known)
+  uint64 lazy_input_bytes = 18;      // the part of input_bytes that is lazy
+  uint64 shared_input_bytes = 19;    // the part that is read in place from a shared file share
+  uint32 inputs_unknown_size = 20;   // inputs whose size the submitter could not determine
+  string args_hash = 21;             // sha256 prefix of the guest args (identity only)
+  map<string, double> numeric = 22;  // numeric --param values and numeric guest args ("p.<key>", "a.<flag>"), at most 8
+  uint32 cpu_slots = 23;
+  bool gpu = 24;
+  EtaHint hint = 25;
+}
+
+// EtaEstimate is a runtime estimate. known=false means "we cannot say": the numbers are then 0.
+message EtaEstimate {
+  bool known = 1;
+  double p50_seconds = 2;  // median ACTIVE runtime (excludes queue and paused time)
+  double p80_seconds = 3;  // 80 % of runs should finish within this
+  string basis = 4;        // history-same-package | history-regression | heuristic | hint | none
+  uint32 n_samples = 5;
+  string confidence = 6;   // low | medium | high
+  string detail = 7;       // how it was computed and how good the fit was
+  string worker_class = 8; // the hardware class the estimate is for ("" = pooled)
+}
+
+// EtaMark is the prediction made when a run first crossed a progress fraction (0.25/0.5/0.75).
+message EtaMark {
+  double fraction = 1;
+  double predicted_total_seconds = 2;  // active runtime so far + the estimated remaining time then
+}
+
+// JobProgress is the worker's live ETA of a running job (reported every 10-30 s and on pause/resume).
+message JobProgress {
+  string job_id = 1;
+  uint32 attempt = 2;
+  double elapsed_active_s = 3;   // time the guest has actually been running: staging and paused time excluded
+  bool has_fraction = 4;
+  double fraction = 5;           // 0..1 from the guest's heartbeat(step, total), when it reports a total
+  bool remaining_known = 6;
+  double remaining_p50_s = 7;
+  double remaining_p80_s = 8;
+  string basis = 9;              // progress | prior | blend
+  int64 step = 10;
+  int64 total = 11;
+  repeated EtaMark marks = 12;   // predictions at 25/50/75 % (only the ones reached)
+  double paused_s = 13;          // paused time so far, informational
+  google.protobuf.Timestamp reported = 14;  // set by the server on receipt
+}
+
+// QueueEta is the best-effort simulation of when a QUEUED job will start and finish.
+message QueueEta {
+  bool known = 1;               // start is known (an estimate, not a promise)
+  double start_p50_s = 2;       // seconds after `computed`
+  double start_p80_s = 3;
+  bool finish_known = 4;
+  double finish_p50_s = 5;
+  double finish_p80_s = 6;
+  string basis = 7;             // what the simulation rested on (history..., prior, live)
+  string confidence = 8;        // low | medium | high
+  string detail = 9;            // what was assumed, or why it is unknown
+  google.protobuf.Timestamp computed = 10;
+}
+
+// EtaInfo groups every estimate of one job.
+message EtaInfo {
+  EtaEstimate prior = 1;        // whole-run active runtime, made at submit (refreshed when offered to a worker)
+  JobProgress live = 2;         // latest live report while the job runs
+  QueueEta queue = 3;           // while QUEUED (computed on request, never stored)
+  double actual_active_s = 4;   // after the run: what it really took (0 = not finished / unknown)
 }
 
 // ---------- Jobs service (submitters) ----------
@@ -302,6 +406,27 @@ service Jobs {
   // wait_timeout_s > 0, waits for it to be committed and uploaded.
   rpc Checkpoint(CheckpointJobRequest) returns (CheckpointJobResponse);
   rpc Checkpoints(JobRef) returns (CheckpointsResponse);
+  // EtaReport compares the estimates made for finished jobs with what they took (DIST.md section 15).
+  rpc EtaReport(EtaReportRequest) returns (EtaReportResponse);
+}
+
+message EtaReportRequest {
+  string package = 1;  // empty = every package
+}
+message EtaReportRow {
+  string package = 1;
+  string basis = 2;     // basis of the prior estimate
+  string stage = 3;     // prior | live25 | live50 | live75
+  uint32 n = 4;
+  double mape = 5;      // mean |predicted - actual| / actual of the median estimate
+  double bias = 6;      // mean (predicted - actual) / actual: > 0 = too pessimistic, < 0 = too optimistic
+  bool has_coverage = 7;
+  double p80_coverage = 8;  // fraction of runs that finished within the predicted p80 (prior stage only)
+}
+message EtaReportResponse {
+  repeated EtaReportRow rows = 1;
+  uint32 runs = 2;      // finished runs in the history the report covers
+  string note = 3;      // e.g. "run history is only kept by the sqlite store"
 }
 
 message PauseRequest {
@@ -435,6 +560,7 @@ message WorkerMessage {
     JobResult result = 6;
     Goodbye goodbye = 7;
     CheckpointCommitted checkpoint_committed = 8;
+    JobProgress progress = 100;
   }
 }
 
@@ -506,6 +632,20 @@ message JobResult {
   repeated OutputFile outputs = 7;  // all already uploaded via Blobs.Put
   bool outputs_partial = 8;         // job did not finish cleanly; these are whatever was in /out
   uint64 events_dropped = 9;        // live events dropped under backpressure (the worker's local log has them)
+  // ETA bookkeeping (DIST.md section 15; field numbers 100+). active_ms is the guest's run time
+  // without paused time (elapsed_ms includes it).
+  uint64 active_ms = 100;
+  EtaNode node = 101;
+  repeated EtaMark marks = 102;
+}
+
+// EtaNode is what the worker adds to the job's features: the hardware the run used.
+message EtaNode {
+  uint32 cpu_cores = 1;
+  string arch = 2;
+  string os = 3;
+  string gpu_name = 4;         // the GPU of the job's GPU slot; empty for a job without one
+  string gpu_device_type = 5;
 }
 
 message Goodbye {
@@ -561,6 +701,9 @@ message JobOffer {
   // Set when this attempt continues a previous one: the worker downloads the checkpoint's blobs,
   // populates /ckpt with them and puts `resume` in /job/spec.json (DIST.md section 14).
   CheckpointRef resume_from = 4;
+  // The server's estimate of the job's active runtime on this worker (DIST.md section 15); the
+  // worker blends it with the guest's progress for the live ETA. Unset/known=false = no prior.
+  EtaEstimate eta_prior = 100;
 }
 
 message Cancel {

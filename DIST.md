@@ -634,7 +634,7 @@ Pause blocks the guest at its next host call (SPEC.md lists which), because a ru
   `PAUSING`; `jobs pause --pause-timeout 30s` makes the *worker* give up after that long, report the reason in a
   `JobState.note`, emit `pause_failed`, and let the job run on (the server clears the pause: status RUNNING with the
   reason in the `job_state` event). Pause is not a checkpoint: a paused job can be cancelled or resumed, nothing more. A
-  worker or server restart does not lose the pause: the server persists `PAUSING/PAUSED` in `JobInfo.status` and the
+  server restart or a worker reconnect does not lose the pause: the server persists `PAUSING/PAUSED` in `JobInfo.status` and the
   reattach handshake reconciles both sides (`reconcile`: it re-sends PauseJob/ResumeJob until they agree).
 
 ### 12.3 Checkpoint format

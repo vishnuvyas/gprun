@@ -22,6 +22,9 @@ import (
 	"gpurun/internal/gpu"
 )
 
+// pausableCache shares the compiled guest between tests (compiling it under -race takes many seconds).
+var pausableCache = wazero.NewCompilationCache()
+
 var (
 	pausableOnce sync.Once
 	pausableWasm []byte
@@ -69,8 +72,11 @@ func (l *lockedBuf) ticks() int     { return strings.Count(l.String(), "tick ") 
 func startPausable(t *testing.T, ctx context.Context, c *ctl.Control, ckptDir string, args ...string) (out *lockedBuf, done chan error) {
 	t.Helper()
 	wasm := buildPausable(t)
-	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigCompiler().WithCloseOnContextDone(true))
-	t.Cleanup(func() { rt.Close(context.Background()) })
+	ctx, cancel := context.WithCancel(ctx)
+	rt := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigCompiler().WithCloseOnContextDone(true).WithCompilationCache(pausableCache))
+	finished := make(chan struct{})
+	// The guest goroutine must be over before the runtime goes away, whatever the test did.
+	t.Cleanup(func() { cancel(); <-finished; rt.Close(context.Background()) })
 	wasi_snapshot_preview1.MustInstantiate(ctx, rt)
 	var opts []Option
 	if c != nil {
@@ -86,6 +92,7 @@ func startPausable(t *testing.T, ctx context.Context, c *ctl.Control, ckptDir st
 	}
 	done = make(chan error, 1)
 	go func() {
+		defer close(finished)
 		_, err := rt.InstantiateWithConfig(ctx, wasm, cfg)
 		done <- err
 	}()
@@ -94,7 +101,7 @@ func startPausable(t *testing.T, ctx context.Context, c *ctl.Control, ckptDir st
 
 func waitFor(t *testing.T, what string, f func() bool) {
 	t.Helper()
-	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		if f() {
 			return
 		}

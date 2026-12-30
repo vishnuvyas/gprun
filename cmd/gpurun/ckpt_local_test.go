@@ -211,3 +211,38 @@ func TestLocalCkptFlagErrors(t *testing.T) {
 		t.Errorf("unsupported package: %d %q", code, se)
 	}
 }
+
+// The GPU variant of ckptdemo against the fake device (which stores buffers but does not run
+// shaders): this checks the plumbing only (SaveBuffer reads the buffer back into /ckpt, LoadBuffer
+// restores it, the run resumes and finishes); the bit-identical claim for real shaders needs a real GPU.
+func TestLocalGPUVariantPlumbing(t *testing.T) {
+	tar := ckptDemoPackage(t)
+	d := t.TempDir()
+	ck := filepath.Join(d, "ck")
+	args := []string{"-gpu", "-steps", "40", "-every", "10", "-n", "300"}
+	code, so, se := localRun(t, append([]string{"--ckpt-dir", filepath.Join(d, "ck0"), "--out", filepath.Join(d, "o0"), tar, "--"}, args...)...)
+	if code != 0 {
+		t.Fatalf("baseline: %d\n%s\n%s", code, so, se)
+	}
+	want := readFile(t, filepath.Join(d, "o0", "digest.txt"))
+	code, so, se = localRun(t, append([]string{"--ckpt-dir", ck, "--out", filepath.Join(d, "o1"), tar, "--"}, append(args, "-crash-at", "25")...)...)
+	if code != 9 {
+		t.Fatalf("crash run: %d\n%s\n%s", code, so, se)
+	}
+	m, err := ckpt.Latest(filepath.Join(ck, "manifests"), nil)
+	if err != nil || m.Step != 20 || len(m.Files) != 2 {
+		t.Fatalf("checkpoint after the crash: %v %+v", err, m)
+	}
+	for _, f := range m.Files {
+		if f.Path == "x.f32" && f.Size != 300*4 {
+			t.Errorf("SaveBuffer wrote %d bytes, want %d", f.Size, 300*4)
+		}
+	}
+	code, so, se = localRun(t, append([]string{"--ckpt-dir", ck, "--resume", "--out", filepath.Join(d, "o2"), tar, "--"}, append(args, "-crash-at", "25")...)...)
+	if code != 0 || !strings.Contains(so, "resumed from checkpoint 2 at step 20") {
+		t.Fatalf("resume: %d\n%s\n%s", code, so, se)
+	}
+	if got := readFile(t, filepath.Join(d, "o2", "digest.txt")); got != want {
+		t.Fatalf("digest %s vs %s", got, want)
+	}
+}

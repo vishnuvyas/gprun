@@ -18,3 +18,13 @@ The host kills a guest (exit 125) that shows no sign of life for `heartbeat_time
 GPU phases), or the GPU completing submitted work (so waiting on a long backlog is fine, but a single kernel
 longer than the limit needs a bigger limit). GPU calls that complete nothing do not count. Put it inside long CPU loops (see the CPU verification
 loops in `examples/*`). It is cheap, so calling it once per outer-loop iteration is fine.
+
+## Pause, checkpoints and resume (optional)
+A host can pause a run (it blocks at your next host call: `gpu.Heartbeat`, GPU calls, `time.Sleep`, `fmt.Println`...), ask
+for a checkpoint, and restart a lost run from its latest checkpoint. The host cannot snapshot wasm, so **you** save
+your state into `/ckpt` and call `gpu.Checkpoint(step, meta)`; on a restart `gpu.Resume()` says so and `/ckpt` holds the files.
+Declare `"checkpoint": {"supported": true}` in the manifest. `gpu.ShouldCheckpoint()` is true when the host (a user, or
+`submit --checkpoint-every`) wants one; `gpu.ShouldStop()` means checkpoint and `gpu.ExitStopped()` (exit 75).
+`gpu.SaveBuffer(name, buf)` / `gpu.LoadBuffer(name, buf)` move a GPU buffer to/from `/ckpt/<name>`. A checkpoint-capable
+guest that never touches the GPU runs on a CPU-only worker. Example: `examples/ckptdemo` (CPU and `-gpu` variants; a resumed run
+is bit-identical to an uninterrupted one). Local: `gpurun run --ckpt-dir ck pkg.tar` then `--resume`; see SPEC.md.

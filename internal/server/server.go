@@ -42,15 +42,16 @@ type Server struct {
 	tstore  *trackStore
 	blobSvc *blobs.Service
 
-	mu       sync.Mutex
-	jobs     map[string]*job
-	order    []*job // by created time ascending
-	queue    []*job // QUEUED jobs, FIFO
-	workers  map[string]*worker
-	orphans  map[*job]struct{}
-	sessions map[*session]struct{}
-	closing  bool
-	closed   bool // Close finished: no more disk writes
+	mu        sync.Mutex
+	jobs      map[string]*job
+	order     []*job // by created time ascending
+	queue     []*job // QUEUED jobs, FIFO
+	workers   map[string]*worker
+	orphans   map[*job]struct{}
+	migrating map[*job]struct{} // jobs with an active migration (migrate.go): STOPPING, KILLING or HANDOFF
+	sessions  map[*session]struct{}
+	closing   bool
+	closed    bool // Close finished: no more disk writes
 
 	wakeCh    chan struct{}
 	closingCh chan struct{}
@@ -103,7 +104,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, log: cfg.Logger, now: cfg.Now,
-		jobs: map[string]*job{}, workers: map[string]*worker{}, orphans: map[*job]struct{}{},
+		jobs: map[string]*job{}, workers: map[string]*worker{}, orphans: map[*job]struct{}{}, migrating: map[*job]struct{}{},
 		sessions: map[*session]struct{}{}, wakeCh: make(chan struct{}, 1), closingCh: make(chan struct{}),
 		blobUse: map[string]time.Time{}, blobDirty: map[string]struct{}{},
 	}
@@ -278,6 +279,7 @@ func (s *Server) tick() {
 	if len(s.queue) > 0 {
 		s.wake() // cooldowns may have expired
 	}
+	s.migrationTickLocked(now)
 	s.mu.Unlock()
 
 	s.retainMu.Lock()
@@ -310,7 +312,10 @@ func (s *Server) loadJobs() error {
 			attempt: rec.Attempt, offered: rec.Offered, lost: rec.Lost, maxAttempts: rec.MaxAttempts,
 			exitCode: info.ExitCode, reason: info.Reason, errMsg: info.Error, outputs: info.Outputs,
 			cancelReq: rec.CancelReq, slots: info.Slots, ckpts: info.Checkpoints, priority: info.Priority, events: rec.Events,
-			notify: make(chan struct{})}
+			mig: info.Migration, attempts: info.AttemptHistory, notify: make(chan struct{})}
+		if j.mig != nil && j.mig.State == pb.MigrationState_MIGRATION_NONE {
+			j.mig = nil
+		}
 		if j.status == pb.JobStatus_PAUSING || j.status == pb.JobStatus_PAUSED {
 			// Pause is not a lifecycle status (pause.go): the job is RUNNING and a pause is wanted.
 			j.pause = pauseState{wanted: true, workerPhase: pb.JobPhase_PHASE_PAUSING}

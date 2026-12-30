@@ -324,9 +324,15 @@ func (s *Server) onCheckpointCommitted(sess *session, c *pb.CheckpointCommitted)
 		s.log.Warn("ignoring a checkpoint report", "job", j.id, "invalid", bad, "missing_blobs", len(missing))
 		return nil
 	}
+	s.adoptCkptLocked(j, ref)
+	return nil
+}
+
+// adoptCkptLocked records a validated, fully uploaded checkpoint in the job (false: already known).
+func (s *Server) adoptCkptLocked(j *job, ref *pb.CheckpointRef) bool {
 	for _, have := range j.ckpts {
 		if have.CheckpointId == ref.CheckpointId {
-			return nil // a resend
+			return false // a resend
 		}
 	}
 	ref = proto.Clone(ref).(*pb.CheckpointRef)
@@ -348,7 +354,7 @@ func (s *Server) onCheckpointCommitted(sess *session, c *pb.CheckpointCommitted)
 	s.persistLocked(j)
 	j.ckptNotifyLocked()
 	s.log.Info("checkpoint committed", "job", j.id, "seq", ref.Seq, "step", ref.Step, "bytes", ref.TotalSize, "kept", len(j.ckpts))
-	return nil
+	return true
 }
 
 // releaseCkptBlobsLocked removes the blobs of dropped checkpoints that nothing else references.

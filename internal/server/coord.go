@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"gpurun/internal/blobs"
+	"gpurun/internal/ckpt"
 	"gpurun/internal/pb"
 )
 
@@ -37,8 +38,18 @@ type worker struct {
 	connectedSince time.Time
 	lastSeen       time.Time
 	running        map[string]*job // jobs assigned to this worker (OFFERED..UPLOADING, incl. orphaned)
-	draining       bool
+	draining       bool            // the worker said Goodbye (shutting down)
+	// Operator drain (migrate.go): no new offers; with drainMigrate the migratable jobs are moved away.
+	drainReq     bool
+	drainMigrate bool
+	drainRestart bool
+	drainForce   bool
+	drainTimeout time.Duration
+	drainSkip    map[string]string // job id -> why it cannot be migrated (left to finish)
 }
+
+// noNewWork is true while the worker must not be offered jobs.
+func (w *worker) noNewWork() bool { return w.draining || w.drainReq }
 
 func (w *worker) maxJobs() int {
 	if w.caps == nil || w.caps.MaxConcurrentJobs == 0 {
@@ -268,6 +279,9 @@ func (s *Server) advanceLocked(j *job, p pb.JobPhase, reason string) {
 	if target >= pb.JobStatus_RUNNING && j.started.IsZero() {
 		j.started = s.now()
 	}
+	if target >= pb.JobStatus_RUNNING && j.mig != nil && j.mig.State == pb.MigrationState_MIGRATION_HANDOFF {
+		s.migrationResumedLocked(j) // before the state change, so both are persisted together
+	}
 	s.setStatusLocked(j, target, reason, nil)
 }
 
@@ -278,6 +292,8 @@ func (s *Server) onJobAckLocked(w *worker, a *pb.JobAck) {
 		return
 	}
 	if a.Accepted {
+		s.openAttemptLocked(j)
+		s.migrationAcceptedLocked(j, w)
 		s.setStatusLocked(j, pb.JobStatus_STAGING, "accepted", nil)
 		return
 	}
@@ -406,6 +422,7 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 			s.send(sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Cancel{Cancel: &pb.Cancel{
 				JobId: j.id, Attempt: j.attempt, Reason: "canceled by request"}}})
 		}
+		s.reconcileMigrationLocked(j)
 	}
 	// Results the worker will (re)send for jobs it no longer runs.
 	unacked := map[string]bool{}
@@ -492,6 +509,8 @@ func (s *Server) abandonLocked(j *job, why string) {
 	j.orphaned = false
 	delete(s.orphans, j)
 	j.lost++
+	j.endWhy = "worker_lost"
+	s.migrationSourceLostLocked(j)
 	switch {
 	case j.cancelReq:
 		s.finishCanceledLocked(j, "worker lost after cancel request")
@@ -534,6 +553,20 @@ func (s *Server) onResult(sess *session, r *pb.JobResult) error {
 		}
 	}
 
+	var ckptBad string
+	var ckptMissing []string
+	if ref := r.GetCheckpoint(); ref != nil && r.Reason == "stopped" {
+		if err := ckpt.ValidateRef(ref); err != nil {
+			ckptBad = err.Error()
+		} else {
+			for _, d := range ckpt.AllDigests(ref) {
+				if !s.tstore.Has(d) {
+					ckptMissing = append(ckptMissing, d)
+				}
+			}
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	w := sess.w
@@ -552,6 +585,10 @@ func (s *Server) onResult(sess *session, r *pb.JobResult) error {
 	if j == nil || j.workerID != w.id || j.attempt != r.Attempt || !isActive(j.status) {
 		s.log.Info("discarding result for abandoned attempt", "worker", w.name, "job", r.JobId, "attempt", r.Attempt)
 		ack(true, nil)
+		return nil
+	}
+	if r.Reason == "stopped" || (r.Reason == "canceled" && !j.cancelReq && j.mig != nil && j.mig.State == pb.MigrationState_MIGRATION_KILLING) {
+		s.onStoppedResultLocked(w, j, r, ack, ckptBad, ckptMissing)
 		return nil
 	}
 	if r.Reason == "worker_shutdown" {

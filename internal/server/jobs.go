@@ -71,6 +71,12 @@ type job struct {
 	priority    int32       // queue priority (higher first); starts as spec.priority, changed by SetPriority
 	events      uint64      // number of events stored for the job (== seq of the last one)
 	notify      chan struct{}
+
+	// Migration (migrate.go).
+	mig       *pb.MigrationInfo   // nil = not migrating
+	attempts  []*pb.AttemptRecord // started attempts, oldest first
+	endWhy    string              // end reason for the attempt record closed by the next requeue/terminal change
+	stopAcked bool                // the worker acknowledged the StopJob of the current migration (not persisted)
 }
 
 func isTerminal(st pb.JobStatus) bool {
@@ -138,6 +144,13 @@ func (s *Server) baseInfoLocked(j *job) *pb.JobInfo {
 		Outputs:      j.outputs,
 		LastEventSeq: j.events,
 		Priority:     j.priority,
+		RetriesUsed:  uint32(j.lost),
+	}
+	if j.mig != nil {
+		info.Migration = proto.Clone(j.mig).(*pb.MigrationInfo)
+	}
+	for _, a := range j.attempts {
+		info.AttemptHistory = append(info.AttemptHistory, proto.Clone(a).(*pb.AttemptRecord))
 	}
 	if j.offered {
 		info.Attempts = j.attempt
@@ -159,6 +172,12 @@ func (s *Server) infoLocked(j *job, qpos uint32) *pb.JobInfo {
 	info.QueuePosition = qpos
 	if j.status == pb.JobStatus_QUEUED {
 		info.QueueReason = s.queueReasonLocked(j)
+		if note := s.migrationReasonLocked(j); note != "" {
+			if info.QueueReason != "" {
+				note += "; " + info.QueueReason
+			}
+			info.QueueReason = note
+		}
 	}
 	return info
 }
@@ -239,6 +258,12 @@ func (s *Server) setStatusLocked(j *job, st pb.JobStatus, reason string, extra f
 		j.pause.reset()
 		j.orphaned = false
 		delete(s.orphans, j)
+		if j.mig != nil {
+			s.clearMigrationLocked(j, "migrate_canceled", "the job ended ("+st.String()+") before the migration completed")
+		}
+	}
+	if (isTerminal(st) || st == pb.JobStatus_QUEUED) && old != pb.JobStatus_QUEUED {
+		s.closeAttemptLocked(j, st)
 	}
 	s.emitStateLocked(j, reason, extra)
 	err := s.persistLocked(j)
@@ -538,6 +563,12 @@ func (j *jobsSvc) Checkpoint(ctx context.Context, req *pb.CheckpointJobRequest) 
 func (j *jobsSvc) Checkpoints(ctx context.Context, req *pb.JobRef) (*pb.CheckpointsResponse, error) {
 	return j.s.listCheckpoints(req)
 }
+func (j *jobsSvc) Migrate(ctx context.Context, req *pb.MigrateRequest) (*pb.MigrateResponse, error) {
+	return j.s.migrate(req)
+}
+func (j *jobsSvc) DrainWorker(ctx context.Context, req *pb.DrainWorkerRequest) (*pb.DrainWorkerResponse, error) {
+	return j.s.drainWorker(req)
+}
 func (j *jobsSvc) Watch(req *pb.WatchRequest, stream pb.Jobs_WatchServer) error {
 	return j.s.watch(req, stream)
 }
@@ -758,7 +789,7 @@ func (s *Server) workersInfo() *pb.WorkersResponse {
 	defer s.mu.Unlock()
 	resp := &pb.WorkersResponse{}
 	for _, w := range s.workers {
-		wi := &pb.WorkerInfo{WorkerId: w.id, Name: w.name, Connected: w.sess != nil}
+		wi := &pb.WorkerInfo{WorkerId: w.id, Name: w.name, Connected: w.sess != nil, Draining: w.noNewWork(), DrainMigrate: w.drainReq && w.drainMigrate}
 		if w.caps != nil {
 			c := proto.Clone(w.caps).(*pb.Capabilities)
 			if w.avail != nil {
@@ -780,7 +811,11 @@ func (s *Server) workersInfo() *pb.WorkersResponse {
 			if st := effStatus(j); st == pb.JobStatus_PAUSING || st == pb.JobStatus_PAUSED {
 				wi.PausedJobIds = append(wi.PausedJobIds, id)
 			}
+			if j.mig != nil {
+				wi.MigratingJobIds = append(wi.MigratingJobIds, id)
+			}
 		}
+		sort.Strings(wi.MigratingJobIds)
 		sort.Strings(wi.RunningJobIds)
 		sort.Strings(wi.PausedJobIds)
 		resp.Workers = append(resp.Workers, wi)

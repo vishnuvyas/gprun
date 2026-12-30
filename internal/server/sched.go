@@ -169,7 +169,7 @@ func fits(j *job, w *worker, now time.Time) bool { return fitsRes(j, w, now, w.s
 
 // fitsRes is fits with the worker's slot view and `res` slots held back for an older job.
 func fitsRes(j *job, w *worker, now time.Time, v slotView, res slotRes) bool {
-	if w.sess == nil || w.draining || w.caps == nil {
+	if w.sess == nil || w.noNewWork() || w.caps == nil {
 		return false
 	}
 	if until, ok := j.cooldown[w.id]; ok && now.Before(until) {
@@ -187,6 +187,9 @@ func matches(j *job, w *worker) bool {
 // matchesIgnoringSlots is matches without the slot-capacity condition.
 func matchesIgnoringSlots(j *job, w *worker) bool {
 	if w.caps == nil {
+		return false
+	}
+	if !migrationAllows(j, w) {
 		return false
 	}
 	r := j.spec.Requirements
@@ -274,7 +277,7 @@ func (s *Server) scheduleLocked() {
 	var live []*worker
 	views := map[*worker]slotView{}
 	for _, w := range s.workers {
-		if w.sess != nil && !w.draining && w.caps != nil {
+		if w.sess != nil && !w.noNewWork() && w.caps != nil {
 			if v := w.slotView(); v.freeCPU > 0 {
 				live = append(live, w)
 				views[w] = v

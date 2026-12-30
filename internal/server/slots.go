@@ -146,7 +146,7 @@ func (s *Server) slotReasonLocked(j *job) string {
 	needC, needG := jobNeed(j)
 	var capable []*worker // connected workers that match everything but slot usage
 	for _, w := range s.workers {
-		if w.sess != nil && w.caps != nil && !w.draining && matchesIgnoringSlots(j, w) {
+		if w.sess != nil && w.caps != nil && !w.noNewWork() && matchesIgnoringSlots(j, w) {
 			capable = append(capable, w)
 		}
 	}

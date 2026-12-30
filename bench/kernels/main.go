@@ -178,13 +178,13 @@ func main() {
 
 	// ---- buffer sets ----
 	type set struct {
-		act   [4]gpu.Handle // N*D  (a0..a3)
-		ff    [2]gpu.Handle // N*FF
-		qkv   gpu.Handle    // N*3D
-		P, dS gpu.Handle    // BH*T*T
-		logit gpu.Handle    // N*V
-		stats gpu.Handle    // 2N
-		rowl  gpu.Handle
+		act       [4]gpu.Handle // N*D  (a0..a3)
+		ff        [2]gpu.Handle // N*FF
+		qkv, dqkv gpu.Handle    // N*3D
+		P, dS     gpu.Handle    // BH*T*T
+		logit     gpu.Handle    // N*V
+		stats     gpu.Handle    // 2N
+		rowl      gpu.Handle
 	}
 	sets := make([]set, KSETS)
 	for i := range sets {
@@ -196,6 +196,7 @@ func main() {
 			s.ff[j] = buf(N * FF)
 		}
 		s.qkv = buf(N * 3 * D)
+		s.dqkv = buf(N * 3 * D)
 		s.P = buf(BH * T * T)
 		s.dS = buf(BH * T * T)
 		s.logit = buf(N * V)
@@ -302,8 +303,8 @@ func main() {
 	mmk("attn_dP dO V^T [128 x 256x256x64] causal-tiles", "attn_bwd", 6, func(s *set) abcr { return abcr{s.act[0], s.qkv, s.dS, 0} }, T, T, 64, 0, D, 1, 2*D, 1, 3*D, 0, T, 0, hd, 1, BH, f4(2*N*D+BH*T*T)/2, "")
 	elem("sm_bwd [32768 rows x256]", "attn_bwd", 6, "sm_bwd", BH*T, f4(3*BH*T*T), func(s *set) []gpu.Binding { return bind(1, s.P, 2, s.dS) })
 	mmk("attn_dV P^T dO [128 x 256x64x256]", "attn_bwd", 6, func(s *set) abcr { return abcr{s.P, s.act[0], s.qkv, 0} }, T, 64, T, 0, 1, T, 0, D, 1, 2*D, 3*D, 0, [6]int{HTT, T * T, T * D, 64, T * 3 * D, 64}, 3, BH, f4(BH*T*T+2*N*D)/2, "")
-	mmk("attn_dQ dS K [128 x 256x64x256]", "attn_bwd", 6, func(s *set) abcr { return abcr{s.dS, s.qkv, s.qkv, 0} }, T, 64, T, 0, T, 1, D, 3*D, 1, 0, 3*D, 0, [6]int{HTT, T * T, T * 3 * D, 64, T * 3 * D, 64}, 2, BH, f4(BH*T*T+2*N*D)/2, "")
-	mmk("attn_dK dS^T Q [128 x 256x64x256]", "attn_bwd", 6, func(s *set) abcr { return abcr{s.dS, s.qkv, s.qkv, 0} }, T, 64, T, 0, 1, T, 0, 3*D, 1, D, 3*D, 0, [6]int{HTT, T * T, T * 3 * D, 64, T * 3 * D, 64}, 3, BH, f4(BH*T*T+2*N*D)/2, "")
+	mmk("attn_dQ dS K [128 x 256x64x256]", "attn_bwd", 6, func(s *set) abcr { return abcr{s.dS, s.qkv, s.dqkv, 0} }, T, 64, T, 0, T, 1, D, 3*D, 1, 0, 3*D, 0, [6]int{HTT, T * T, T * 3 * D, 64, T * 3 * D, 64}, 2, BH, f4(BH*T*T+2*N*D)/2, "")
+	mmk("attn_dK dS^T Q [128 x 256x64x256]", "attn_bwd", 6, func(s *set) abcr { return abcr{s.dS, s.qkv, s.dqkv, 0} }, T, 64, T, 0, 1, T, 0, 3*D, 1, D, 3*D, 0, [6]int{HTT, T * T, T * 3 * D, 64, T * 3 * D, 64}, 3, BH, f4(BH*T*T+2*N*D)/2, "")
 	// ---- LN bwd, emb bwd, opt ----
 	ulb := uniBuf(W.ln1, 1)
 	elem("ln_bwd [8192x256]", "ln_bwd", 13, "ln_bwd", N, f4(4*N*D), func(s *set) []gpu.Binding {
@@ -332,19 +333,19 @@ func main() {
 		// empty dispatch: host/encode floor
 		u := uniBuf(64, 64, 16, 0, 0, 16, 1, 0, 64, 1, 0, 64, 0, 0, 0, 0, 0, 0, 0)
 		ks = append(ks, &kern{name: "REF mm 64x64x16 single WG (dispatch floor)", group: "ref", count: 0,
-			sets: []disp{{pipes["mm"], bind(0, dummy, 1, dummy, 2, dummy, 3, dummy, 4, u), 1, 1, 1}}})
+			sets: []disp{{pipes["mm"], bind(0, dummy, 1, dummy, 2, buf(4096), 3, buf(4096), 4, u), 1, 1, 1}}})
 	}
 
 	type res struct {
-		Name, Group    string
-		Count          int
-		MsMed, MsMin   float64
-		MsMax          float64
-		Reps           []float64
-		TFLOPS, GBps   float64
-		StepMs         float64
-		Flops, Bytes   float64
-		Note           string
+		Name, Group  string
+		Count        int
+		MsMed, MsMin float64
+		MsMax        float64
+		Reps         []float64
+		TFLOPS, GBps float64
+		StepMs       float64
+		Flops, Bytes float64
+		Note         string
 	}
 	var results []res
 	run := func(k *kern, n int) float64 {

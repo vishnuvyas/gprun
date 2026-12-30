@@ -51,7 +51,8 @@ func init() {
 		m.Backward()
 	}
 	var slots []int
-	for s := 0; s < total; s += 50 {
+	stride := envInt("OVH_LOSS_STRIDE", 50)
+	for s := 0; s < total; s += stride {
 		slots = append(slots, s)
 	}
 	slots = append(slots, total-1)

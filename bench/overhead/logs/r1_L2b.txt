@@ -1,0 +1,11 @@
+=== L2b steps=200 16:53  up 14 days, 16:50, 4 users, load averages: 1.92 2.32 5.79
+recorded 38027 events
+REPLAY mode=ppd depth=4 dispatches/step=170 steps recorded=220
+STEADY (steps 20..220): 341.64 ms/step  (host CPU in step loop 1.95 ms/step, of which queue.Submit 0.25)
+step    0 train_loss 5.5795
+step   50 train_loss 3.2689
+step  100 train_loss 2.7096
+step  150 train_loss 2.5416
+step  200 train_loss 2.4915
+step  219 train_loss 2.5324
+LOSS-HISTORY zero slots: 0 of 220 (must be 0 for a valid run)

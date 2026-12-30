@@ -1,0 +1,12 @@
+=== L1 steps=200 17:02  up 14 days, 16:58, 4 users, load averages: 1.60 1.76 3.93
+config {B:32 T:256 D:256 H:4 L:6 V:256 FF:1024} params=4856320 dispatches/step=170 (fwd 59 + bwd/opt 111)
+startup (guest start -> model resident, shaders compiled): 0.11s
+EVAL step 0 val_loss 5.5712 (2.24s)
+step    0 train_loss 5.5795 lr 3.00e-06  (351.8 ms/step in last interval)
+step   50 train_loss 3.2689 lr 1.53e-04  (343.9 ms/step in last interval)
+step  100 train_loss 2.7096 lr 3.00e-04  (344.3 ms/step in last interval)
+step  150 train_loss 2.5416 lr 3.00e-04  (343.3 ms/step in last interval)
+step  199 train_loss 2.5023 lr 3.00e-04  (342.7 ms/step in last interval)
+STEADY (steps 20..200, eval excluded): 343.53 ms/step  23847 tokens/s  (guest CPU time recording dispatches: 334.35 ms/step)
+TOTAL train loop wall 71.0s (eval 2.2s); process wall incl. startup 71.1s
+train_loss_every_50 [5.579497 3.2688985 2.7095768 2.5415916]

@@ -1,0 +1,8 @@
+--- GRID1 ppd 17:06  up 14 days, 17:02, 4 users, load averages: 1.44 2.20 3.66
+STEADY (steps 20..220): 57.27 ms/step  (host CPU in step loop 1.57 ms/step, of which queue.Submit 0.22)
+--- GRID1 1pass 17:06  up 14 days, 17:03, 4 users, load averages: 1.75 2.24 3.66
+STEADY (steps 20..220): 56.11 ms/step  (host CPU in step loop 0.13 ms/step, of which queue.Submit 0.01)
+--- GRID1 ppd 17:06  up 14 days, 17:03, 4 users, load averages: 2.19 2.32 3.66
+STEADY (steps 20..220): 57.04 ms/step  (host CPU in step loop 1.51 ms/step, of which queue.Submit 0.20)
+--- GRID1 1pass 17:07  up 14 days, 17:03, 4 users, load averages: 1.99 2.27 3.62
+STEADY (steps 20..220): 56.36 ms/step  (host CPU in step loop 0.13 ms/step, of which queue.Submit 0.01)

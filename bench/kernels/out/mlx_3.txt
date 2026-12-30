@@ -1,0 +1,50 @@
+REF mm 4096^3 NN                   med  44.6254 ms (min  44.5553 max  44.7978)   3.08 TFLOP/s     0.0 GB/s  
+REF mm 8192x1024x1024 NN           med   5.4673 ms (min   5.4658 max   5.4847)   3.14 TFLOP/s     0.0 GB/s  
+REF eltwise add 64M f32 (BW)       med   8.1192 ms (min   8.0872 max   9.2906)   0.00 TFLOP/s    99.2 GB/s  
+REF tiny eltwise add 256 (floor)   med   0.0029 ms (min   0.0028 max   0.0047)   0.00 TFLOP/s     0.0 GB/s  
+qkv fwd stock x@W.T                med   1.1606 ms (min   1.1605 max   1.1931)   2.78 TFLOP/s     0.0 GB/s  [8192x256]x[256x768]
+qkv fwd NN x@W                     med   1.0656 ms (min   1.0652 max   1.0659)   3.02 TFLOP/s     0.0 GB/s  
+qkv dX stock g@W                   med   1.0426 ms (min   1.0409 max   1.0743)   3.09 TFLOP/s     0.0 GB/s  [8192x768]x[768x256]
+qkv dX NN g@W.T                    med   1.1313 ms (min   1.1307 max   1.1330)   2.85 TFLOP/s     0.0 GB/s  
+qkv dW stock g.T@x                 med   1.6883 ms (min   1.6742 max   1.7066)   1.91 TFLOP/s     0.0 GB/s  [768x8192]x[8192x256]
+qkv dW NN x.T@g                    med   1.8539 ms (min   1.8243 max   1.8660)   1.74 TFLOP/s     0.0 GB/s  
+wo fwd stock x@W.T                 med   0.3932 ms (min   0.3928 max   0.3952)   2.73 TFLOP/s     0.0 GB/s  [8192x256]x[256x256]
+wo fwd NN x@W                      med   0.3631 ms (min   0.3622 max   0.3643)   2.96 TFLOP/s     0.0 GB/s  
+wo dX stock g@W                    med   0.3628 ms (min   0.3625 max   0.3636)   2.96 TFLOP/s     0.0 GB/s  [8192x256]x[256x256]
+wo dX NN g@W.T                     med   0.3931 ms (min   0.3927 max   0.3965)   2.73 TFLOP/s     0.0 GB/s  
+wo dW stock g.T@x                  med   0.3924 ms (min   0.3903 max   0.4134)   2.74 TFLOP/s     0.0 GB/s  [256x8192]x[8192x256]
+wo dW NN x.T@g                     med   0.3928 ms (min   0.3912 max   0.3950)   2.73 TFLOP/s     0.0 GB/s  
+fc fwd stock x@W.T                 med   1.5442 ms (min   1.5426 max   1.5968)   2.78 TFLOP/s     0.0 GB/s  [8192x256]x[256x1024]
+fc fwd NN x@W                      med   1.4121 ms (min   1.4117 max   1.4137)   3.04 TFLOP/s     0.0 GB/s  
+fc dX stock g@W                    med   1.3749 ms (min   1.3747 max   1.3776)   3.12 TFLOP/s     0.0 GB/s  [8192x1024]x[1024x256]
+fc dX NN g@W.T                     med   1.4863 ms (min   1.4861 max   1.4870)   2.89 TFLOP/s     0.0 GB/s  
+fc dW stock g.T@x                  med   2.1791 ms (min   2.1689 max   2.1886)   1.97 TFLOP/s     0.0 GB/s  [1024x8192]x[8192x256]
+fc dW NN x.T@g                     med   2.3478 ms (min   2.1946 max   2.4299)   1.83 TFLOP/s     0.0 GB/s  
+proj fwd stock x@W.T               med   1.5003 ms (min   1.4822 max   1.5012)   2.86 TFLOP/s     0.0 GB/s  [8192x1024]x[1024x256]
+proj fwd NN x@W                    med   1.3754 ms (min   1.3733 max   1.3764)   3.12 TFLOP/s     0.0 GB/s  
+proj dX stock g@W                  med   1.4126 ms (min   1.4124 max   1.4492)   3.04 TFLOP/s     0.0 GB/s  [8192x256]x[256x1024]
+proj dX NN g@W.T                   med   1.5426 ms (min   1.5421 max   1.5429)   2.78 TFLOP/s     0.0 GB/s  
+proj dW stock g.T@x                med   2.3061 ms (min   2.2873 max   2.3147)   1.86 TFLOP/s     0.0 GB/s  [256x8192]x[8192x1024]
+proj dW NN x.T@g                   med   2.1913 ms (min   2.1569 max   2.2244)   1.96 TFLOP/s     0.0 GB/s  
+head fwd stock x@W.T               med   0.3929 ms (min   0.3925 max   0.4155)   2.73 TFLOP/s     0.0 GB/s  [8192x256]x[256x256]
+head fwd NN x@W                    med   0.3620 ms (min   0.3616 max   0.3624)   2.97 TFLOP/s     0.0 GB/s  
+head dX stock g@W                  med   0.3619 ms (min   0.3616 max   0.3623)   2.97 TFLOP/s     0.0 GB/s  [8192x256]x[256x256]
+head dX NN g@W.T                   med   0.3932 ms (min   0.3930 max   0.3940)   2.73 TFLOP/s     0.0 GB/s  
+head dW stock g.T@x                med   0.3947 ms (min   0.3940 max   0.3970)   2.72 TFLOP/s     0.0 GB/s  [256x8192]x[8192x256]
+head dW NN x.T@g                   med   0.3976 ms (min   0.3935 max   0.4005)   2.70 TFLOP/s     0.0 GB/s  
+attn fwd sdpa                      med   0.5317 ms (min   0.5283 max   0.5382)   4.04 TFLOP/s     0.0 GB/s  mx.fast.sdpa causal [32,4,256,64]
+attn fwd+bwd sdpa                  med   5.8385 ms (min   5.7109 max  40.6975)   1.29 TFLOP/s     0.0 GB/s  vjp wrt q,k,v (sdpa bwd = unfused fallback)
+attn fwd incl layout ops           med   0.5435 ms (min   0.5361 max   0.5925)   3.95 TFLOP/s     0.0 GB/s  split/transpose + sdpa + transpose back
+attn fwd+bwd incl layout ops       med   7.1018 ms (min   7.0504 max  52.0855)   1.06 TFLOP/s     0.0 GB/s  
+ln fwd fast                        med   0.1577 ms (min   0.1551 max   0.1743)   0.00 TFLOP/s   106.4 GB/s  
+ln fwd+bwd fast                    med   0.6757 ms (min   0.6686 max   0.6960)   0.00 TFLOP/s    74.5 GB/s  
+gelu fwd custom [N,1024]           med   0.5855 ms (min   0.5770 max   0.6076)   0.00 TFLOP/s   114.6 GB/s  
+gelu bwd compiled [N,1024]         med   3.0291 ms (min   2.9864 max   4.1673)   0.00 TFLOP/s    33.2 GB/s  custom fused bwd (mx.vjp through custom_function outside a compiled step is 21 ms/unfused; not used)
+residual add [N,256]               med   0.2571 ms (min   0.2485 max   0.2644)   0.00 TFLOP/s    97.9 GB/s  
+ce fwd+bwd nn.losses               med   0.2622 ms (min   0.2578 max   0.2638)   0.00 TFLOP/s    64.0 GB/s  
+ce fwd+bwd logsumexp-fused         med   0.7723 ms (min   0.7703 max   0.7881)   0.00 TFLOP/s    21.7 GB/s  
+emb fwd gather+wpe                 med   0.2747 ms (min   0.2693 max   0.2796)   0.00 TFLOP/s    30.5 GB/s  
+emb fwd+bwd                        med   0.4581 ms (min   0.4500 max   0.4652)   0.00 TFLOP/s     0.0 GB/s  
+adamw+clip tree compiled           med   2.2755 ms (min   2.0160 max   9.5533)   0.00 TFLOP/s    59.8 GB/s  4856320 params, 52 tensors
+adamw+clip tree uncompiled         med   6.3694 ms (min   6.3535 max   6.6263)   0.00 TFLOP/s    21.3 GB/s  
+adamw+clip flat compiled           med   2.3164 ms (min   2.2033 max   3.0781)   0.00 TFLOP/s    58.7 GB/s  single 4.86M vector, best case

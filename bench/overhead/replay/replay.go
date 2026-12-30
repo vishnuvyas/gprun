@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -131,6 +132,9 @@ func writeBuf(q *wgpu.Queue, b *wgpu.Buffer, off uint64, data []byte) {
 
 // Run replays the recorded events and prints results.
 func Run(evs []Ev, o Options) {
+	if os.Getenv("OVH_LOG") != "" {
+		wgpu.SetLogLevel(wgpu.LogLevelInfo)
+	}
 	r := &rp{bufs: map[igpu.Handle]*wgpu.Buffer{}, shs: map[igpu.Handle]*wgpu.ShaderModule{}, pipes: map[igpu.Handle]*wgpu.ComputePipeline{}}
 	r.inst = wgpu.CreateInstance(nil)
 	ad, err := r.inst.RequestAdapter(&wgpu.RequestAdapterOptions{PowerPreference: wgpu.PowerPreferenceHighPerformance})
@@ -214,6 +218,13 @@ func Run(evs []Ev, o Options) {
 		r.pipeOf = append(r.pipeOf, p)
 	}
 	nd := len(s0.disp)
+	if os.Getenv("OVH_GRID1") != "" { // floor experiment: every grid 1x1x1 (GPU ~empty) => pure per-dispatch host+driver cost
+		for _, s := range steps {
+			for j := range s.disp {
+				s.disp[j].X, s.disp[j].Y, s.disp[j].Z = 1, 1, 1
+			}
+		}
+	}
 	fmt.Printf("REPLAY mode=%s depth=%d dispatches/step=%d steps recorded=%d\n", o.Mode, o.Depth, nd, len(steps))
 
 	var qs *wgpu.QuerySet
@@ -229,7 +240,7 @@ func Run(evs []Ev, o Options) {
 	}
 
 	var last wgpu.SubmissionIndex
-	var cpu time.Duration
+	var cpu, subT time.Duration
 	wait := func() {
 		r.dev.Poll(true, &wgpu.WrappedSubmissionIndex{Queue: r.q, SubmissionIndex: last})
 	}
@@ -268,7 +279,9 @@ func Run(evs []Ev, o Options) {
 		}
 		cmd, err := enc.Finish(nil)
 		must(err)
+		t1 := time.Now()
 		last = r.q.Submit(cmd)
+		subT += time.Since(t1)
 		cmd.Release()
 		enc.Release()
 		cpu += time.Since(t0)
@@ -278,10 +291,10 @@ func Run(evs []Ev, o Options) {
 		runStep(i, -1)
 	}
 	wait()
-	cpu = 0
+	cpu, subT = 0, 0
 	t0 := time.Now()
 	for i := 0; i < o.Timed; i++ {
-		runStep(o.Warm+i, i)
+		runStep(o.Warm+i, tsi(o.TS, i))
 		if o.Depth > 0 && (i+1)%o.Depth == 0 {
 			wait()
 		}
@@ -289,7 +302,7 @@ func Run(evs []Ev, o Options) {
 	wait()
 	wall := time.Since(t0)
 	n := float64(o.Timed)
-	fmt.Printf("STEADY (steps %d..%d): %.2f ms/step  (host CPU encode+submit %.2f ms/step)\n", o.Warm, total, wall.Seconds()*1000/n, cpu.Seconds()*1000/n)
+	fmt.Printf("STEADY (steps %d..%d): %.2f ms/step  (host CPU in step loop %.2f ms/step, of which queue.Submit %.2f)\n", o.Warm, total, wall.Seconds()*1000/n, cpu.Seconds()*1000/n, subT.Seconds()*1000/n)
 
 	if o.TS {
 		enc, err := r.dev.CreateCommandEncoder(nil)
@@ -318,11 +331,25 @@ func Run(evs []Ev, o Options) {
 		fmt.Printf("  GPU-side busy fraction of span: %.1f%%\n", 100*sum(busy)/span)
 	}
 
-	// loss check
-	for _, s := range o.LossSlots {
-		b := r.readBuf(r.bufs[o.Hist], uint64(s)*4, 4)
-		fmt.Printf("step %4d train_loss %.4f\n", s, math.Float32frombits(binary.LittleEndian.Uint32(b)))
+	// loss check: read the whole history; zero slots mean steps that never ran (GPU error / dropped work)
+	hb := r.readBuf(r.bufs[o.Hist], 0, uint64(total)*4)
+	zeros := 0
+	for i := 0; i < total; i++ {
+		if math.Float32frombits(binary.LittleEndian.Uint32(hb[i*4:])) == 0 {
+			zeros++
+		}
 	}
+	for _, s := range o.LossSlots {
+		fmt.Printf("step %4d train_loss %.4f\n", s, math.Float32frombits(binary.LittleEndian.Uint32(hb[s*4:])))
+	}
+	fmt.Printf("LOSS-HISTORY zero slots: %d of %d (must be 0 for a valid run)\n", zeros, total)
+}
+
+func tsi(on bool, i int) int {
+	if on {
+		return i
+	}
+	return -1
 }
 
 func sum(a []float64) (s float64) {

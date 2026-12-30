@@ -1,0 +1,40 @@
+adapter: {Name:Apple M4 Vendor: Backend:metal DeviceType:integrated-gpu Driver:Apple M4 MaxBufferSize:9534832640 MaxStorageBindingSize:4294967295 MaxInvocationsPerWorkgroup:1024}
+qkv [8192x256]x[256x768]                             n=40  med   3.3270 ms (min   3.3017 max   3.3434)    0.97 TFLOP/s    10.3 GB/s  x6  =   19.96 ms/step
+wo [8192x256]x[256x256] +resid                       n=40  med   1.1396 ms (min   1.1373 max   1.1405)    0.94 TFLOP/s    22.3 GB/s  x6  =    6.84 ms/step
+fc+gelu [8192x256]x[256x1024]                        n=40  med   4.5816 ms (min   4.5510 max   4.5844)    0.94 TFLOP/s    16.7 GB/s  x6  =   27.49 ms/step
+fc plain (no gelu epilogue) [8192x256]x[256x1024]    n=40  med   4.4618 ms (min   4.4274 max   4.4797)    0.96 TFLOP/s     9.6 GB/s  x0  =    0.00 ms/step
+proj [8192x1024]x[1024x256] +resid                   n=40  med   4.3849 ms (min   4.3479 max   4.3893)    0.98 TFLOP/s    11.7 GB/s  x6  =   26.31 ms/step
+head [8192x256]x[256x256v] (wte^T)                   n=40  med   1.2167 ms (min   1.1784 max   1.2192)    0.88 TFLOP/s    14.0 GB/s  x1  =    1.22 ms/step
+attn_S QK^T [128 x 256x256x64] causal-tiles          n=40  med   0.9494 ms (min   0.9361 max   0.9692)    1.13 TFLOP/s    26.5 GB/s  x6  =    5.70 ms/step
+sm_fwd [32768 rows x256]                             n=40  med   1.2156 ms (min   1.1938 max   1.2166)    0.00 TFLOP/s    55.2 GB/s  x6  =    7.29 ms/step
+attn_PV [128 x 256x64x256]                           n=40  med   0.9104 ms (min   0.8747 max   0.9153)    1.18 TFLOP/s    27.6 GB/s  x6  =    5.46 ms/step
+emb_fwd                                              n=40  med   0.1204 ms (min   0.1101 max   0.1205)    0.00 TFLOP/s    69.7 GB/s  x1  =    0.12 ms/step
+ln_fwd [8192x256]                                    n=40  med   0.3098 ms (min   0.3084 max   0.3467)    0.00 TFLOP/s    54.2 GB/s  x13 =    4.03 ms/step
+ce fwd+bwd fused [8192x256]                          n=40  med   0.3089 ms (min   0.3086 max   0.3107)    0.00 TFLOP/s    54.3 GB/s  x1  =    0.31 ms/step
+loss_sum                                             n=40  med   0.0829 ms (min   0.0819 max   0.0833)    0.00 TFLOP/s     0.4 GB/s  x1  =    0.08 ms/step
+dxf [8192x256v]x[256v x256]                          n=40  med   1.1757 ms (min   1.1633 max   1.1784)    0.91 TFLOP/s    14.5 GB/s  x1  =    1.18 ms/step
+dwte_head [256x8192]x[8192x256]                      n=40  med   1.8582 ms (min   1.8562 max   1.8809)    0.58 TFLOP/s     9.2 GB/s  x1  =    1.86 ms/step
+dh+gelu' [8192x256]x[256x1024]^T                     n=40  med   4.5426 ms (min   4.5413 max   4.5759)    0.95 TFLOP/s    16.9 GB/s  x6  =   27.26 ms/step
+dh plain (no gelu' epilogue)                         n=40  med   4.4234 ms (min   4.4212 max   4.4543)    0.97 TFLOP/s     9.7 GB/s  x0  =    0.00 ms/step
+dWproj [1024x8192]x[8192x256]                        n=40  med   5.2972 ms (min   5.2803 max   5.3159)    0.81 TFLOP/s     8.1 GB/s  x6  =   31.78 ms/step
+dc [8192x1024]x[1024x256]^T                          n=40  med   4.4635 ms (min   4.4437 max   4.4683)    0.96 TFLOP/s     9.6 GB/s  x6  =   26.78 ms/step
+dWfc [256x8192]x[8192x1024]                          n=40  med   5.3277 ms (min   5.3255 max   5.3319)    0.81 TFLOP/s     8.1 GB/s  x6  =   31.97 ms/step
+datt (dWo-in) [8192x256]x[256x256]^T                 n=40  med   1.1808 ms (min   1.1762 max   1.1984)    0.91 TFLOP/s    21.3 GB/s  x6  =    7.08 ms/step
+dWo [256x8192]x[8192x256]                            n=40  med   1.8545 ms (min   1.8363 max   1.8594)    0.58 TFLOP/s     9.0 GB/s  x6  =   11.13 ms/step
+da [8192x768]x[768x256]^T                            n=40  med   3.3620 ms (min   3.3552 max   3.3762)    0.96 TFLOP/s    10.0 GB/s  x6  =   20.17 ms/step
+dWqkv [256x8192]x[8192x768]                          n=40  med   4.0652 ms (min   4.0445 max   4.0804)    0.79 TFLOP/s     8.3 GB/s  x6  =   24.39 ms/step
+attn_dP dO V^T [128 x 256x256x64] causal-tiles       n=40  med   0.9002 ms (min   0.8925 max   0.9137)    1.19 TFLOP/s    28.0 GB/s  x6  =    5.40 ms/step
+sm_bwd [32768 rows x256]                             n=40  med   0.8759 ms (min   0.8749 max   0.9119)    0.00 TFLOP/s   114.9 GB/s  x6  =    5.26 ms/step
+attn_dV P^T dO [128 x 256x64x256]                    n=40  med   0.8745 ms (min   0.8625 max   0.8752)    1.23 TFLOP/s    28.8 GB/s  x6  =    5.25 ms/step
+attn_dQ dS K [128 x 256x64x256]                      n=40  med   0.9097 ms (min   0.8752 max   0.9144)    1.18 TFLOP/s    27.7 GB/s  x6  =    5.46 ms/step
+attn_dK dS^T Q [128 x 256x64x256]                    n=40  med   0.8768 ms (min   0.8739 max   0.8781)    1.22 TFLOP/s    28.7 GB/s  x6  =    5.26 ms/step
+ln_bwd [8192x256]                                    n=40  med   0.3844 ms (min   0.3675 max   0.3852)    0.00 TFLOP/s    87.3 GB/s  x13 =    5.00 ms/step
+ln_gb_bwd (gamma/beta grads, 16 WGs)                 n=40  med   0.2333 ms (min   0.2317 max   0.2356)    0.00 TFLOP/s    71.9 GB/s  x13 =    3.03 ms/step
+emb_bwd_wte (256 WGs scan 8192 tok)                  n=40  med   8.0162 ms (min   7.9999 max   8.0380)    0.00 TFLOP/s     1.0 GB/s  x1  =    8.02 ms/step
+emb_bwd_wpe                                          n=40  med   0.1197 ms (min   0.1195 max   0.1214)    0.00 TFLOP/s    70.1 GB/s  x1  =    0.12 ms/step
+gn_partial (grad norm, 4.86M)                        n=40  med   0.2334 ms (min   0.2327 max   0.2344)    0.00 TFLOP/s    83.2 GB/s  x1  =    0.23 ms/step
+gn_final                                             n=40  med   0.0433 ms (min   0.0431 max   0.0442)    0.00 TFLOP/s     0.0 GB/s  x1  =    0.04 ms/step
+adamw (4.86M params)                                 n=40  med   1.3643 ms (min   1.3633 max   1.3668)    0.00 TFLOP/s    99.7 GB/s  x1  =    1.36 ms/step
+REF our mm 4096^3 (NN)                               n=10  med 144.3705 ms (min 142.1918 max 145.0990)    0.95 TFLOP/s     1.4 GB/s  x0  =    0.00 ms/step
+REF mm 64x64x16 single WG (dispatch floor)           n=40  med   0.0827 ms (min   0.0439 max   0.0931)    0.00 TFLOP/s     0.0 GB/s  x0  =    0.00 ms/step
+SUM per-step (isolated, nominal counts): 332.8 ms

@@ -28,7 +28,7 @@ for ex in vecscale matmul mlp nbody cpuhash failure ckptdemo; do
     pack "$ex" "$d"
   fi
 done
-for g in spin hang wasitest memhog; do
+for g in spin hang wasitest memhog microbench shadercheck; do
   d=$OUT/build/$g
   rm -rf "$d"; mkdir -p "$d"
   GOOS=wasip1 GOARCH=wasm go build -o "$d/main.wasm" "./internal/web/ui/preview/test/guests/$g"

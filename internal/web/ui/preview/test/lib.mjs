@@ -96,3 +96,12 @@ export function treeRssMiB(pid) {
   }
   return total / 1024;
 }
+
+/** Pid of the main (browser) process of the Chrome launched with the unknown flag --gpurun-preview-test=<marker>. */
+export function findChromePid(marker) {
+  const out = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 1 << 26 }).stdout.split('\n');
+  for (const line of out) {
+    if (line.includes(`--gpurun-preview-test=${marker}`) && !line.includes('--type=')) return Number(line.trim().split(/\s+/)[0]);
+  }
+  return 0;
+}

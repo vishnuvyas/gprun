@@ -15,6 +15,8 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
 	"gpurun/internal/pkg"
 )
@@ -126,6 +128,7 @@ func evilPackage(dir, id string, wasm []byte) string {
 
 func main() {
 	dir := flag.String("out", "", "output directory (same as setup.sh's OUT)")
+	probes := flag.String("probes", "internal/web/ui/preview/test/shaderprobe", "WGSL probe directory (relative to the repository root)")
 	flag.Parse()
 	if *dir == "" {
 		fmt.Fprintln(os.Stderr, "usage: gen -out DIR")
@@ -161,6 +164,8 @@ func main() {
 		"spin":         {Package: "pkgs/spin.tar"},
 		"spin-short":   {Package: "pkgs/spin.tar", Args: []string{"-seconds", "1.5"}},
 		"spin-nohb":    {Package: "pkgs/spin.tar", Args: []string{"-seconds", "7", "-hb=false", "-iters", "4", "-work", "20000"}},
+		"microbench":   {Package: "pkgs/microbench.tar"},
+		"gpt-overhead": {Package: "pkgs/gptbench.tar", Args: []string{"-mode", "overhead"}},
 		"memhog":       {Package: "pkgs/memhog.tar"},
 		"wasitest":     {Package: "pkgs/wasitest.tar", Params: map[string]string{"p1": "v1"}, Inputs: []input{{"data.bin", "inputs/wasitest/data.bin"}, {"nested/x.txt", "inputs/wasitest/nested/x.txt"}}, Args: []string{"extra"}},
 		"ckptdemo":     {Package: "pkgs/ckptdemo.tar", Args: []string{"-steps", "40", "-every", "10", "-gpu"}},
@@ -170,6 +175,27 @@ func main() {
 		"gpt":          {Package: "pkgs/gptbench.tar", Inputs: gpt, Args: []string{"-steps", "30", "-log", "5", "-eval", "0"}},
 		"badsha":       {Package: "pkgs/vecscale.tar", Inputs: vec, BadSHA: true},
 		"bigin":        {Package: "pkgs/vecscale.tar", FakeInputs: 300 << 20},
+	}
+	// WGSL dialect probes: one job per file, run by the shadercheck guest.
+	addProbe := func(name string, src []byte) {
+		d := filepath.Join(in, "probes", name)
+		must(os.MkdirAll(d, 0o755))
+		must(os.WriteFile(filepath.Join(d, "probe.wgsl"), src, 0o644))
+		jobs["probe-"+name] = job{Package: "pkgs/shadercheck.tar", Inputs: []input{{"probe.wgsl", "inputs/probes/" + name + "/probe.wgsl"}}}
+	}
+	if ents, err := os.ReadDir(*probes); err == nil {
+		for _, e := range ents {
+			if strings.HasSuffix(e.Name(), ".wgsl") {
+				b, err := os.ReadFile(filepath.Join(*probes, e.Name()))
+				must(err)
+				addProbe(strings.TrimSuffix(e.Name(), ".wgsl"), b)
+			}
+		}
+	}
+	if b, err := os.ReadFile("bench/gpurun/shaders/attn_v1_unused.wgsl"); err == nil { // the unused first attention kernels of the GPT bench
+		// the kernel file has __NAME__ placeholders the guest substitutes before compiling; use 16 for all
+		src := regexp.MustCompile(`__[A-Z0-9_]+__`).ReplaceAll(b, []byte("16"))
+		addProbe("bench-attn_v1_unused", append([]byte("// entries: attn_fwd,attn_dvec,attn_bwd_q,attn_bwd_kv\n"), src...))
 	}
 	jobs["evil-fetch"] = job{Package: evilPackage(*dir, "evil-fetch", evilWasm("env", "fetch", false))}
 	jobs["evil-postmessage"] = job{Package: evilPackage(*dir, "evil-postmessage", evilWasm("worker", "postMessage", false))}

@@ -4,12 +4,13 @@
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { startServer, loadPlaywright, CHROME, OUT, native, treeRssMiB } from './lib.mjs';
+import { startServer, loadPlaywright, CHROME, OUT, native, treeRssMiB, findChromePid } from './lib.mjs';
 
 const argv = process.argv.slice(2);
 const only = argv.includes('--only') ? argv[argv.indexOf('--only') + 1].split(',') : null;
 const PORT = Number(process.env.PREVIEW_PORT || 20000 + Math.floor(Math.random() * 20000)); // random: other agents' servers may own fixed ports
 const BASE = `http://localhost:${PORT}`;
+const MARKER = String(Date.now());
 const extraArgs = (process.env.CHROME_ARGS || '').split(' ').filter(Boolean);
 
 const results = [];
@@ -269,7 +270,8 @@ test('stop-mid-run', async (c) => {
 test('play-stop-cycles', async (c) => {
   const cycles = Number(process.env.CYCLES || 20);
   const page = await c.page();
-  const pid = c.browser.process().pid;
+  const pid = findChromePid(MARKER);
+  if (!pid) return c.ok(false, 'cannot find the Chrome main process');
   const samples = [];
   const heap = () => page.evaluate(() => (performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : -1));
   const measure = async (i) => {
@@ -411,6 +413,47 @@ test('gpt-spec-config', async (c) => {
   c.note(`native:  ${nat.stdout.split('\n').filter((l) => /STEADY|TOTAL|startup/.test(l)).join(' | ')}`);
 }, { timeout: 1800000 });
 
+test('wgsl-dialect-probes', async (c) => {
+  // Informational: which WGSL snippets does wgpu-native (naga) accept vs the browser (Tint)? Only the bench kernel must agree.
+  const jobs = Object.keys(JSON.parse(fs.readFileSync(path.join(OUT, 'jobs.json'), 'utf8'))).filter((j) => j.startsWith('probe-'));
+  const page = await c.page();
+  const rows = [];
+  for (const j of jobs) {
+    const nat = native(j, { timeoutMs: 60000 });
+    const nOk = nat.code === 0 && /PROBE OK/.test(nat.stdout);
+    const nMsg = nOk ? '' : (nat.stderr.match(/guest stopped: (.*)/) || [, nat.stderr.slice(0, 200)])[1] + (nat.stderr.split('\n').slice(0, 12).join(' ').match(/error: [^|]*/) || [''])[0];
+    const r = await c.run(page, j, { timeoutMs: 60000 });
+    const bOk = r.state === 'finished' && stdout(r).some((l) => /PROBE OK/.test(l));
+    rows.push({ probe: j.slice(6), native: nOk ? 'ok' : 'error', browser: bOk ? 'ok' : 'error', nMsg: nMsg.replace(/\s+/g, ' ').slice(0, 260), bMsg: bOk ? '' : r.text.replace(/\s+/g, ' ').slice(0, 260) });
+  }
+  for (const r of rows) c.note(`${r.native === r.browser ? 'same ' : 'DIFF '} ${r.probe}: native=${r.native} browser=${r.browser}${r.bMsg ? ` | browser: ${r.bMsg}` : ''}${r.nMsg ? ` | native: ${r.nMsg}` : ''}`);
+  fs.writeFileSync(path.join(OUT, 'wgsl-probes.json'), JSON.stringify(rows, null, 1));
+  const bench = rows.find((r) => r.probe === 'bench-attn_v1_unused');
+  c.ok(bench && bench.browser === 'ok', `bench kernel attn_v1_unused: ${bench && bench.bMsg}`);
+}, { timeout: 600000 });
+
+test('microbench-vs-native', async (c) => {
+  const nat = native('microbench');
+  const page = await c.page();
+  const r = await c.run(page, 'microbench', { timeoutMs: 300000 });
+  c.ok(r.state === 'finished', `state ${r.state}: ${r.text}`);
+  const out = stdout(r);
+  c.ok(out.includes('counter after 20000 dispatches: 20000'), out.join('|'));
+  c.ok(out.includes('roundtrip data verified'), 'bulk roundtrip not verified');
+  const pick = (lines) => Object.fromEntries(lines.filter((l) => l.startsWith('BENCH')).map((l) => l.split(' ').slice(1)).map(([n, v, u]) => [n, `${v} ${u}`]));
+  c.note(`browser ${JSON.stringify(pick(out))}`);
+  c.note(`native  ${JSON.stringify(pick(nat.stdout.split('\n')))}`);
+}, { timeout: 600000 });
+
+test('gpt-overhead-vs-native', async (c) => {
+  const nat = native('gpt-overhead');
+  const page = await c.page();
+  const r = await c.run(page, 'gpt-overhead', { timeoutMs: 300000 });
+  c.ok(r.state === 'finished', `state ${r.state}: ${r.text}`);
+  c.note(`browser ${stdout(r).slice(-1)[0]}`);
+  c.note(`native  ${nat.stdout.trim().split('\n').slice(-1)[0]}`);
+}, { timeout: 600000 });
+
 test('gpt-check', async (c) => {
   const page = await c.page();
   const r = await c.run(page, 'gpt-check', { timeoutMs: 1500000 });
@@ -427,7 +470,7 @@ if (argv.includes('--list')) {
 
 const { chromium } = loadPlaywright();
 const server = await startServer(PORT);
-const browser = await chromium.launch({ executablePath: CHROME, headless: !argv.includes('--headed'), args: ['--host-resolver-rules=MAP insecure.test 127.0.0.1', ...extraArgs] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: !argv.includes('--headed'), args: ['--host-resolver-rules=MAP insecure.test 127.0.0.1', `--gpurun-preview-test=${MARKER}`, ...extraArgs] });
 console.log(`Chrome ${browser.version()} flags: ${JSON.stringify(extraArgs)} headless=${!argv.includes('--headed')}`);
 let failed = 0;
 for (const t of tests) {
@@ -443,10 +486,7 @@ for (const t of tests) {
   }
   if (c.context) await c.context.close().catch(() => {});
   const ok = !err && c.fails.length === 0;
-  if (!ok) {
-    failed++;
-    for (const n of c.notes) console.log(`    note: ${n}`);
-  }
+  if (!ok) failed++;
   results.push({ name: t.name, ok, ms: Date.now() - t0, fails: c.fails, error: err && String(err.stack || err), notes: c.notes });
   console.log(`${ok ? 'PASS' : 'FAIL'} ${t.name} (${Date.now() - t0} ms)`);
   for (const f of c.fails) console.log(`    - ${f}`);

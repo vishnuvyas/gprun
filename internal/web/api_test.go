@@ -207,6 +207,16 @@ func TestWorkerRecentEventsAndDrain(t *testing.T) {
 	id := e.submit(nil)
 	o := w.offer()
 	w.send(&pb.WorkerMessage{Msg: &pb.WorkerMessage_JobAck{JobAck: &pb.JobAck{JobId: o.JobId, Attempt: o.Attempt, Accepted: false, Reason: "disk full"}}})
+	// The rejection arrives on the worker stream, which races with the separate drain RPC. Wait for
+	// the server to record it so the expected event order (connected, rejected, drain) is deterministic.
+	eventually(t, 5*time.Second, "rejection event", func() bool {
+		for _, ev := range c.worker("wa").RecentEvents {
+			if strings.Contains(ev.Text, "rejected job "+id+": disk full") {
+				return true
+			}
+		}
+		return false
+	})
 	if _, err := e.jobs.DrainWorker(context.Background(), &pb.DrainWorkerRequest{Worker: "wa"}); err != nil {
 		t.Fatal(err)
 	}

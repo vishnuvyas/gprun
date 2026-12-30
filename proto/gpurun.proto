@@ -169,6 +169,33 @@ message JobLimits {
   uint32 heartbeat_timeout_seconds = 2;  // liveness limit; 0 = manifest value
   uint64 max_output_bytes = 3;           // 0 = server default
   uint32 max_attempts = 4;               // times a job may be (re)started after worker loss; 0 = server default
+  uint64 max_checkpoint_bytes = 5;       // /ckpt size limit; 0 = manifest value (default 1 GiB)
+}
+
+// CheckpointSpec is the job's checkpoint policy (DIST.md section 12). `supported` and
+// `min_interval_seconds` mirror the package manifest's `checkpoint` capability (the submitter fills them
+// in; the worker re-reads the manifest and is the authority). every_seconds asks the worker to raise
+// CHECKPOINT_REQUESTED that often (never more often than min_interval_seconds).
+message CheckpointSpec {
+  bool supported = 1;
+  uint32 min_interval_seconds = 2;
+  uint32 every_seconds = 3;  // 0 = no automatic checkpoints
+  uint32 keep = 4;           // latest checkpoints the server keeps for the job; 0 = server default (2)
+}
+
+// CheckpointRef is a committed, uploaded checkpoint: the manifest of DIST.md section 12 in wire form.
+// The files and the manifest document itself are blobs in the server's store.
+message CheckpointRef {
+  string checkpoint_id = 1;
+  string job_id = 2;
+  uint32 attempt = 3;          // attempt that took it
+  uint64 seq = 4;              // 1, 2, ... per job, continuing across attempts
+  uint64 step = 5;             // guest-defined progress counter given to checkpoint_commit
+  bytes meta = 6;              // guest-defined JSON (may be empty)
+  google.protobuf.Timestamp created = 7;
+  repeated OutputFile files = 8;  // path under /ckpt -> blob
+  uint64 total_size = 9;
+  BlobRef manifest = 10;       // the manifest JSON document as a blob (portable artifact)
 }
 
 message JobSpec {
@@ -181,6 +208,7 @@ message JobSpec {
   JobLimits limits = 7;
   string submitter = 8;
   map<string, string> labels = 9;    // free-form, for listing
+  CheckpointSpec checkpoint = 10;
 }
 
 // Server-side job status.
@@ -194,6 +222,9 @@ enum JobStatus {
   SUCCEEDED = 6;  // terminal: exit code 0
   FAILED = 7;     // terminal: non-zero exit, trap, timeout, stall, gpu error, worker lost, ...
   CANCELED = 8;   // terminal
+  // Pause (DIST.md section 12). The job is still on its worker and still holds its slots.
+  PAUSING = 9;    // pause requested; the guest has not reached a host call yet
+  PAUSED = 10;    // the guest is blocked at a host call until resumed
 }
 
 // Worker-side phase, reported in JobState and Hello.
@@ -202,6 +233,8 @@ enum JobPhase {
   PHASE_STAGING = 1;
   PHASE_RUNNING = 2;
   PHASE_UPLOADING = 3;
+  PHASE_PAUSING = 4;
+  PHASE_PAUSED = 5;
 }
 
 // JobEvent is one line of a job's telemetry: the JSON events of the run log (run_start,
@@ -232,6 +265,7 @@ message JobInfo {
   uint64 last_event_seq = 14;
   string queue_reason = 15;  // while QUEUED: why it is still waiting, when known (e.g. missing share, no free slots)
   SlotAssignment slots = 16;  // slots the job holds on its worker (set from OFFERED on)
+  repeated CheckpointRef checkpoints = 17;  // latest checkpoints, oldest first
 }
 
 // ---------- Jobs service (submitters) ----------
@@ -248,7 +282,33 @@ service Jobs {
   rpc Watch(WatchRequest) returns (stream JobEvent);
   rpc Cancel(JobRef) returns (CancelResponse);
   rpc Workers(WorkersRequest) returns (WorkersResponse);
+  // Pause blocks the guest at its next host call; the status becomes PAUSING, then PAUSED once the
+  // guest is actually blocked. Only RUNNING jobs can be paused. Resume undoes it.
+  rpc Pause(PauseRequest) returns (PauseResponse);
+  rpc Resume(JobRef) returns (PauseResponse);
+  // Checkpoint asks the running guest to take a checkpoint at its next safe point and, with
+  // wait_timeout_s > 0, waits for it to be committed and uploaded.
+  rpc Checkpoint(CheckpointJobRequest) returns (CheckpointJobResponse);
+  rpc Checkpoints(JobRef) returns (CheckpointsResponse);
 }
+
+message PauseRequest {
+  string job_id = 1;
+  // The worker gives up on the pause (the job runs on, event pause_failed) when the guest has not
+  // reached a host call after this many seconds. 0 = wait forever.
+  uint32 timeout_s = 2;
+}
+message PauseResponse { JobStatus status = 1; }  // status after the request (PAUSING/PAUSED, RUNNING after resume)
+message CheckpointJobRequest {
+  string job_id = 1;
+  uint32 wait_timeout_s = 2;  // 0 = do not wait
+}
+message CheckpointJobResponse {
+  bool requested = 1;            // the worker was told
+  CheckpointRef checkpoint = 2;  // set when a checkpoint was committed within the wait
+  string message = 3;
+}
+message CheckpointsResponse { repeated CheckpointRef checkpoints = 1; }
 
 message SubmitRequest { JobSpec spec = 1; }
 message SubmitResponse { string job_id = 1; }
@@ -279,6 +339,7 @@ message WorkerInfo {
   uint32 cpu_slots_free = 9;
   uint32 gpu_slots_total = 10;
   uint32 gpu_slots_free = 11;
+  repeated string paused_job_ids = 12;  // subset of running_job_ids that are PAUSING/PAUSED
 }
 message WorkersResponse { repeated WorkerInfo workers = 1; }
 
@@ -343,6 +404,7 @@ message WorkerMessage {
     JobEvent event = 5;
     JobResult result = 6;
     Goodbye goodbye = 7;
+    CheckpointCommitted checkpoint_committed = 8;
   }
 }
 
@@ -391,6 +453,17 @@ message JobState {
   SlotAssignment slots = 4;   // slots the job holds
   uint32 free_cpu_slots = 5;  // the worker's free slots right after this change
   uint32 free_gpu_slots = 6;
+  string note = 7;            // e.g. why a pause was abandoned (phase RUNNING after PAUSING)
+}
+
+// CheckpointCommitted reports a checkpoint whose blobs and manifest are already uploaded to the
+// server's store, or (error set, no checkpoint) a request the worker could not satisfy.
+message CheckpointCommitted {
+  string job_id = 1;
+  uint32 attempt = 2;
+  CheckpointRef checkpoint = 3;
+  repeated string request_ids = 4;  // CheckpointRequest ids this commit satisfies
+  string error = 5;
 }
 
 message JobResult {
@@ -418,7 +491,26 @@ message ServerMessage {
     ResultAck result_ack = 5;
     Ping ping = 6;
     Drain drain = 7;
+    PauseJob pause_job = 8;
+    ResumeJob resume_job = 9;
+    CheckpointRequest checkpoint_request = 10;
   }
+}
+
+message PauseJob {
+  string job_id = 1;
+  uint32 attempt = 2;
+  uint32 timeout_s = 3;  // 0 = no limit
+}
+message ResumeJob {
+  string job_id = 1;
+  uint32 attempt = 2;
+}
+// CheckpointRequest: raise CHECKPOINT_REQUESTED for the guest; the next commit satisfies request_id.
+message CheckpointRequest {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string request_id = 3;
 }
 
 message Welcome {
@@ -436,6 +528,9 @@ message JobOffer {
   string job_id = 1;
   uint32 attempt = 2;  // 1-based
   JobSpec spec = 3;
+  // Set when this attempt continues a previous one: the worker downloads the checkpoint's blobs,
+  // populates /ckpt with them and puts `resume` in /job/spec.json (DIST.md section 12).
+  CheckpointRef resume_from = 4;
 }
 
 message Cancel {

@@ -17,7 +17,9 @@ const (
 	DefaultHeartbeatTimeoutSeconds = 300
 	// MaxMemoryPagesCap is the wasm32 maximum (4 GiB).
 	MaxMemoryPagesCap = 65536
-	ManifestName      = "manifest.json"
+	// DefaultMaxCheckpointBytes is the /ckpt size limit when the manifest and the job set none.
+	DefaultMaxCheckpointBytes = 1 << 30
+	ManifestName              = "manifest.json"
 )
 
 // Limits are resource limits for a run. Zero values are replaced by defaults.
@@ -28,6 +30,18 @@ type Limits struct {
 	// HeartbeatTimeoutSeconds: the host terminates the guest if it goes this long without
 	// calling the heartbeat import (measured from guest start, reset by each heartbeat).
 	HeartbeatTimeoutSeconds int `json:"heartbeat_timeout_seconds"`
+	// MaxCheckpointBytes caps the total size of the files in /ckpt at checkpoint_commit (DIST.md
+	// section 12); 0 = DefaultMaxCheckpointBytes. A job spec can override it.
+	MaxCheckpointBytes int64 `json:"max_checkpoint_bytes"`
+}
+
+// Checkpoint is the package's checkpoint capability (DIST.md section 12): a guest that saves its
+// state into /ckpt with checkpoint_commit and restores it on start declares `supported`.
+type Checkpoint struct {
+	Supported bool `json:"supported"`
+	// MinIntervalSeconds is the shortest interval at which automatic checkpoints are requested
+	// (a checkpoint may be expensive); explicit requests are not limited by it.
+	MinIntervalSeconds int `json:"min_interval_seconds"`
 }
 
 // Manifest describes a package.
@@ -37,6 +51,8 @@ type Manifest struct {
 	Entry   string   `json:"entry"`
 	Args    []string `json:"args"`
 	Limits  Limits   `json:"limits"`
+	// Checkpoint declares support for checkpoint/resume. Absent = unsupported.
+	Checkpoint Checkpoint `json:"checkpoint"`
 }
 
 // ParseManifest decodes and validates manifest JSON, applying limit defaults.
@@ -51,7 +67,8 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	if m.Entry == "" {
 		return nil, errors.New("manifest: entry is required")
 	}
-	if m.Limits.MaxMemoryPages < 0 || m.Limits.TimeoutSeconds < 0 || m.Limits.HeartbeatTimeoutSeconds < 0 {
+	if m.Limits.MaxMemoryPages < 0 || m.Limits.TimeoutSeconds < 0 || m.Limits.HeartbeatTimeoutSeconds < 0 ||
+		m.Limits.MaxCheckpointBytes < 0 || m.Checkpoint.MinIntervalSeconds < 0 {
 		return nil, errors.New("manifest: limits must not be negative")
 	}
 	if m.Limits.MaxMemoryPages == 0 {
@@ -59,6 +76,9 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	}
 	if m.Limits.MaxMemoryPages > MaxMemoryPagesCap {
 		return nil, fmt.Errorf("manifest: max_memory_pages %d exceeds %d", m.Limits.MaxMemoryPages, MaxMemoryPagesCap)
+	}
+	if m.Limits.MaxCheckpointBytes == 0 {
+		m.Limits.MaxCheckpointBytes = DefaultMaxCheckpointBytes
 	}
 	if m.Limits.HeartbeatTimeoutSeconds == 0 {
 		m.Limits.HeartbeatTimeoutSeconds = DefaultHeartbeatTimeoutSeconds

@@ -76,7 +76,8 @@ type job struct {
 	cancelWhy   string
 	end         *runEnd
 	forceExited bool
-	lazy        *lazyJob // nil until the inputs are planned
+	lazy        *lazyJob        // nil until the inputs are planned
+	prior       *pb.EtaEstimate // the server's runtime estimate for this job on this worker (JobOffer.eta_prior)
 
 	// Pause/resume/checkpoint (DIST.md section 14).
 	ctl          *ctl.Control
@@ -271,6 +272,7 @@ func (w *worker) accept(o *pb.JobOffer) (j *job, existing bool, reason string, b
 			w.reportPause(j)
 		}
 	})
+	j.prior = o.GetEtaPrior()
 	if r := o.GetResumeFrom(); r != nil {
 		j.resume = r
 		j.digests = append(append([]string(nil), j.digests...), ckpt.AllDigests(r)...)
@@ -767,8 +769,11 @@ func (w *worker) process(j *job) *pb.JobResult {
 		})
 	}()
 	start := time.Now()
+	tr := w.startEta(j)
 	code, runErr := runner.Run(runCtx, &p2, j.device(), runner.Config{
 		Rec:              rec,
+		OnProgress:       tr.observe,
+		OnGuestStart:     tr.guestStarted,
 		Control:          j.ctl,
 		Slots:            j.slotsRecord(),
 		CompilationCache: w.wasmCache,
@@ -780,6 +785,7 @@ func (w *worker) process(j *job) *pb.JobResult {
 		OnRunContext: func(ctx context.Context) { context.AfterFunc(ctx, lz.cancel) },
 	}, io.Discard, io.Discard, spec.Args)
 	elapsed := time.Since(start)
+	active, marks := tr.finish()
 	runCancel()
 	wd.Wait()
 	if len(lz.inputs) > 0 && lz.failure() == nil && j.workCtx.Err() == nil {
@@ -807,6 +813,7 @@ func (w *worker) process(j *job) *pb.JobResult {
 	res := &pb.JobResult{
 		JobId: j.key.id, Attempt: j.key.attempt, ExitCode: int32(code), Reason: reason, Error: errStr,
 		ElapsedMs: uint64(elapsed.Milliseconds()),
+		ActiveMs:  uint64(active.Milliseconds()), Node: w.etaNode(j), Marks: marks,
 	}
 	if reason == "ok" {
 		res.ExitCode = 0

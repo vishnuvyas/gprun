@@ -78,6 +78,13 @@ func main() {
 		heartbeat(2, 2)
 	case "exit":
 		os.Exit(n)
+	case "steps": // n steps of arg(3) ms each, heartbeat(i, n) after each: a guest with real progress
+		ms, _ := strconv.Atoi(arg(3))
+		for i := 1; i <= n; i++ {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+			heartbeat(int64(i), int64(n))
+		}
+		fmt.Println("steps done")
 	case "sleep": // writes /out/partial, beats for n ms, then writes /out/done
 		os.WriteFile("/out/partial", []byte("p"), 0o644)
 		fmt.Println("sleeping")

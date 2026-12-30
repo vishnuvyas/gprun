@@ -32,6 +32,9 @@ type Progress struct {
 	Marks          []Mark
 }
 
+// blendHalfAt is the progress fraction at which the live rate and the prior weigh the same.
+const blendHalfAt = 0.05
+
 // markFractions are the progress points at which the prediction is recorded for accuracy tracking.
 var markFractions = [3]float64{0.25, 0.5, 0.75}
 
@@ -42,8 +45,8 @@ var markFractions = [3]float64{0.25, 0.5, 0.75}
 // prior. The step rate is an exponentially weighted moving average over the recent advances
 // (time-constant Tau), which follows a guest that slows down or speeds up; a guest that has not
 // advanced for much longer than its usual step is read as slowing down, not as finished. While few
-// steps are done the estimate leans on the prior (the weight of the live rate is f/(f+0.1), 50 % at
-// 10 % progress, 83 % at 50 %); with no prior it is the live rate alone.
+// steps are done the estimate leans on the prior (the weight of the live rate is f/(f+0.05): 50 % at
+// 5 % progress, 83 % at 25 %, 91 % at 50 %); with no prior it is the live rate alone.
 type Live struct {
 	// Tau is the EWMA time constant in active seconds (default 60).
 	Tau float64
@@ -167,7 +170,7 @@ func (l *Live) snapshotLocked(t float64) Progress {
 	liveP50 := math.Max((1-l.lastF)/rate-s, 0)
 	sigma := math.Max(0.1, math.Sqrt(l.lrVar))
 	liveP80 := liveP50 * math.Exp(0.8416*sigma)
-	w := l.lastF / (l.lastF + 0.1)
+	w := l.lastF / (l.lastF + blendHalfAt)
 	if !priorOK {
 		w = 1
 	}

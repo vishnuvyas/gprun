@@ -425,7 +425,7 @@ There is no mmap in WASI, so every access is a `pread`/`read` host call that blo
   retried on the re-dialled connection, and the job simply sees a slow read. The 12-failure budget above is the bound: a server
   that is back within about 4 minutes costs nothing but time (tested: server killed in the middle of a lazy job).
   If the *worker* process restarts, jobs do not survive (as always, section 7); the partial blocks do.
-* A job requeued after `worker_lost` re-opens the same partial: blocks already fetched are not fetched again.
+* A job requeued onto the same worker (after `worker_lost`, or any later job on the blob) re-opens the same partial: blocks already fetched are not fetched again.
 
 ### 10.6 Liveness
 

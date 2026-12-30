@@ -20,8 +20,10 @@ without saying so in the commit message and the final report.
 ## 2. Architecture
 
 * Served by `gpurun serve` from the same process/data as the gRPC services. New flags:
-  `--http-addr ADDR` (default `127.0.0.1:8080`), `--no-http`. A non-loopback bind requires TLS
-  (the same `--tls-cert/--tls-key` as gRPC) and tokens, mirroring the gRPC rules in DIST.md.
+  `--http-addr ADDR` (default `127.0.0.1:8080`), `--no-http`, `--view-token-file F`. A non-loopback bind
+  requires TLS (the same `--tls-cert/--tls-key` as gRPC; HTTP/2 is negotiated) and tokens, mirroring the
+  gRPC rules in DIST.md: without TLS it needs `--allow-plaintext`, and `--insecure-no-auth` needs a loopback
+  `--http-addr`. The implementation is `internal/web` (DIST.md section 17).
 * No JS build step and no npm dependency at build time: the UI is vanilla ES modules + CSS embedded
   with `go:embed` (`internal/web/ui/...`). Third-party JS may be vendored only if small, permissively
   licensed, pinned, and recorded in `internal/web/ui/vendor/README` with version and license.
@@ -37,24 +39,51 @@ without saying so in the commit message and the final report.
 ## 3. Auth
 
 * New token role `view` (read-only) in addition to `submit` and `worker`; `submit` tokens may also
-  view; `worker` tokens may not. See internal/rpcauth.
+  view; `worker` tokens may not. See internal/rpcauth. The view token is configured with
+  `--view-token-file` / `$GPURUN_VIEW_TOKEN` (optional: the submit token views too) and grants nothing on
+  the gRPC services; it must differ from the worker token.
 * The browser logs in once with a token on `/login`; the server sets an HttpOnly, SameSite=Strict
-  (Secure when TLS) session cookie carrying an HMAC-signed session (random per-server-start key or
-  persisted key; expiry 12 h); `/logout` clears it. API clients may instead send
+  (Secure when TLS) session cookie carrying an HMAC-signed session (random per-server-start key, so a
+  restart ends every session; expiry 12 h); `/logout` clears it. API clients may instead send
   `Authorization: Bearer <token>`. With `--insecure-no-auth` on loopback no login is needed.
 * Never put tokens in URLs. Constant-time comparisons. Failed logins are rate-limited.
+* As built:
+  * `POST /login` takes JSON `{"token":"..."}` (answer 200 `{"ok":true,"role":"view|submit","expires_at"}`, or
+    401 `unauthenticated`) or a form with a `token` (and optional same-site `next`) field (answer 303 to
+    `next` or `/`, or to `/#/login?error=invalid`). A worker token gets 403. Cross-site posts (Origin /
+    Sec-Fetch-Site) get 403. `POST /logout` (or GET) clears the cookie; POST answers 200 `{"ok":true}`, GET 303 to `/#/login`.
+  * Cookie name `gpurun_session` (`__Host-gpurun_session` with TLS). Value `v1.<payload>.<hmac>`; the payload
+    holds only expiry, role and a nonce, never the token.
+  * `GET /api/v1/session` (no auth) tells the UI whether to show the login view:
+    `{authenticated,auth_required,role,expires_at}`; with `--insecure-no-auth` it is `authenticated:true,auth_required:false`.
+  * Rate limit per client address (the TCP peer; `X-Forwarded-For` is never trusted): 5 failed logins or
+    wrong bearer tokens within 5 minutes lock the address out for 1 minute, doubling with every further failure
+    (max 15 minutes); the answer is 429 `rate_limited` with `Retry-After`. A success clears the address.
+  * 401 `unauthenticated` (missing/invalid/expired credentials; an expired cookie is cleared), 403 `forbidden`
+    (valid token without view access, i.e. a worker token). Static UI files, `/healthz`, `/login`,
+    `/logout` and `/api/v1/session` need no credentials; every other `/api/*` path and `/blobs/*` do.
+  * With `--insecure-no-auth` the server also refuses requests whose `Host` is not `localhost`/a loopback
+    address (DNS rebinding) and requests with `Sec-Fetch-Site: cross-site`.
+  * Live streams end when the session expires (`event: end`, reason `session expired`).
 
 ## 4. API (JSON, `/api/v1`, UTF-8; times are RFC 3339 UTC strings; durations are float seconds;
 sizes are integer bytes; ids are strings). Unknown fields must be ignored by clients; absent
 values are `null`. Errors: `{"error":{"code":"not_found","message":"..."}}` with the HTTP status.
-Pagination: `?limit=` (default 50, max 500) and opaque `?cursor=`; responses have `next_cursor`
-(null at the end) and, for tables, `total` when cheap to compute.
+Pagination: `?limit=` (default 50, max 500; larger values are clamped) and opaque `?cursor=`; responses have
+`next_cursor` (null at the end) and, for tables, `total` when cheap to compute (null otherwise). Cursors are
+keyset positions, not offsets: rows inserted or removed between pages never shift what comes next. A
+cursor is only valid with the same `sort`/filters it came from. Error codes: `bad_request` 400,
+`unauthenticated` 401, `forbidden` 403, `not_found` 404, `method_not_allowed` 405 (the API is GET-only),
+`bad_range` 416, `rate_limited`/`too_many_streams`/`too_many_downloads` 429, `internal` 500.
 
 * `GET /api/v1/summary` ->
   `{server:{version,started_at,uptime_s,store:"sqlite|files"}, now,
     counts:{queued,running,paused,succeeded,failed,canceled},
     workers:{total,online,offline,draining}}`
-* `GET /api/v1/workers` -> `{items:[Worker]}` where Worker is:
+  (`running` counts every job a worker holds that is not paused: offered, staging, running, uploading.
+  `workers.draining` are connected workers that take no new jobs; `online` excludes them.)
+* `GET /api/v1/workers` -> `{items:[Worker], total}` (by name; every worker the server knows: connected, seen since
+  it started, or holding a job from before a restart) where Worker is:
   `{id,name,state:"online|offline|draining",last_seen,connected_since,version,os,arch,
     caps:{cpu_slots,gpus:[{index,name,type:"discrete|integrated|cpu|unknown",memory_bytes}],mem_bytes,labels:{}},
     slots:{cpu_used,cpu_total,gpu_used,gpu_total},
@@ -63,13 +92,37 @@ Pagination: `?limit=` (default 50, max 500) and opaque `?cursor=`; responses hav
             process_rss_bytes,uptime_s,gpu_device_ok:true|false|null},
     totals:{succeeded,failed,canceled},
     current:[{job_id,name,phase:"staging|running|paused|stopping",started_at,progress:0..1|null,eta_s:null|number}]}`
+  As built: `current[].phase` may also be `offered|pausing|uploading` (a job on a worker that has not started
+  the guest, a requested pause, the output upload). `health` is derived by the server from what the worker
+  samples every ~10 s (DIST.md section 17 has the thresholds): `status` is `unknown` without a fresh report
+  (none yet, older than 3 status intervals, or the worker is offline; the last numbers stay visible), `reasons`
+  is empty unless the status is not `ok`. Extra health fields: `load15,cpu_cores,mem_available_bytes,host_uptime_s,received_at`;
+  `uptime_s` is the uptime of the worker process. `mem_used_bytes` = total minus available. `totals` are
+  lifetime counts from the store by worker id (they survive restarts; a job counts for the worker it last ran on).
+  `caps.gpus[].type` is the adapter type word; `memory_bytes`/`mem_bytes` are null when unknown.
 * `GET /api/v1/workers/{id}` -> Worker (same shape) plus `recent_events:[{ts,text}]` (connect/disconnect,
-  drain, rejects).
+  drain, rejects; newest first, the last 50 since the server started). `{id}` may also be the worker's name when unambiguous.
 * `GET /api/v1/workers/{id}/jobs?status=&type=&q=&limit=&cursor=` -> `{items:[JobRow],next_cursor,total}`
-  newest first; `status` is a comma list of job statuses, `type` is `cpu|gpu`, `q` matches name/package/id.
+  newest first; `status` is a comma list of JobRow statuses (`queued,running,paused,succeeded,failed,canceled`),
+  `type` is `cpu|gpu`, `q` is a case-insensitive substring of name/package/package digest/id. History is
+  by the job's current or final worker; earlier attempts on other workers are in the job's `attempts`.
+  `total` is the number of matches (null when it was too expensive to count a text/type-filtered history).
 * `GET /api/v1/jobs?state=queued,running,paused&status=&q=&sort=&limit=&cursor=` -> `{items:[JobRow],next_cursor,total}`
   Default: running first, then queued in scheduling order (queue_position ascending).
-* JobRow: `{id,name,package,type:"cpu|gpu",status:"queued|running|paused|succeeded|failed|canceled",
+  As built: `state` and `status` take JobRow statuses. With neither, the default `state=queued,running,paused`
+  applies; `status=` alone selects exactly those statuses (so `status=failed` lists finished jobs); both together
+  intersect. `state=` (empty) means every job. `sort` is `queue` (default: running and paused jobs by start time,
+  then queued in scheduling order, then finished jobs newest first), or `[-]submitted|started|ended|name|priority|status|duration`
+  (`-` = descending); an unknown sort is 400. `type=cpu|gpu`, `q` as above.
+* JobRow (as built: `status` `running` covers offered, staging, running and uploading jobs, told apart by
+  `phase` = `queued|handoff|offered|staging|running|stopping|pausing|uploading|paused|succeeded|failed|canceled`;
+  `queue_wait_s` is the wait until the start, the wait so far for a queued job, or null when unknown; `duration_s`
+  is ACTIVE guest time (without staging, upload and paused time) once the run ended, the live active time or
+  wall time since the start while it runs; `output_bytes` is null until the job ended; `package` is `name@version`
+  from the package manifest when the submitter recorded it, else the package digest; `checkpoints` is the number
+  taken so far, `migrations` the moves to another worker; `eta.remaining_s`/`start_in_s` count from now, `eta.basis`
+  is the estimator's basis, `confidence` the prior's):
+  `{id,name,package,type:"cpu|gpu",status:"queued|running|paused|succeeded|failed|canceled",
   phase,attempt,priority,queue_position:null|int,queue_reason:null|string,submitted_at,started_at,ended_at,
   queue_wait_s,duration_s,worker:{id,name}|null,exit_code,reason,error,
   cpu_slots,gpu:bool,input_bytes,output_bytes,progress:null|0..1,eta:{remaining_s,start_in_s,basis,confidence}|null,
@@ -78,19 +131,68 @@ Pagination: `?limit=` (default 50, max 500) and opaque `?cursor=`; responses hav
   attempts:[{attempt,worker,started_at,ended_at,reason,resumed_from_checkpoint,exit_code}],
   metrics:{gpu_seconds,dispatches,bytes_uploaded,bytes_downloaded,peak_memory_bytes,...any known},
   events:[{ts,type,text}] (the job's event stream, capped), preview:{available:bool,reason:null|string}}`
+  As built: `spec.limits` is `{timeout_s,heartbeat_timeout_s,max_output_bytes,max_attempts,max_checkpoint_bytes}` (null =
+  the package's or server's default), `spec.requirements` is `{gpu,cpu_slots,min_memory_bytes,min_cpu_cores,min_gpu_buffer_bytes,min_abi_version,worker,labels}`,
+  `spec.inputs[].source` is `server` (a blob the server holds) or `shared` (a file on a shared file share; `shared` = `root:path`),
+  at most 1000 inputs are listed (`inputs_total` has the count). `attempts[].reason` is the attempt's end reason
+  (`migrated`, `worker_lost`, `succeeded`, ...), `resumed_from_checkpoint` the checkpoint seq it started from, `exit_code`
+  only for the last attempt of a finished job. `events` is the lifecycle subset of the job's event stream (everything
+  except guest output/log lines and heartbeats; `seq` is the event seq, shared with `/log`): the first 100 and the last
+  300, `events_truncated` says more exist, `events_total` counts all stored events. `metrics`: the four keys are always
+  present, null when nothing was recorded. They come from the run's `run_end` event (or the latest heartbeat while it
+  runs; `metrics.source` says which): `dispatches` = `dispatch` calls, `gpu_seconds` = time the guest was blocked in
+  `sync` and `buffer_read` (a lower bound of GPU busy time), `bytes_uploaded`/`bytes_downloaded` = bytes written
+  to / read from GPU buffers, `peak_memory_bytes` is not recorded (always null). Extra keys when known: `elapsed_s`,
+  `compile_s`, `guest_heartbeats`, `host_errors`, `ops`, `input_bytes_fetched`, `input_sources`, `events_dropped`,
+  `output_dropped_bytes`, `log_truncated`.
 * `GET /api/v1/jobs/{id}/log?from=SEQ&limit=N&q=TEXT&stream=stdout,stderr,log,event&regex=0|1`
   -> `{lines:[{seq,ts,stream,level,text}],next_seq,truncated:bool,total_lines}`; server-side filtering is
   for large logs; the UI also filters client-side over the loaded lines. Lines are capped per
   response; `text` is plain text (UI must never inject it as HTML).
-* `GET /api/v1/jobs/{id}/log/stream` -> SSE tail (`event: line` with the same line object, `event: end`).
+  As built: the server already stores every event the worker forwards (guest stdout/stderr lines, structured guest
+  logs, lifecycle and heartbeat events; DIST.md section 17), and a "line" is one stored event: `seq` is its gapless
+  per-job event seq (so seqs of log lines have gaps where other events are), `from` = return lines with seq > from
+  (default 0), `limit` default 500 max 5000, `next_seq` = the last event examined (pass it as `from` to continue),
+  `has_more` (extra) = the response stopped early (limit, or the per-request scan budget of 400k events / 3 s),
+  `total_lines` = number of stored events (an upper bound for the lines), `truncated` = the log is known to be
+  incomplete because the worker dropped events or output bytes (the `run_end`/`job_state` lines show the counters).
+  `stream` is `stdout|stderr` (guest output), `log` (structured guest log, `level` debug|info|warn|error, `text` =
+  message plus compact JSON fields) or `event` (everything else, rendered as `type key=value ...`, capped at 400
+  characters; `level` null); `stream=` filters (default: all four). `q` is a substring (case-insensitive unless
+  `case=1`); with `regex=1` it is a Go RE2 pattern (linear time; patterns over 512 characters or 4000 compiled
+  instructions are 400). Text is sanitised: invalid UTF-8 becomes U+FFFD, ANSI escape sequences are removed, other
+  control characters except tab become their Unicode control pictures (U+2400...), lines are capped at 16 KiB.
+* `GET /api/v1/jobs/{id}/log/stream` -> SSE tail (`event: line` with the same line object and `id:` = seq,
+  `event: end` with `{reason,next_seq}` once the job finished and everything was sent). Same filters, `from` or
+  the `Last-Event-ID` header resume after a seq; `retry: 3000`; heartbeat comment every 15 s; closed after 30 s of a
+  client not reading. Counts against the connection limits below.
 * `GET /api/v1/stream` -> SSE with `event: summary|worker|job` messages carrying the same objects
   (Worker / JobRow / summary) so the UI can update in place; `retry:` set; heartbeat comment every 15 s.
+  As built: the stream starts with `retry: 3000` and an `event: summary`; it carries no history, so fetch the REST
+  state first. Changes are batched (~200 ms) per job/worker; a job event is a full JobRow (a queued job's
+  `queue_position` events follow when the queue order changes). `event: resync` (data `{reason}`) means "refetch what you
+  show": the client fell behind (its bounded queue of 128 events overflowed, the stream drops it and sends one
+  resync) or too much changed at once. `event: end` ends the stream (session expired). A client that does not read
+  for 30 s is disconnected. Limits: 200 streams in total and 20 per client address (log tails count too), else 429
+  `too_many_streams`.
 * Preview support (stream C relies on it): `GET /api/v1/jobs/{id}/preview` ->
   `{package:{url,size,sha256},inputs:[{path,url,size}],args,params,limits:{max_memory_pages,...},
     abi_version:1,notes:[...]}`; `GET /blobs/{digest}` serves any blob referenced by a job the user may view,
   with `Range` support, `Content-Length`, immutable caching (`ETag` = digest). The package is the tar
   produced by `gpurun pack` (wasm + manifest + shaders). Large inputs are listed but the browser decides
   whether to fetch them (the runtime enforces a size cap, default 256 MiB total).
+  As built: the preview response also has `available:bool` and `reason`, `job_id`, and `package.{name,version,entry}`.
+  When the preview is not possible (package missing from the store, not a readable gpurun package, over 256 MiB) the
+  answer is still 200 with `available:false`, a plain-text `reason` (the same text is `preview.reason` of the job
+  detail), `package:null` and empty lists. `args` is the manifest's args followed by the job's; `limits` =
+  `{max_memory_pages,timeout_seconds,heartbeat_timeout_seconds,max_checkpoint_bytes[,max_output_bytes]}` with the
+  job's overrides applied; `inputs` lists only inputs the server holds (shared-file-share inputs and
+  garbage-collected blobs are skipped, each with a `notes` entry); `notes` also mentions WebGPU for GPU jobs and
+  that checkpoint/control calls are inert. `/blobs/{digest}` serves only digests that a stored job references
+  (package, input or output; there is no listing and `/blobs/` is 404), 404 for anything else, one `Range` per request
+  (several are 416), `Content-Type: application/octet-stream`, `Content-Disposition: attachment`,
+  `Cache-Control: private, max-age=31536000, immutable`, `If-None-Match` -> 304, 32 concurrent downloads at most
+  (429 `too_many_downloads`), a client that stops reading for 60 s is dropped; needs the view role like the API.
 * `GET /healthz` (no auth) -> 200 `ok` for liveness probes.
 
 ## 5. Pages (stream B)

@@ -261,10 +261,10 @@ var ErrBadQuery = errors.New("bad query")
 
 // JobCursor is a position in a sorted job list (opaque to clients; internal/web encodes it).
 type JobCursor struct {
-	Sort string  `json:"s"`
-	N    float64 `json:"n"`
-	Str  string  `json:"k"`
-	ID   string  `json:"i"`
+	Sort string     `json:"s"`
+	K    [3]float64 `json:"n"`
+	Str  string     `json:"k"`
+	ID   string     `json:"i"`
 }
 
 // JobsQuery selects rows of the global jobs table.
@@ -288,8 +288,10 @@ type JobsPage struct {
 	Next  *JobCursor
 }
 
+// sortKey orders rows; a cursor is the key of the last row of a page, so a page never depends on what
+// happened to the rows before it.
 type sortKey struct {
-	n   float64
+	n   [3]float64
 	str string
 	id  string
 }
@@ -315,33 +317,39 @@ func (s *Server) sortKeyFn(sortName string, pos map[*job]int, now time.Time) (fu
 	desc := strings.HasPrefix(sortName, "-")
 	name := strings.TrimPrefix(sortName, "-")
 	ms := func(t time.Time) float64 { return float64(t.UnixMilli()) }
+	n1 := func(v float64, id string) sortKey { return sortKey{n: [3]float64{v}, id: id} }
 	var f func(*job) sortKey
 	switch name {
 	case "queue", "":
-		// running (and paused) first by start time, then queued in scheduling order, then finished
-		// jobs newest first.
+		// Running (and paused) jobs first by start time, then queued jobs in scheduling order, then
+		// finished jobs newest first. A queued job's key is intrinsic (priority, submit time), not its
+		// position, so a cursor survives other jobs leaving the queue; with --sjf-tiebreak the order is
+		// not intrinsic and the position is used.
 		f = func(j *job) sortKey {
 			switch st := rowStatus(j); st {
 			case "running", "paused":
-				return sortKey{n: ms(j.started), id: j.id}
+				return sortKey{n: [3]float64{0, ms(j.started)}, id: j.id}
 			case "queued":
-				return sortKey{n: 1e13 + float64(pos[j]), id: j.id}
+				if s.cfg.SJFTiebreak {
+					return sortKey{n: [3]float64{1, float64(pos[j])}, id: j.id}
+				}
+				return sortKey{n: [3]float64{1, -float64(j.priority), ms(j.created)}, id: j.id}
 			}
-			return sortKey{n: 2e13 + (5e12 - ms(j.finished)), id: j.id}
+			return sortKey{n: [3]float64{2, 5e12 - ms(j.finished)}, id: j.id}
 		}
 		if desc {
 			return nil, false, fmt.Errorf("%w: sort=queue has no descending form", ErrBadQuery)
 		}
 	case "submitted":
-		f = func(j *job) sortKey { return sortKey{n: ms(j.created), id: j.id} }
+		f = func(j *job) sortKey { return n1(ms(j.created), j.id) }
 	case "started":
-		f = func(j *job) sortKey { return sortKey{n: ms(j.started), id: j.id} }
+		f = func(j *job) sortKey { return n1(ms(j.started), j.id) }
 	case "ended":
-		f = func(j *job) sortKey { return sortKey{n: ms(j.finished), id: j.id} }
+		f = func(j *job) sortKey { return n1(ms(j.finished), j.id) }
 	case "name":
 		f = func(j *job) sortKey { return sortKey{str: strings.ToLower(j.spec.GetName()), id: j.id} }
 	case "priority":
-		f = func(j *job) sortKey { return sortKey{n: float64(j.priority), id: j.id} }
+		f = func(j *job) sortKey { return n1(float64(j.priority), j.id) }
 	case "status":
 		f = func(j *job) sortKey { return sortKey{str: rowStatus(j), id: j.id} }
 	case "duration":
@@ -353,7 +361,7 @@ func (s *Server) sortKeyFn(sortName string, pos map[*job]int, now time.Time) (fu
 			if !j.finished.IsZero() {
 				end = j.finished
 			}
-			return sortKey{n: end.Sub(j.started).Seconds(), id: j.id}
+			return n1(end.Sub(j.started).Seconds(), j.id)
 		}
 	default:
 		return nil, false, fmt.Errorf("%w: unknown sort %q", ErrBadQuery, sortName)
@@ -362,8 +370,10 @@ func (s *Server) sortKeyFn(sortName string, pos map[*job]int, now time.Time) (fu
 }
 
 func keyLess(a, b sortKey) bool {
-	if a.n != b.n {
-		return a.n < b.n
+	for i := range a.n {
+		if a.n[i] != b.n[i] {
+			return a.n[i] < b.n[i]
+		}
 	}
 	if a.str != b.str {
 		return a.str < b.str
@@ -459,7 +469,7 @@ func (s *Server) Jobs(q JobsQuery) (JobsPage, error) {
 		if c.Sort != sortName {
 			return JobsPage{}, fmt.Errorf("%w: the cursor belongs to sort %q", ErrBadQuery, c.Sort)
 		}
-		ck := sortKey{n: c.N, str: c.Str, id: c.ID}
+		ck := sortKey{n: c.K, str: c.Str, id: c.ID}
 		start = sort.Search(len(cands), func(i int) bool { // first candidate strictly after the cursor
 			if desc {
 				return keyLess(cands[i].k, ck)
@@ -483,7 +493,7 @@ func (s *Server) Jobs(q JobsQuery) (JobsPage, error) {
 	}
 	if end < len(cands) {
 		last := cands[end-1]
-		page.Next = &JobCursor{Sort: sortName, N: last.k.n, Str: last.k.str, ID: last.k.id}
+		page.Next = &JobCursor{Sort: sortName, K: last.k.n, Str: last.k.str, ID: last.k.id}
 	}
 	return page, nil
 }

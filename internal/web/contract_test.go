@@ -363,10 +363,15 @@ func TestContractMatchesWebMD(t *testing.T) {
 	sec := doc[start:end]
 
 	var all = map[string]bool{}
+	for _, x := range healthExtras {
+		all[x] = true
+	}
 	for _, s := range []schema{summarySchema, serverSchema, countsSchema, wcountsSchema, workerSchema, capsSchema, gpuSchema, slotsSchema, healthSchema, totalsSchema,
 		currentSchema, eventSchema, rowSchema, workerRefSchema, etaSchema, detailSchema, specSchema, inputSchema, attemptSchema, jobEventSchema, metricsSchema, previewObj,
 		logSchema, lineSchema, pageSchema, prevSchema, prevPkg, prevInput, errSchema,
-		{"limits": "", "requirements": "", "timeout_s": "", "heartbeat_timeout_s": "", "max_output_bytes": "", "max_attempts": "", "gpu": "", "cpu_slots": "", "labels": "", "max_memory_pages": ""}} {
+		{"limits": "", "requirements": "", "timeout_s": "", "heartbeat_timeout_s": "", "max_output_bytes": "", "max_attempts": "", "gpu": "", "cpu_slots": "", "labels": "", "max_memory_pages": "",
+			"max_checkpoint_bytes": "", "min_memory_bytes": "", "min_cpu_cores": "", "min_gpu_buffer_bytes": "", "min_abi_version": "", "worker": "",
+			"timeout_seconds": "", "heartbeat_timeout_seconds": "", "entry": "", "name": "", "version": "", "available": "", "reason": "", "job_id": ""}} {
 		for k := range s {
 			all[k] = true
 		}
@@ -404,4 +409,4 @@ func TestContractMatchesWebMD(t *testing.T) {
 }
 
 // allowedProse are identifiers that look like field names in WEB.md's shorthand but are not response fields.
-var allowedProse = map[string]bool{"queue": true, "running": true, "queued": true, "paused": true, "ok": true}
+var allowedProse = map[string]bool{"queue": true, "running": true, "queued": true, "paused": true, "ok": true, "staging": true}

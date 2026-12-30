@@ -63,11 +63,100 @@ func main() {
 }
 `
 
+// slotCPUGuest imports nothing from the gpu module, so it runs on a job without a GPU slot. It
+// copies /node/info.json to /out/node.json, then sleeps the number of milliseconds in its last arg.
+const slotCPUGuest = `package main
+
+import (
+	"os"
+	"strconv"
+	"time"
+)
+
+func main() {
+	n, _ := strconv.Atoi(os.Args[len(os.Args)-1])
+	b, _ := os.ReadFile("/node/info.json")
+	os.WriteFile("/out/node.json", b, 0o644)
+	time.Sleep(time.Duration(n) * time.Millisecond)
+}
+`
+
+// slotGPUGuest is the same but imports the gpu module (so submit marks the job as needing a GPU
+// slot) and drives the device while it sleeps.
+const slotGPUGuest = `package main
+
+import (
+	"os"
+	"strconv"
+	"time"
+)
+
+//go:wasmimport gpu heartbeat
+func heartbeat(step, total int64) uint32
+
+//go:wasmimport gpu buffer_create
+func bufferCreate(size int64, usage int32) uint32
+
+//go:wasmimport gpu buffer_destroy
+func bufferDestroy(h uint32) uint32
+
+func main() {
+	n, _ := strconv.Atoi(os.Args[len(os.Args)-1])
+	b, _ := os.ReadFile("/node/info.json")
+	os.WriteFile("/out/node.json", b, 0o644)
+	end := time.Now().Add(time.Duration(n) * time.Millisecond)
+	for time.Now().Before(end) {
+		h := bufferCreate(64, 0)
+		heartbeat(0, 0)
+		bufferDestroy(h)
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+`
+
 var (
 	guestOnce sync.Once
 	guestTar  string
 	guestErr  string
+
+	slotGuestMu   sync.Mutex
+	slotGuestTars = map[string]string{}
 )
+
+// slotGuestPackage builds (once per test binary) a slot-test guest and returns its package tar.
+func slotGuestPackage(t *testing.T, name, src string) string {
+	t.Helper()
+	slotGuestMu.Lock()
+	defer slotGuestMu.Unlock()
+	if p, ok := slotGuestTars[name]; ok {
+		return p
+	}
+	work, err := os.MkdirTemp("", "gpurun-slotguest-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDir, pk := filepath.Join(work, "src"), filepath.Join(work, "pkg")
+	os.MkdirAll(srcDir, 0o755)
+	os.MkdirAll(pk, 0o755)
+	os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0o644)
+	os.WriteFile(filepath.Join(pk, "manifest.json"), []byte(`{"name":"`+name+`","version":"1","entry":"main.wasm"}`), 0o644)
+	cache := os.Getenv("GOCACHE")
+	if cache == "" {
+		cache = filepath.Join(os.TempDir(), "gocache")
+	}
+	cmd := exec.Command("go", "build", "-o", filepath.Join(pk, "main.wasm"), filepath.Join(srcDir, "main.go"))
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm", "GOCACHE="+cache, "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
+	cmd.Dir = srcDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skip("cannot build wasip1 guest: " + err.Error() + "\n" + string(out))
+	}
+	tar := filepath.Join(work, name+".tar")
+	if err := pkg.Pack(pk, tar); err != nil {
+		t.Fatal(err)
+	}
+	slotGuestTars[name] = tar
+	return tar
+}
 
 // guestPackage builds (once per test binary) the test guest and returns the path of its package tar.
 func guestPackage(t *testing.T) string {

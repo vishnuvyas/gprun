@@ -28,10 +28,11 @@ const usage = `usage:
 Distributed mode (one server, any number of GPU workers, submitters; see DIST.md):
   gpurun serve   --data-dir DIR [--listen :7070] [--token-file F | --worker-token-file F --submit-token-file F]
                  [--tls-cert F --tls-key F] [--keep-weeks N] [--reconnect-grace DUR] [--max-attempts N] [--max-output SIZE]
-  gpurun client  --server HOST:PORT [--token-file F] [--name N] [--work-dir DIR] [--max-jobs N] [--label k=v]...
+  gpurun client  --server HOST:PORT [--token-file F] [--name N] [--work-dir DIR] [--label k=v]...
+                 [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
                  [--cache-size SIZE] [--tls-ca F] [--insecure] [--finish-jobs] [--no-gpu] [--allow-sleep]
   gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...] [--input GUESTPATH=FILE]... [--input-dir DIR]
-                 [--param k=v]... [--name N] [--label k=v]... [--require-gpu] [--worker NAME] [--timeout S]
+                 [--param k=v]... [--name N] [--label k=v]... [--require-gpu] [--cpu-slots N] [--worker NAME] [--timeout S]
                  [--heartbeat-timeout S] [--max-output SIZE] [--wait|--follow] [--out DIR]
   gpurun jobs    --server HOST:PORT list [--status S,...] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
   gpurun workers --server HOST:PORT [--json]

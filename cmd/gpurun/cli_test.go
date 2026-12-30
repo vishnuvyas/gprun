@@ -138,6 +138,30 @@ func TestServeConfig(t *testing.T) {
 	}
 }
 
+func TestClientSlotArgs(t *testing.T) {
+	clearEnv(t)
+	var se bytes.Buffer
+	o, code := parseClient([]string{"--server", "h:1", "--insecure", "--cpu-slots", "6", "--reserve-cores", "2", "--gpu-slots", "0,2"}, &se)
+	if o == nil || o.cfg.CPUSlots != 6 || o.cfg.ReserveCores != 2 || o.cfg.GPUSlots != "0,2" {
+		t.Fatalf("slots cfg %+v (%d) %s", o, code, se.String())
+	}
+	// auto spellings, and --no-gpu next to the default selection
+	o, _ = parseClient([]string{"--server", "h:1", "--insecure", "--cpu-slots", "AUTO", "--gpu-slots", "none", "--no-gpu"}, &se)
+	if o == nil || o.cfg.CPUSlots != 0 || !o.cfg.NoGPU {
+		t.Fatalf("auto cfg %+v", o)
+	}
+	// --max-jobs still works, as a deprecated alias that says so
+	se.Reset()
+	o, _ = parseClient([]string{"--server", "h:1", "--insecure", "--max-jobs", "3"}, &se)
+	if o == nil || o.cfg.MaxJobs != 3 || o.cfg.CPUSlots != 0 || !strings.Contains(se.String(), "deprecated") {
+		t.Fatalf("max-jobs cfg %+v stderr %q", o, se.String())
+	}
+	if _, _, e := run("client", "-h"); !strings.Contains(e, "--cpu-slots") || !strings.Contains(e, "--reserve-cores") || !strings.Contains(e, "--gpu-slots") ||
+		!strings.Contains(e, "deprecated alias") || !strings.Contains(e, "not") {
+		t.Errorf("client -h does not document slots:\n%s", e)
+	}
+}
+
 func TestClientArgs(t *testing.T) {
 	clearEnv(t)
 	dir := t.TempDir()
@@ -150,26 +174,34 @@ func TestClientArgs(t *testing.T) {
 	}
 	c := o.cfg
 	if c.ServerAddr != "h:7070" || c.Token != "wtok" || !c.Insecure || c.Name != "box" || c.WorkDir != "/w" || c.MaxJobs != 2 ||
-		c.Labels["gpu"] != "m4" || c.Labels["zone"] != "a" || c.CacheBytes != 512<<20 || !c.FinishJobs || !c.NoGPU || !o.allowSleep || c.Version != version || c.NewDevice == nil {
+		c.Labels["gpu"] != "m4" || c.Labels["zone"] != "a" || c.CacheBytes != 512<<20 || !c.FinishJobs || !c.NoGPU || !o.allowSleep || c.Version != version || c.GPUs == nil || c.CPUSlots != 0 || c.GPUSlots != "auto" {
 		t.Fatalf("cfg %+v", c)
 	}
 	// defaults from env
 	t.Setenv("GPURUN_SERVER", "env:1")
 	t.Setenv("GPURUN_TOKEN", "envtok")
 	o, code = parseClient([]string{"--insecure"}, &se)
-	if o == nil || o.cfg.ServerAddr != "env:1" || o.cfg.Token != "envtok" || o.cfg.CacheBytes != 20<<30 || o.cfg.MaxJobs != 1 {
+	if o == nil || o.cfg.ServerAddr != "env:1" || o.cfg.Token != "envtok" || o.cfg.CacheBytes != 20<<30 || o.cfg.MaxJobs != 0 || o.cfg.CPUSlots != 0 || o.cfg.ReserveCores != 0 {
 		t.Fatalf("env cfg %+v (%d)", o, code)
 	}
 	t.Setenv("GPURUN_SERVER", "")
 	for name, args := range map[string][]string{
-		"no server":   {"--insecure"},
-		"bad label":   {"--server", "h:1", "--label", "novalue"},
-		"bad size":    {"--server", "h:1", "--cache-size", "20 parsecs"},
-		"max jobs":    {"--server", "h:1", "--max-jobs", "0"},
-		"extra arg":   {"--server", "h:1", "extra"},
-		"bad level":   {"--server", "h:1", "--log-level", "x"},
-		"unknown":     {"--bogus"},
-		"missing tok": {"--server", "h:1", "--insecure", "--token-file", filepath.Join(dir, "nope")},
+		"no server":       {"--insecure"},
+		"bad label":       {"--server", "h:1", "--label", "novalue"},
+		"bad size":        {"--server", "h:1", "--cache-size", "20 parsecs"},
+		"max jobs":        {"--server", "h:1", "--max-jobs", "-1"},
+		"zero cpu slots":  {"--server", "h:1", "--cpu-slots", "0"},
+		"junk cpu slots":  {"--server", "h:1", "--cpu-slots", "many"},
+		"huge cpu slots":  {"--server", "h:1", "--cpu-slots", "5000"},
+		"both":            {"--server", "h:1", "--cpu-slots", "2", "--max-jobs", "2"},
+		"neg reserve":     {"--server", "h:1", "--reserve-cores", "-1"},
+		"junk gpu slots":  {"--server", "h:1", "--gpu-slots", "x"},
+		"dup gpu slots":   {"--server", "h:1", "--gpu-slots", "1,1"},
+		"no-gpu vs slots": {"--server", "h:1", "--no-gpu", "--gpu-slots", "0"},
+		"extra arg":       {"--server", "h:1", "extra"},
+		"bad level":       {"--server", "h:1", "--log-level", "x"},
+		"unknown":         {"--bogus"},
+		"missing tok":     {"--server", "h:1", "--insecure", "--token-file", filepath.Join(dir, "nope")},
 	} {
 		se.Reset()
 		o, code := parseClient(args, &se)
@@ -471,9 +503,28 @@ func TestTables(t *testing.T) {
 	b.Reset()
 	printWorkerTable(&b, []*pb.WorkerInfo{{WorkerId: "abcdef0123456789", Name: "m4", Connected: true,
 		Caps: &pb.Capabilities{Gpu: &pb.GPUInfo{Name: "Apple M4"}, Total: &pb.Resources{CpuCores: 10, MemoryBytes: 16 << 30}, Available: &pb.Resources{MemoryBytes: 8 << 30}, MaxConcurrentJobs: 1, Labels: map[string]string{"a": "b"}}}}, now)
-	for _, want := range []string{"m4", "abcdef01", "connected", "Apple M4", "16.0 GiB", "0/1", "a=b"} {
+	for _, want := range []string{"m4", "abcdef01", "connected", "Apple M4", "16.0 GiB", "CPU SLOTS", "GPU SLOTS", "0/1", "a=b"} { // old server: max_concurrent_jobs fallback
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("workers table missing %q:\n%s", want, b.String())
+		}
+	}
+	// slot-aware: 3 of 8 cpu slots and 1 of 2 gpu slots in use
+	b.Reset()
+	printWorkerTable(&b, []*pb.WorkerInfo{{WorkerId: "w2", Name: "big", Connected: true,
+		CpuSlotsTotal: 8, CpuSlotsFree: 5, GpuSlotsTotal: 2, GpuSlotsFree: 1, RunningJobIds: []string{"a", "b"},
+		Caps: &pb.Capabilities{Gpu: &pb.GPUInfo{Name: "GPU A"}, GpuSlots: []*pb.GPUSlot{{Index: 0}, {Index: 1}}, CpuSlots: 8, Total: &pb.Resources{CpuCores: 8}}}}, now)
+	for _, want := range []string{"3/8", "1/2", "GPU A (+1)"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("slot-aware workers table missing %q:\n%s", want, b.String())
+		}
+	}
+	b.Reset()
+	printJobDetail(&b, &pb.JobInfo{JobId: "j-8", Status: pb.JobStatus_RUNNING, WorkerName: "big",
+		Slots: &pb.SlotAssignment{CpuSlots: []uint32{2, 3}, GpuIndex: ptr(uint32(1))},
+		Spec:  &pb.JobSpec{Requirements: &pb.Requirements{Gpu: true, CpuSlots: 2}, Package: &pb.BlobRef{Digest: "sha256:" + strings.Repeat("a", 64)}}})
+	for _, want := range []string{"slots:", "cpu 2,3; gpu 1", "cpu-slots=2"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("job detail missing %q:\n%s", want, b.String())
 		}
 	}
 	b.Reset()
@@ -483,3 +534,5 @@ func TestTables(t *testing.T) {
 		t.Errorf("detail:\n%s", b.String())
 	}
 }
+
+func ptr[T any](v T) *T { return &v }

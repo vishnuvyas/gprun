@@ -202,7 +202,7 @@ Remote servers use `--tls-cert/--tls-key` on `serve` and `--tls-ca CA.pem` on cl
   mutex (the Device contract is single-goroutine). `MaxJobs > 1` therefore overlaps CPU work, not GPU work.
 - **CPU-only workers** (`--no-gpu` or no usable GPU) have no `gpu` wasm module: guests that import it (even only
   `heartbeat`) trap at instantiation, and the watchdog is off.
-- **Not covered by v1:** lazy fetch of `/in` from the server or the share (inputs are fully available before start), TLS client certificates (token auth only), per-job
+- **Not covered by v1:** TLS client certificates (token auth only), per-job
   GPU time accounting, resuming uploads that failed mid-stream (downloads resume), multiple servers/HA.
 
 ## 8. Linux and container workers
@@ -304,8 +304,162 @@ label and pin jobs with `--worker`/labels). `VERIFY_NONE`/`STAT` accept whatever
 is pinned (`AUTO`/`FULL`). A file changed after verification, while the guest runs, is seen by the guest as changed (there
 is no snapshot); the digest check is time-of-check, not time-of-use.
 
-**Known limits.** Inputs are still fully available before the guest starts: no lazy or partial reads, and a first-use
-`AUTO`/`FULL` verification of a multi-GB file delays the start by its hash time. The index is keyed by (root, path), so the
+**Known limits.** Inputs fetched from the server are fully available before the guest starts unless they are lazy (section
+10; shared files are read in place already), and a first-use `AUTO`/`FULL` verification of a multi-GB file delays the start by its hash time. The index is keyed by (root, path), so the
 same file reached through two roots is hashed twice. No per-share quotas or ACLs, no write access to shares (outputs
 still go to `/out` and the server). The submitter-side digest is computed in one pass at submit time, so a file edited
 between submit and run is caught by verification (and falls back to streaming only if a blob was uploaded).
+
+## 10. Lazy inputs
+
+A **lazy** input is a stream-sourced input that is not downloaded before the job starts. The job starts at once; the guest
+sees `/in/<path>` as an ordinary read-only regular file of the correct size; the bytes are fetched from the server **on
+first access, in blocks**, kept in a sparse file on the worker, and re-used by every later read and every later job.
+
+```
+gpurun submit pkg.tar --input-lazy big.bin=./big.bin --wait   # this input is lazy
+gpurun submit pkg.tar --input-dir data/ --lazy                # every uploaded input is lazy
+gpurun submit pkg.tar --input-dir data/ --no-lazy             # never lazy, whatever the worker's policy
+gpurun client --server ... --lazy-min-size 1GiB               # worker: inputs >= 1 GiB are lazy unless --no-lazy was given
+```
+
+### 10.1 Policy
+
+`InputFile.lazy` is `LAZY_AUTO` (0, the wire default: old submitters, `--input`), `LAZY_ON` (`--input-lazy`, `--lazy`) or
+`LAZY_OFF` (`--no-lazy`). The worker's negotiation per input becomes **cache -> shared -> lazy | stream**:
+
+1. blob fully in the blob cache: `cache` (never lazy);
+2. usable shared file: `shared` (never lazy; it is read in place);
+3. otherwise lazy if `lazy=ON`, or `lazy=AUTO` and (`blob.size >= --lazy-min-size`, or blocks of that blob are already in
+   the partial cache); `lazy=OFF`, `--no-lazy` on the worker, an empty file, or a missing size mean a normal stream download.
+
+A partially cached blob therefore counts as a cache hit for the blocks it has, and only the missing blocks are fetched.
+**Default policy: `--lazy-min-size 0`, i.e. nothing is lazy unless the submitter asked.** Lazy trades start latency for
+exposure to network failures *during* the run (section 10.5) and is slower than a bulk download for a guest that reads
+everything once; making it implicit would change the failure behavior of every existing job. Operators of big-data workers
+set e.g. `--lazy-min-size 1GiB`. An older worker ignores the field and streams the whole blob (proto3 unknown field); a
+worker talking to an older server (no `Manifest` RPC) falls back to a normal download and records why in `input_source`.
+The server validates the enum, rejects `LAZY_ON` on an input without a blob, and fills in `blob.size` from its store when the
+submitter left it 0 (workers decide by size).
+
+### 10.2 Protocol (backward compatible)
+
+* `GetRequest.length` (new): 0 = to the end, exactly as before. With `length > 0` the server sends `[offset, offset+length)`:
+  it `Seek`s to `offset` and reads only that range from the store, never the rest of the blob. Chunks keep the `BlobChunk`
+  layout (<= 256 KiB, absolute offsets, the first carries `digest` and `total_size` = whole blob); **the last chunk of a range
+  has `eof=true`**. `offset+length > size` (overflow-safe) is `INVALID_ARGUMENT` before any byte is sent: never a short read.
+  Several ranges are several `Get` streams, so a worker fetches blocks in parallel (default 4 streams) without tearing down
+  anything. `Download` (full, resumable) is unchanged.
+* `Blobs.Manifest(digest, first, max)` (new): the sha256 of every **1 MiB granule** (`blobs.Granule`, last one shorter) of
+  the blob, 32 bytes each, paged (<= 65536 per response; 32 KiB per GiB of blob). The store computes them in the same pass
+  that verifies a `Put` (also for resumed uploads) and keeps them in `<store>/manifest/<hex>`; a blob stored before this
+  feature is hashed once on first request (one sequential read, then cached). They are removed with the blob.
+* The server counts what it serves (`Service.Stats()`, `Server.BlobStats()`: Gets, range Gets, Manifests, bytes sent).
+
+### 10.3 Worker block cache (`internal/blockcache`)
+
+Each partially present blob lives in `<work-dir>/lazy/<hex>/`: `data` (sparse, full size, created with `Truncate`), `meta`
+(presence bitmap, one bit per block, with header: magic, size, block size, block count, CRC-32), `manifest` (the granule
+hashes, fetched once). The block size is `--lazy-block-size` (default 4 MiB, a multiple of 1 MiB); a partial written with
+another block size is discarded at startup.
+
+* **Reads.** `ReadAt` finds the blocks covering the range, waits for the ones that are missing and then `pread`s the data
+  file. Concurrent readers (several guest threads, several jobs on the same blob) of one block share **one fetch**
+  (singleflight per block). Contiguous missing blocks of one read are coalesced into range streams of <= 16 blocks and split
+  so that up to `--lazy-parallel` (default 4, worker-wide) run at once. Demand fetches take a stream slot first.
+* **Verification.** Every granule is hashed on arrival and compared with the manifest; the block is marked present only after
+  all its granules matched, so a corrupt or truncated response never becomes visible (it is retried; after 3 corrupt
+  responses the read fails). *Integrity anchor:* the blob digest is a whole-file sha256, so per-block hashes cannot be derived
+  from it; they are **trusted from the authenticated server** (the same trust as the bytes themselves; the server computed
+  them from a blob whose sha256 it verified when stored). What the digest anchors is the *complete* file: when the last block
+  arrives the worker hashes the assembled `data` file; on a match it is moved (`Store.Adopt`, a rename) into the normal blob
+  store and from then on is a regular `cache` hit; on a **mismatch the partial is evicted and the job fails with
+  `host_error`** ("lazy input ... failed verification"). A job that reads the whole file waits for this check before its
+  result is reported. A file that is never completely read is only ever verified block by block.
+* **Crash safety.** A block's bytes are written first and marked in memory; the bitmap is persisted every second and at job
+  end by `fsync(data)` **then** writing `meta.tmp` and renaming it, so a persisted bit never points at bytes that are not on
+  disk. A crash loses at most a second of progress (those blocks are fetched again). A corrupt/truncated `meta`, a `data` file
+  of the wrong size, or a foreign directory is discarded at startup; `Truncate` on a fresh file means unwritten blocks read
+  as zeros but are never marked present.
+* **Read-ahead.** A handle that reads sequentially (two consecutive reads, the second starting where the first ended)
+  prefetches `--lazy-readahead` bytes (default 16 MiB, 0 = off) beyond the read, opportunistically: read-ahead takes a stream
+  slot only if one is free and is never retried, so it cannot delay a demand read. Random access (any jump) resets the
+  detector and prefetches nothing.
+* **Background fill** (`--lazy-fill`, default off). While a job holds a lazy input the worker also fetches its remaining
+  blocks, one low-priority stream at a time, so the blob becomes complete (verified, promoted) even if the guest never reads
+  it all. It stops when the job ends.
+* **Space and GC.** Partials share `--cache-size` with complete blobs: a partial counts its *present* blocks. The worker's GC
+  (after every job) first evicts partials, least recently used first, until blobs + partials fit; then complete blobs as
+  before. A blob of a running job (every input digest, lazy ones included) and any open partial is protected; a partial idle
+  for 7 days is removed regardless. Sparse files only occupy what was written on APFS/ext4/xfs; on a file system without sparse
+  files the full size is allocated when the file is created.
+
+### 10.4 Guest-facing file
+
+`vfs.Input.Lazy` (a `ReadAt` + `Size` source) makes `/in/<path>` a regular file of the true size (mode 0444, mtime = job
+start), listed with its true size by `readdir`/`stat`. `/in` is the `os.DirFS` mount with an `fs.FS` overlay: the staged
+directory holds an empty placeholder (so the tree is real) and `Open`/`Stat`/`ReadDir` replace it by a handle that
+implements `io.Reader`, `io.Seeker` and `io.ReaderAt` (wazero 1.12 uses `ReaderAt` for `pread`, `Read`/`Seek` for
+`read`/`lseek`, `Stat` for `fstat`; it needs nothing else) and **nothing that writes**: open for writing, truncate, chmod,
+rename, unlink and creating files all fail, tested with a real wasm guest doing random `pread`s over a 256 MiB synthetic file.
+There is no mmap in WASI, so every access is a `pread`/`read` host call that blocks until its blocks are present.
+
+### 10.5 Failure semantics (fail fast)
+
+* A block fetch error is retried with exponential backoff (jittered, `1s` doubling to `30s`, the staging policy) while the
+  job is live; the failure count resets whenever a block completes. After **12 consecutive failed attempts (about 4 minutes
+  of continuous trouble)** the fetch gives up. Permanent errors (`NOT_FOUND`, `INVALID_ARGUMENT`, a size that disagrees with
+  the job, a local disk error) are not retried; corrupt data gives up after 3. A range stream that delivers no byte for
+  `--lazy-stall-timeout` (default 2 min) is aborted and counts as a failure.
+* When a read's budget is exhausted the guest's `pread` returns an I/O error **and the run is cancelled** (the guest might
+  ignore the error): the job ends `FAILED` with reason `host_error` and an error such as
+  `lazy input "big": read failed: fetching blocks 3-3 of sha256:...: giving up after 12 failed attempts: ... Unavailable`.
+  The handle is then dead: later reads fail immediately. Read-ahead and fill failures are silent (the block is fetched as a
+  demand read later, with a full budget).
+* **Cancel, timeout, shutdown.** A blocked read waits on the job's context, on the run's context (timeout, watchdog) and on
+  the worker's: job cancel (`canceled`), `limits.timeout_seconds`, a watchdog stall and worker shutdown (`worker_shutdown`)
+  all unblock it at once. A fetch already in flight finishes in the background (it is shared with other readers and its data
+  is kept).
+* **Reconnects.** Block fetches use the worker's gRPC connection, not the Coordinator session. A session loss does not touch
+  a running job or its lazy input; a server restart or network outage makes in-flight fetches fail with `UNAVAILABLE`, they are
+  retried on the re-dialled connection, and the job simply sees a slow read. The 12-failure budget above is the bound: a server
+  that is back within about 4 minutes costs nothing but time (tested: server killed in the middle of a lazy job).
+  If the *worker* process restarts, jobs do not survive (as always, section 7); the partial blocks do.
+* A job requeued after `worker_lost` re-opens the same partial: blocks already fetched are not fetched again.
+
+### 10.6 Liveness
+
+The watchdog (SPEC.md) kills a guest with no heartbeat or GPU progress for `heartbeat_timeout_seconds`. A guest blocked in a lazy
+read cannot heartbeat, so `runner.Config.Liveness` lets the worker report **the time bytes of any of the job's lazy inputs last
+arrived**; the watchdog takes the latest of heartbeat, GPU progress and this. A slow but moving fetch (tested: a 3 s read
+with a 1 s limit, a chunk every 100 ms) is never killed; a fetch that delivers nothing is killed after the limit
+(`heartbeat_timeout`; the run context cancel unblocks the read, so no forced exit). On a worker without a GPU there is no
+watchdog (existing behavior); there the stall timeout and the retry budget bound a lazy read.
+
+### 10.7 Observability
+
+* `input_source` (before the guest starts): `source=lazy`, `bytes=0`, `size`, `staged=lazy`, `blocks`, `block_size`,
+  `present_blocks` (already cached from earlier jobs).
+* `input_stats` per lazy input every 30 s while it changes and once at job end (`final=true`): `bytes_fetched` (this job's
+  transfers for this input), `size`, `blocks_fetched`, `blocks_total`, `blocks_cache_hit` (needed blocks that were already
+  present), `blocks_shared` (waited on another reader's fetch), `readahead_blocks`, `readahead_hits`, `reads`, `read_bytes`,
+  `stall_seconds` (time the guest spent blocked), `present_blocks`, `complete`.
+* `gpurun jobs get` prints them: `big  lazy  256.0 MiB  0.0s  fetched 16.0 MiB in 4/64 blocks, 0 cache-hit, 0
+  read-ahead-hit, stalled 0.1s, 4 reads (final)`; `gpurun jobs watch` shows the raw events.
+
+Measured (`TestE2ELazyInput`, real server, worker and wasm guest, 256 MiB input): at `RUNNING` zero range reads had been
+served; a guest reading four ranges moved 16.0 MiB (4 blocks, 6.3 %) in 4 range `Get`s plus one `Manifest`; a second job
+re-reading one of those blocks and one new block moved exactly 4.0 MiB.
+
+### 10.8 Security and limits
+
+* A lazy file is read-only and its size is the blob size fixed at submit time; the guest cannot create, grow or write it, and
+  no path or capability changed (`/in` is still the same read-only `fs.FS` mount). The server refuses ranges beyond the blob
+  and the worker refuses responses that do not match the request (digest, offsets, length, eof).
+* The worker trusts the server's manifest for partial reads (10.3). A compromised server could serve different bytes than
+  the digest names to a job that reads only part of a file; it could equally have served a different job spec. Whole-file
+  checks still apply once the file is complete.
+* The manifest is fetched in full when the input is first opened (32 MiB for a 1 TiB blob) and kept on the worker. Random reads
+  smaller than a block cost a whole block (use `--lazy-block-size 1MiB` for sparse access patterns). Only inputs fetched from
+  the server can be lazy (not shared files, which are already read in place; not outputs). Verification of a complete file
+  costs one sequential read of it, at the end. Block-size changes discard cached partials.

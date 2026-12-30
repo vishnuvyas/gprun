@@ -23,6 +23,10 @@ const (
 	sessionQueue  = 256
 	maxWorkerIDLn = 128
 	maxSlots      = 1024
+	maxGPUSlots   = 64
+	// slotBusyRetry caps the cooldown after a worker refused an offer only because its slots were
+	// taken (a race between the server's accounting and the worker's): such a job is retried soon.
+	slotBusyRetry = 2 * time.Second
 )
 
 type worker struct {
@@ -197,6 +201,10 @@ func (s *Server) handleMsg(sess *session, m *pb.WorkerMessage) error {
 		if j == nil {
 			return nil
 		}
+		if st.Slots != nil && !proto.Equal(j.slots, st.Slots) {
+			j.slots = proto.Clone(st.Slots).(*pb.SlotAssignment)
+			s.persistLocked(j)
+		}
 		s.advanceLocked(j, st.GetPhase(), "")
 	case *pb.WorkerMessage_Event:
 		ev := x.Event
@@ -264,6 +272,9 @@ func (s *Server) onJobAckLocked(w *worker, a *pb.JobAck) {
 		return
 	}
 	cd := s.cfg.RejectCooldown
+	if a.SlotsBusy && cd > slotBusyRetry {
+		cd = slotBusyRetry
+	}
 	wid := w.id
 	reason := "rejected by " + w.name
 	if a.Reason != "" {
@@ -305,6 +316,12 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 	case h.Caps.MaxConcurrentJobs > maxSlots:
 		s.rejectLocked(sess, "max_concurrent_jobs too large", 0)
 		return nil
+	case h.Caps.CpuSlots > maxSlots:
+		s.rejectLocked(sess, "cpu_slots too large", 0)
+		return nil
+	case len(h.Caps.GpuSlots) > maxGPUSlots:
+		s.rejectLocked(sess, "too many gpu_slots", 0)
+		return nil
 	}
 	now := s.now()
 	w := s.workers[h.WorkerId]
@@ -337,8 +354,9 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 	}
 	s.send(sess, &pb.ServerMessage{Msg: &pb.ServerMessage_Welcome{Welcome: &pb.Welcome{
 		SessionId: sess.id, StatusIntervalS: iv, ServerVersion: serverVersion}}})
+	cpuSlots, gpuSlots := w.slotTotals()
 	s.log.Info("worker connected", "worker", w.name, "id", w.id, "session", sess.id,
-		"running", len(h.Running), "unacked", len(h.UnackedResults))
+		"running", len(h.Running), "unacked", len(h.UnackedResults), "cpu_slots", cpuSlots, "gpu_slots", gpuSlots)
 
 	// Reattach what the worker still handles.
 	listed := map[string]bool{}
@@ -353,7 +371,10 @@ func (s *Server) onHello(sess *session, h *pb.Hello) error {
 		wasOrphan := j.orphaned
 		j.orphaned = false
 		delete(s.orphans, j)
-		w.running[j.id] = j
+		w.running[j.id] = j // slot usage is derived from this map, so it is rebuilt right here
+		if rj.Slots != nil {
+			j.slots = proto.Clone(rj.Slots).(*pb.SlotAssignment)
+		}
 		if wasOrphan {
 			s.emitStateLocked(j, "worker reattached", nil)
 		}

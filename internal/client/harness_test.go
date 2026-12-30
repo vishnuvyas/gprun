@@ -526,7 +526,9 @@ func (f *fakeServer) spec(t *testing.T, args []string, inputs map[string]string,
 		t.Fatal(err)
 	}
 	s := &pb.JobSpec{Name: "t", Package: &pb.BlobRef{Digest: pd, Size: uint64(n)}, Args: args, Submitter: "tester",
-		Params: map[string]string{"k": "v"}, Labels: map[string]string{"l": "1"}}
+		Params: map[string]string{"k": "v"}, Labels: map[string]string{"l": "1"},
+		// the test guest imports the gpu module, so its jobs need a GPU slot (mut may override)
+		Requirements: &pb.Requirements{Gpu: true}}
 	for p, content := range inputs {
 		d, n, err := f.store.Put(bytes.NewReader([]byte(content)))
 		if err != nil {
@@ -577,7 +579,7 @@ func startWorker(t *testing.T, f *fakeServer, mut func(*Config)) *testWorker {
 	w := &testWorker{t: t, done: make(chan error, 1), dir: t.TempDir()}
 	cfg := Config{
 		ServerAddr: "passthrough:///bufnet", Insecure: true, Token: "tok",
-		Name: "w1", WorkDir: w.dir, MaxJobs: 1, CacheBytes: 1 << 30,
+		Name: "w1", WorkDir: w.dir, MaxJobs: 1, CacheBytes: 1 << 30, WasmCacheDir: sharedWasmCache,
 		ReconnectMin: 20, ReconnectMax: 100, OutputPollInterval: 50 * time.Millisecond,
 		DialOptions: []grpc.DialOption{grpc.WithContextDialer(f.dial)},
 		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -657,3 +659,20 @@ func fmtMsgs(ms []*pb.WorkerMessage) string {
 }
 
 var _ = time.Second
+
+func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// sharedWasmCache is one compiled-code cache for every test worker: compiling the (large) Go test
+// guests under the race detector takes seconds, and each worker would otherwise do it itself.
+var sharedWasmCache string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "clientwasmcache")
+	if err != nil {
+		panic(err)
+	}
+	sharedWasmCache = dir
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}

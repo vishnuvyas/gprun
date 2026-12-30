@@ -111,6 +111,7 @@ func capsToNodeDoc(c *pb.Capabilities) vfs.NodeDoc {
 		Name: c.GetHostname(), Hostname: c.GetHostname(), OS: c.GetOs(), Arch: c.GetArch(),
 		CPUCores: c.GetTotal().GetCpuCores(), MemoryBytes: c.GetTotal().GetMemoryBytes(),
 		ABIVersion: c.GetAbiVersion(), Version: c.GetVersion(), Labels: c.GetLabels(),
+		CPUSlots: 1, CPUSlotIDs: []int{0}, // a local run is one job on one core's worth of slot
 	}
 	if d.Labels == nil {
 		d.Labels = map[string]string{}

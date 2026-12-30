@@ -318,7 +318,7 @@ func (s *Server) loadJobs() error {
 		j := &job{id: info.JobId, spec: info.Spec, status: info.Status, workerID: rec.WorkerID, workerName: info.WorkerName,
 			attempt: rec.Attempt, offered: rec.Offered, lost: rec.Lost, maxAttempts: rec.MaxAttempts,
 			exitCode: info.ExitCode, reason: info.Reason, errMsg: info.Error, outputs: info.Outputs,
-			cancelReq: rec.CancelReq, log: lg, notify: make(chan struct{}), dir: dir}
+			cancelReq: rec.CancelReq, slots: info.Slots, log: lg, notify: make(chan struct{}), dir: dir}
 		if info.Created != nil {
 			j.created = info.Created.AsTime()
 		}
@@ -351,6 +351,7 @@ func (s *Server) loadJobs() error {
 			}
 			j.workerID, j.workerName = "", ""
 			j.started = time.Time{}
+			j.slots = nil
 			j.attempt++
 			s.setStatusLocked(j, pb.JobStatus_QUEUED, "server restarted before the job started", nil)
 		case pb.JobStatus_RUNNING, pb.JobStatus_UPLOADING:

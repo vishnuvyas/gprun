@@ -53,6 +53,20 @@ message GPUInfo {
   uint32 max_invocations_per_workgroup = 8;
 }
 
+// GPUSlot is one GPU adapter a worker offers as exactly one job slot (DIST.md section 10).
+message GPUSlot {
+  uint32 index = 1;          // adapter index on the worker: stable id, what `--gpu-slots` selects
+  GPUInfo info = 2;          // name/driver/backend/device_type ("discrete-gpu", "integrated-gpu", "cpu")
+  uint64 memory_bytes = 3;   // device memory when the backend can tell; 0 = unknown
+}
+
+// SlotAssignment is what one job holds on its worker. CPU slots are accounting units (ids are
+// 0-based positions in the worker's slot table), not CPU pinning.
+message SlotAssignment {
+  repeated uint32 cpu_slots = 1;
+  optional uint32 gpu_index = 2;  // adapter index of the GPU slot held; unset = no GPU slot
+}
+
 message Resources {
   uint32 cpu_cores = 1;
   uint64 memory_bytes = 2;
@@ -67,6 +81,8 @@ message Capabilities {
   Resources total = 4;
   Resources available = 5;   // at the time of the message
   GPUInfo gpu = 6;           // unset: CPU-only worker
+  // Deprecated: legacy single number. Slot-aware workers set it to cpu_slots; a worker that
+  // leaves cpu_slots at 0 is a pre-slot worker and the server falls back to this value.
   uint32 max_concurrent_jobs = 7;
   string version = 8;        // gpurun version
   uint32 abi_version = 9;    // guest ABI version this worker implements
@@ -74,6 +90,11 @@ message Capabilities {
   // Shared file shares this worker can read, by LOGICAL name (e.g. "lab-nfs") -> read-only flag.
   // Never a host path: the worker maps names to local mount points privately (`--share NAME=PATH`).
   map<string, bool> shares = 11;
+  // Slots (DIST.md section 10). cpu_slots: concurrent single-core jobs this worker accepts (0 =
+  // pre-slot worker, see max_concurrent_jobs). gpu_slots: one entry per GPU adapter (the `gpu`
+  // field above repeats the first one for old readers).
+  uint32 cpu_slots = 12;
+  repeated GPUSlot gpu_slots = 13;
 }
 
 // ---------- jobs ----------
@@ -137,6 +158,9 @@ message Requirements {
   uint32 min_abi_version = 5;
   string worker = 6;               // pin to a worker by name or id; empty = any
   map<string, string> labels = 7;  // every pair must match the worker's labels
+  // CPU slots the job reserves on its worker (0 = default 1). A job that needs a GPU takes one
+  // GPU slot in addition (`gpu`); the guest always runs on a core, so there is no way to ask for 0.
+  uint32 cpu_slots = 8;
 }
 
 // JobLimits override the package manifest's limits when non-zero.
@@ -206,7 +230,8 @@ message JobInfo {
   uint32 attempts = 12;  // attempts started so far
   uint32 queue_position = 13;  // 1-based while QUEUED, else 0
   uint64 last_event_seq = 14;
-  string queue_reason = 15;  // while QUEUED: why it is still waiting, when known (e.g. missing share)
+  string queue_reason = 15;  // while QUEUED: why it is still waiting, when known (e.g. missing share, no free slots)
+  SlotAssignment slots = 16;  // slots the job holds on its worker (set from OFFERED on)
 }
 
 // ---------- Jobs service (submitters) ----------
@@ -249,6 +274,11 @@ message WorkerInfo {
   google.protobuf.Timestamp connected_since = 5;
   google.protobuf.Timestamp last_seen = 6;
   repeated string running_job_ids = 7;
+  // Slot accounting as the server sees it (assigned jobs: OFFERED..UPLOADING, incl. orphaned).
+  uint32 cpu_slots_total = 8;
+  uint32 cpu_slots_free = 9;
+  uint32 gpu_slots_total = 10;
+  uint32 gpu_slots_free = 11;
 }
 message WorkersResponse { repeated WorkerInfo workers = 1; }
 
@@ -330,6 +360,7 @@ message RunningJob {
   string job_id = 1;
   uint32 attempt = 2;
   JobPhase phase = 3;
+  SlotAssignment slots = 4;  // slots it holds, so the server can rebuild usage after a reconnect
 }
 
 // Status is sent every Welcome.status_interval_s (it doubles as the application heartbeat).
@@ -337,6 +368,8 @@ message Status {
   Resources available = 1;
   uint32 running_jobs = 2;
   double load1 = 3;
+  uint32 free_cpu_slots = 4;  // as the worker's own slot table sees it (informational for the server)
+  uint32 free_gpu_slots = 5;
 }
 
 message JobAck {
@@ -344,12 +377,20 @@ message JobAck {
   uint32 attempt = 2;
   bool accepted = 3;
   string reason = 4;  // when rejected
+  // The rejection is only because the worker's slots are taken: the server re-queues the job
+  // without a long cooldown. free_* are the worker's free slots at that moment.
+  bool slots_busy = 5;
+  uint32 free_cpu_slots = 6;
+  uint32 free_gpu_slots = 7;
 }
 
 message JobState {
   string job_id = 1;
   uint32 attempt = 2;
   JobPhase phase = 3;
+  SlotAssignment slots = 4;   // slots the job holds
+  uint32 free_cpu_slots = 5;  // the worker's free slots right after this change
+  uint32 free_gpu_slots = 6;
 }
 
 message JobResult {

@@ -47,7 +47,10 @@ const submitUsage = `usage: gpurun submit [--server HOST:PORT] [flags] PKG.tar [
   --param k=v               a parameter, visible in /job/spec.json (repeatable)
   --name N                  job name (default: the package name)
   --label k=v               job label for listing (repeatable)
-  --require-gpu             run only on a worker with a GPU
+  --require-gpu             run on a worker with a free GPU slot (it takes one GPU slot, in addition to its cpu slots).
+                            Implied when the package's wasm imports the gpu module
+  --cpu-slots N             cpu slots the job reserves on its worker (default 1, at least 1: the guest runs on a
+                            core; a job that spawns host-side work or wants a whole machine asks for more)
   --worker NAME             pin to a worker by name or id
   --timeout S               overall time limit, seconds or a duration like 90m
   --heartbeat-timeout S     guest liveness limit, seconds or a duration
@@ -83,6 +86,7 @@ type submitOpts struct {
 	name       string
 	labels     kvFlag
 	requireGPU bool
+	cpuSlots   uint
 	worker     string
 	timeout    secondsFlag
 	hbTimeout  secondsFlag
@@ -172,6 +176,7 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 	fl.StringVar(&o.name, "name", "", "")
 	fl.Var(&o.labels, "label", "")
 	fl.BoolVar(&o.requireGPU, "require-gpu", false, "")
+	fl.UintVar(&o.cpuSlots, "cpu-slots", 1, "")
 	fl.StringVar(&o.worker, "worker", "", "")
 	fl.Var(&o.timeout, "timeout", "")
 	fl.Var(&o.hbTimeout, "heartbeat-timeout", "")
@@ -193,6 +198,8 @@ func parseSubmit(args []string, stderr io.Writer) (*submitOpts, int) {
 		err = usagef("submit: --lazy and --no-lazy exclude each other")
 	case o.noLazy && o.hasLazyInput():
 		err = usagef("submit: --no-lazy contradicts --input-lazy")
+	case o.cpuSlots < 1 || o.cpuSlots > 1024:
+		err = usagef("submit: --cpu-slots must be between 1 and 1024")
 	case o.out != "" && !o.wait:
 		err = usagef("submit: --out needs --wait (or --follow)")
 	case o.conn.server == "":
@@ -411,8 +418,9 @@ func cmdSubmit(args []string, stdout, stderr io.Writer) int {
 		Labels:    o.labels,
 		Submitter: submitterName(),
 		Requirements: &pb.Requirements{
-			Gpu:    o.requireGPU,
-			Worker: o.worker,
+			Gpu:      o.requireGPU || usesGPU(p),
+			CpuSlots: uint32(o.cpuSlots),
+			Worker:   o.worker,
 		},
 		Limits: &pb.JobLimits{TimeoutSeconds: o.timeout.secs, HeartbeatTimeoutSeconds: o.hbTimeout.secs, MaxOutputBytes: o.maxOut.n},
 	}
@@ -570,4 +578,12 @@ func waitJob(ctx context.Context, cli *submit.Client, conn *connFlags, id, outDi
 	}
 	fmt.Fprintln(stderr, jobSummary(info, dir))
 	return code
+}
+
+// usesGPU reports whether the package's guest imports the gpu module: such a job needs a GPU slot
+// whether or not --require-gpu was given, since a worker gives the gpu module only to jobs that
+// hold one.
+func usesGPU(p *pkg.Package) bool {
+	ok, _ := pkg.ImportsModule(p.Wasm, "gpu")
+	return ok
 }

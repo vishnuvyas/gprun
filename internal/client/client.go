@@ -1,6 +1,7 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	crand "crypto/rand"
 	"crypto/tls"
@@ -34,6 +35,7 @@ import (
 	"gpurun/internal/pb"
 	"gpurun/internal/rpcauth"
 	"gpurun/internal/shares"
+	"gpurun/internal/slots"
 )
 
 const (
@@ -65,8 +67,13 @@ type worker struct {
 	wasmCache                           wazero.CompilationCache // shared by all jobs; nil = off
 	spool                               spool
 
-	dev      gpu.Device // nil: CPU-only worker (a *lockedDevice otherwise)
-	rawDev   gpu.Device
+	// Slots (DIST.md section 10). gpuDevs[i] is the device of GPU slot i of the table (each on its
+	// own adapter, opened once); a job holding GPU slot i has exclusive use of gpuDevs[i], so
+	// devices need no lock.
+	slots    *slots.Table
+	cpuSlots int
+	gpuDevs  []gpu.Device
+	gpuInfo  []node.GPUSlot // announced per GPU slot, same order as gpuDevs
 	store    blobs.Store
 	lazy     *blockcache.Cache // partial blobs of lazy inputs (never nil after newWorker)
 	shares   *shares.Set       // configured shared file shares (never nil after newWorker)
@@ -139,9 +146,6 @@ func Run(ctx context.Context, cfg Config) error {
 
 func newWorker(cfg Config) (*worker, error) {
 	warmWazero()
-	if cfg.MaxJobs <= 0 {
-		cfg.MaxJobs = 1
-	}
 	if cfg.CacheBytes == 0 {
 		cfg.CacheBytes = defaultCacheBytes
 	}
@@ -219,7 +223,7 @@ func newWorker(cfg Config) (*worker, error) {
 		return nil, fmt.Errorf("client: %w", err)
 	}
 	w.shareIdx = shares.OpenIndex(filepath.Join(w.workDir, "shares-index.json"))
-	if c, err := runner.OpenCompilationCache(filepath.Join(w.workDir, "wasm-cache")); err != nil {
+	if c, err := runner.OpenCompilationCache(cmp.Or(cfg.WasmCacheDir, filepath.Join(w.workDir, "wasm-cache"))); err != nil {
 		log.Warn("compiled-wasm cache disabled", "err", err)
 	} else {
 		w.wasmCache = c
@@ -230,36 +234,36 @@ func newWorker(cfg Config) (*worker, error) {
 		log.Info("pruned old run logs", "files", n)
 	}
 
-	// The GPU device is created once and shared by every job.
-	if !cfg.NoGPU {
-		mk := cfg.NewDevice
-		if mk == nil {
-			mk = gpu.NewWGPU
-		}
-		d, err := mk()
-		if err != nil || d == nil {
-			log.Error("creating GPU device: running as a CPU-only worker", "err", err)
-		} else {
-			w.rawDev = d
-			w.dev = &lockedDevice{d: d}
-		}
+	// CPU slots: explicit, else the deprecated --max-jobs alias, else one per usable core.
+	switch {
+	case cfg.CPUSlots > 0:
+		w.cpuSlots = cfg.CPUSlots
+	case cfg.MaxJobs > 0:
+		w.cpuSlots = cfg.MaxJobs
+	default:
+		w.cpuSlots = node.DefaultCPUSlots(cfg.ReserveCores)
 	}
+	// GPU slots: one device per selected adapter, opened once and kept for the process lifetime.
+	if err := w.openGPUs(); err != nil {
+		return nil, err
+	}
+	adapters := make([]int, len(w.gpuInfo))
+	for i, g := range w.gpuInfo {
+		adapters[i] = g.Index
+	}
+	w.slots = slots.New(w.cpuSlots, adapters)
 
 	w.staticCaps = w.capabilities()
 	w.bg, w.bgStop = context.WithCancel(context.Background())
 	if err := w.dial(); err != nil {
 		w.bgStop()
-		if w.rawDev != nil {
-			w.rawDev.Close()
-		}
+		w.closeGPUs()
 		return nil, err
 	}
 	if w.lazy, err = w.newLazyCache(); err != nil {
 		w.bgStop()
 		w.conn.Close()
-		if w.rawDev != nil {
-			w.rawDev.Close()
-		}
+		w.closeGPUs()
 		return nil, fmt.Errorf("client: lazy cache: %w", err)
 	}
 
@@ -268,8 +272,63 @@ func newWorker(cfg Config) (*worker, error) {
 		w.startDelivery(res, nil)
 	}
 	go w.gc()
-	log.Info("worker ready", "id", w.id, "name", w.name, "gpu", w.dev != nil, "max_jobs", cfg.MaxJobs, "work_dir", w.workDir)
+	log.Info("worker ready", "id", w.id, "name", w.name, "cpu_slots", w.cpuSlots, "gpu_slots", len(w.gpuDevs), "work_dir", w.workDir)
 	return w, nil
+}
+
+// openGPUs creates the device of every selected GPU adapter. A worker that cannot open any
+// (no adapter, no cgo, driver trouble) is simply CPU-only; an explicit selection naming an
+// adapter that does not exist is a configuration error.
+func (w *worker) openGPUs() error {
+	cfg := w.cfg
+	sel, err := gpu.ParseSelection(cfg.GPUSlots)
+	if err != nil {
+		return fmt.Errorf("client: gpu slots: %w", err)
+	}
+	if cfg.NoGPU || (!sel.Auto && len(sel.Indices) == 0) {
+		return nil
+	}
+	prov := cfg.GPUs
+	if prov == nil {
+		if cfg.NewDevice != nil {
+			prov = gpu.FuncProvider(cfg.NewDevice)
+		} else {
+			prov = gpu.WGPUProvider{}
+		}
+	}
+	all, err := prov.Adapters()
+	if err != nil {
+		if !sel.Auto {
+			return fmt.Errorf("client: listing gpu adapters: %w", err)
+		}
+		w.log.Error("listing GPU adapters: running as a CPU-only worker", "err", err)
+		return nil
+	}
+	picked, err := sel.Pick(all)
+	if err != nil {
+		if !sel.Auto {
+			return fmt.Errorf("client: %w", err)
+		}
+		w.log.Error("selecting GPU adapters: running as a CPU-only worker", "err", err)
+		return nil
+	}
+	for _, a := range picked {
+		d, err := prov.Open(a.Index)
+		if err != nil || d == nil {
+			w.log.Error("opening GPU adapter; it gets no slot", "adapter", a.Index, "name", a.Info.Name, "err", err)
+			continue
+		}
+		w.gpuDevs = append(w.gpuDevs, d)
+		w.gpuInfo = append(w.gpuInfo, node.GPUSlot{Index: a.Index, Info: d.Info()})
+	}
+	return nil
+}
+
+func (w *worker) closeGPUs() {
+	for _, d := range w.gpuDevs {
+		d.Close()
+	}
+	w.gpuDevs = nil
 }
 
 func (w *worker) close() {
@@ -284,9 +343,7 @@ func (w *worker) close() {
 	if w.conn != nil {
 		w.conn.Close()
 	}
-	if w.rawDev != nil {
-		w.rawDev.Close()
-	}
+	w.closeGPUs()
 }
 
 func loadWorkerID(path string) (string, error) {
@@ -620,7 +677,7 @@ func (w *worker) hello() *pb.Hello {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for k, j := range w.jobs {
-		h.Running = append(h.Running, &pb.RunningJob{JobId: k.id, Attempt: k.attempt, Phase: j.phase()})
+		h.Running = append(h.Running, &pb.RunningJob{JobId: k.id, Attempt: k.attempt, Phase: j.phase(), Slots: j.assignment()})
 	}
 	for k := range w.deliveries {
 		h.UnackedResults = append(h.UnackedResults, k.String())
@@ -629,16 +686,10 @@ func (w *worker) hello() *pb.Hello {
 }
 
 func (w *worker) capabilities() *pb.Capabilities {
-	var dev gpu.Device
-	if w.dev != nil {
-		dev = w.dev
-	}
-	c := node.Capabilities(dev, node.Options{Name: w.name, WorkDir: w.workDir, Version: w.cfg.Version, MaxJobs: w.cfg.MaxJobs, Labels: w.cfg.Labels})
+	c := node.Capabilities(nil, node.Options{Name: w.name, WorkDir: w.workDir, Version: w.cfg.Version,
+		CPUSlots: w.cpuSlots, GPUSlots: w.gpuInfo, Labels: w.cfg.Labels})
 	if c == nil {
 		c = &pb.Capabilities{}
-	}
-	if w.dev == nil {
-		c.Gpu = nil
 	}
 	if names := w.shares.Names(); len(names) > 0 {
 		c.Shares = map[string]bool{}
@@ -656,8 +707,10 @@ func (w *worker) statusLoop(s *session, every time.Duration) {
 		w.mu.Lock()
 		n := len(w.jobs)
 		w.mu.Unlock()
+		fc, fg := w.slots.Free()
 		s.trySend(&pb.WorkerMessage{Msg: &pb.WorkerMessage_Status{Status: &pb.Status{
 			Available: node.Available(w.workDir), RunningJobs: uint32(n), Load1: node.Load1(),
+			FreeCpuSlots: uint32(fc), FreeGpuSlots: uint32(fg),
 		}}})
 		select {
 		case <-s.done:

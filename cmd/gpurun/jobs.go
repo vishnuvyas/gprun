@@ -29,7 +29,10 @@ Statuses: queued, offered, staging, running, uploading, succeeded, failed, cance
 `
 
 const workersUsage = `usage: gpurun workers [--server HOST:PORT ...] [--json]
-Lists the workers registered with the server.
+Lists the workers registered with the server: GPU and cores, CPU SLOTS and GPU SLOTS as used/total
+(a job holds 1 cpu slot, more if it asked, plus a gpu slot if it needs a GPU), memory, running jobs.
+--json prints the same data with cpu_slots_total/free and gpu_slots_total/free per worker and each
+worker's gpu_slots (adapter index, name, type).
 `
 
 func cmdJobs(args []string, stdout, stderr io.Writer) int {
@@ -263,6 +266,9 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 		row("error", e)
 	}
 	row("worker", dash(j.GetWorkerName()))
+	if sl := j.GetSlots(); sl != nil && (len(sl.GetCpuSlots()) > 0 || sl.GpuIndex != nil) {
+		row("slots", slotsString(sl))
+	}
 	row("attempts", j.GetAttempts())
 	for _, t := range []struct {
 		k string
@@ -312,8 +318,8 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 		if sp.GetSubmitter() != "" {
 			row("submitter", sp.GetSubmitter())
 		}
-		if r := sp.GetRequirements(); r != nil && (r.GetGpu() || r.GetWorker() != "") {
-			row("requires", fmt.Sprintf("gpu=%v worker=%s", r.GetGpu(), dash(r.GetWorker())))
+		if r := sp.GetRequirements(); r != nil && (r.GetGpu() || r.GetWorker() != "" || r.GetCpuSlots() > 1) {
+			row("requires", fmt.Sprintf("gpu=%v cpu-slots=%d worker=%s", r.GetGpu(), max(1, int(r.GetCpuSlots())), dash(r.GetWorker())))
 		}
 	}
 	row("last event seq", j.GetLastEventSeq())
@@ -493,13 +499,42 @@ func cmdWorkers(args []string, stdout, stderr io.Writer) int {
 	})
 }
 
+// slotsString renders what a job holds: "cpu 2,3; gpu 0".
+func slotsString(sl *pb.SlotAssignment) string {
+	var cpus []string
+	for _, c := range sl.GetCpuSlots() {
+		cpus = append(cpus, fmt.Sprint(c))
+	}
+	out := "cpu " + dash(strings.Join(cpus, ","))
+	if sl.GpuIndex != nil {
+		out += fmt.Sprintf("; gpu %d", sl.GetGpuIndex())
+	}
+	return out
+}
+
+// workerSlotCols renders "used/total" for a worker's CPU and GPU slots ("-" when it has none).
+// Servers that predate slots report no totals: fall back to the old max_concurrent_jobs figure.
+func workerSlotCols(x *pb.WorkerInfo) (cpu, gpu string) {
+	total, free := x.GetCpuSlotsTotal(), x.GetCpuSlotsFree()
+	if total == 0 {
+		total = x.GetCaps().GetMaxConcurrentJobs()
+		free = total - min(total, uint32(len(x.GetRunningJobIds())))
+	}
+	cpu = fmt.Sprintf("%d/%d", total-free, total)
+	gpu = "-"
+	if gt := x.GetGpuSlotsTotal(); gt > 0 {
+		gpu = fmt.Sprintf("%d/%d", gt-x.GetGpuSlotsFree(), gt)
+	}
+	return
+}
+
 func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
 	if len(ws) == 0 {
 		fmt.Fprintln(w, "no workers have registered")
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tID\tSTATE\tGPU\tCPUS\tMEMORY\tFREE MEM\tJOBS\tVERSION\tLABELS\tSHARES\tSEEN")
+	fmt.Fprintln(tw, "NAME\tID\tSTATE\tGPU\tCORES\tCPU SLOTS\tGPU SLOTS\tJOBS\tMEMORY\tFREE MEM\tVERSION\tLABELS\tSHARES\tSEEN")
 	for _, x := range ws {
 		c := x.GetCaps()
 		state := "offline"
@@ -509,7 +544,11 @@ func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
 		gpuName := "-"
 		if g := c.GetGpu(); g != nil && g.GetName() != "" {
 			gpuName = g.GetName()
+			if n := len(c.GetGpuSlots()); n > 1 {
+				gpuName += fmt.Sprintf(" (+%d)", n-1)
+			}
 		}
+		cpuSlots, gpuSlots := workerSlotCols(x)
 		seen := "-"
 		if x.GetConnected() {
 			if t, ok := tsTime(x.GetConnectedSince()); ok {
@@ -522,10 +561,10 @@ func printWorkerTable(w io.Writer, ws []*pb.WorkerInfo, now time.Time) {
 		if len(id) > 8 {
 			id = id[:8]
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d/%d\t%s\t%s\t%s\t%s\n",
-			dash(x.GetName()), dash(id), state, gpuName, c.GetTotal().GetCpuCores(),
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			dash(x.GetName()), dash(id), state, gpuName, c.GetTotal().GetCpuCores(), cpuSlots, gpuSlots, len(x.GetRunningJobIds()),
 			humanSize(c.GetTotal().GetMemoryBytes()), humanSize(c.GetAvailable().GetMemoryBytes()),
-			len(x.GetRunningJobIds()), c.GetMaxConcurrentJobs(), dash(c.GetVersion()), dash(kvString(c.GetLabels())), dash(strings.Join(sortedBoolKeys(c.GetShares()), ",")), seen)
+			dash(c.GetVersion()), dash(kvString(c.GetLabels())), dash(strings.Join(sortedBoolKeys(c.GetShares()), ",")), seen)
 	}
 	tw.Flush()
 }

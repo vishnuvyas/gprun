@@ -51,8 +51,68 @@ type wgpuDevice struct {
 	closed  bool
 }
 
-// NewWGPU creates a Device backed by wgpu-native (Metal on macOS).
-func NewWGPU() (Device, error) {
+// NewWGPU creates a Device backed by wgpu-native (Metal on macOS) on the adapter wgpu
+// considers best (high-performance). Workers use NewWGPUAt, one device per GPU slot.
+func NewWGPU() (Device, error) { return newWGPU(-1) }
+
+// NewWGPUAt creates a Device bound to adapter `index` of ListWGPUAdapters (the same index the
+// worker advertises in its GPU slot and `--gpu-slots` selects).
+func NewWGPUAt(index int) (Device, error) {
+	if index < 0 {
+		return nil, fmt.Errorf("gpu: invalid adapter index %d", index)
+	}
+	return newWGPU(index)
+}
+
+// enumerateBackends are the backends adapters are listed from: the native APIs only (Metal,
+// Vulkan, DX12), so one physical GPU does not also show up through the GL fallback.
+const enumerateBackends = wgpu.InstanceBackendPrimary
+
+// adapterInfo converts wgpu adapter details to a DeviceInfo.
+func adapterInfo(a *wgpu.Adapter) DeviceInfo {
+	ai := a.GetInfo()
+	lim := a.GetLimits().Limits
+	// cogentcore/webgpu v0.23.0 returns junk ("0x0") for Name and VendorName on Metal while
+	// DriverDescription carries the real adapter name (e.g. "Apple M4"); work around it.
+	junk := func(s string) bool { return s == "" || strings.HasPrefix(s, "0x") }
+	name, vendor := ai.Name, ai.VendorName
+	if junk(name) {
+		name = ai.DriverDescription
+	}
+	if junk(vendor) {
+		vendor = ""
+		if !junk(ai.Architecture) {
+			vendor = ai.Architecture
+		}
+	}
+	return DeviceInfo{
+		Name:                       name,
+		Vendor:                     vendor,
+		Backend:                    fmt.Sprint(ai.BackendType),
+		DeviceType:                 fmt.Sprint(ai.AdapterType),
+		Driver:                     ai.DriverDescription,
+		MaxBufferSize:              lim.MaxBufferSize,
+		MaxStorageBindingSize:      uint64(lim.MaxStorageBufferBindingSize),
+		MaxInvocationsPerWorkgroup: lim.MaxComputeInvocationsPerWorkgroup,
+	}
+}
+
+// ListWGPUAdapters enumerates the machine's adapters without opening a device. The order is the
+// one NewWGPUAt indexes into.
+func ListWGPUAdapters() ([]Adapter, error) {
+	inst := wgpu.CreateInstance(&wgpu.InstanceDescriptor{Backends: enumerateBackends})
+	defer inst.Release()
+	list := inst.EnumerateAdapters(&wgpu.InstanceEnumerateAdapterOptons{Backends: enumerateBackends})
+	out := make([]Adapter, 0, len(list))
+	for i, a := range list {
+		out = append(out, Adapter{Index: i, Info: adapterInfo(a)})
+		a.Release()
+	}
+	return out, nil
+}
+
+// newWGPU opens a device; index < 0 asks wgpu for its preferred adapter.
+func newWGPU(index int) (Device, error) {
 	d := &wgpuDevice{
 		next:      1,
 		buffers:   map[Handle]*bufEntry{},
@@ -60,14 +120,30 @@ func NewWGPU() (Device, error) {
 		pipelines: map[Handle]*pipeEntry{},
 		groups:    map[string]*bgEntry{},
 	}
-	d.instance = wgpu.CreateInstance(nil)
 	var err error
-	d.adapter, err = d.instance.RequestAdapter(&wgpu.RequestAdapterOptions{
-		PowerPreference: wgpu.PowerPreferenceHighPerformance,
-	})
-	if err != nil {
-		d.Close()
-		return nil, fmt.Errorf("gpu: request adapter: %w", err)
+	if index < 0 {
+		d.instance = wgpu.CreateInstance(nil)
+		d.adapter, err = d.instance.RequestAdapter(&wgpu.RequestAdapterOptions{
+			PowerPreference: wgpu.PowerPreferenceHighPerformance,
+		})
+		if err != nil {
+			d.Close()
+			return nil, fmt.Errorf("gpu: request adapter: %w", err)
+		}
+	} else {
+		d.instance = wgpu.CreateInstance(&wgpu.InstanceDescriptor{Backends: enumerateBackends})
+		list := d.instance.EnumerateAdapters(&wgpu.InstanceEnumerateAdapterOptons{Backends: enumerateBackends})
+		for i, a := range list {
+			if i == index {
+				d.adapter = a
+			} else {
+				a.Release()
+			}
+		}
+		if d.adapter == nil {
+			d.Close()
+			return nil, fmt.Errorf("gpu: no adapter with index %d (%d found)", index, len(list))
+		}
 	}
 	lim := d.adapter.GetLimits()
 	d.device, err = d.adapter.RequestDevice(&wgpu.DeviceDescriptor{
@@ -142,33 +218,7 @@ func (d *wgpuDevice) flush() Errno {
 }
 
 // Info implements Device.
-func (d *wgpuDevice) Info() DeviceInfo {
-	ai := d.adapter.GetInfo()
-	lim := d.adapter.GetLimits().Limits
-	// cogentcore/webgpu v0.23.0 returns junk ("0x0") for Name and VendorName on Metal while
-	// DriverDescription carries the real adapter name (e.g. "Apple M4"); work around it.
-	junk := func(s string) bool { return s == "" || strings.HasPrefix(s, "0x") }
-	name, vendor := ai.Name, ai.VendorName
-	if junk(name) {
-		name = ai.DriverDescription
-	}
-	if junk(vendor) {
-		vendor = ""
-		if !junk(ai.Architecture) {
-			vendor = ai.Architecture
-		}
-	}
-	return DeviceInfo{
-		Name:                       name,
-		Vendor:                     vendor,
-		Backend:                    fmt.Sprint(ai.BackendType),
-		DeviceType:                 fmt.Sprint(ai.AdapterType),
-		Driver:                     ai.DriverDescription,
-		MaxBufferSize:              lim.MaxBufferSize,
-		MaxStorageBindingSize:      uint64(lim.MaxStorageBufferBindingSize),
-		MaxInvocationsPerWorkgroup: lim.MaxComputeInvocationsPerWorkgroup,
-	}
-}
+func (d *wgpuDevice) Info() DeviceInfo { return adapterInfo(d.adapter) }
 
 // LastProgress implements Device. Safe to call from another goroutine.
 func (d *wgpuDevice) LastProgress() time.Time {

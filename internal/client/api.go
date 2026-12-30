@@ -21,11 +21,23 @@ type Config struct {
 
 	Name       string            // default hostname
 	WorkDir    string            // default ~/.gpurun/worker: worker-id, blobs/, jobs/, logs
-	MaxJobs    int               // concurrent jobs (default 1)
+	MaxJobs    int               // Deprecated alias for CPUSlots (used only when CPUSlots == 0)
 	Labels     map[string]string // announced capabilities labels
 	CacheBytes int64             // local blob cache cap (default 20 GiB)
 	FinishJobs bool              // on shutdown wait for running jobs instead of cancelling them
-	NoGPU      bool              // CPU-only worker: never create a device
+	// WasmCacheDir holds wazero's compiled-code cache (default <WorkDir>/wasm-cache). Several
+	// workers on one host may share a directory.
+	WasmCacheDir string
+	NoGPU        bool // alias for GPUSlots "none": CPU-only worker, never opens a GPU
+
+	// Slots (DIST.md section 10). CPUSlots is the number of CPU slots the worker advertises: 0 =
+	// auto (node.DefaultCPUSlots(ReserveCores): one per logical core the Go runtime may use, which
+	// honours a container's cgroup CPU limit), N > 0 = exactly N (it may exceed the core count).
+	// ReserveCores is subtracted from the automatic count only. GPUSlots selects which GPU adapters
+	// get a slot: "" or "auto" (every non-software adapter), "none", or adapter indices "0,2".
+	CPUSlots     int
+	ReserveCores int
+	GPUSlots     string
 
 	// Shares maps LOGICAL share names to local directories (`--share NAME=/path`). Inputs that
 	// point at a share are read in place, read-only; only the names are announced to the server.
@@ -43,8 +55,12 @@ type Config struct {
 	LazyRetryMin, LazyRetryMax time.Duration
 	LazyMaxFails               int
 
-	// NewDevice creates the GPU device used by jobs (called once per process, reused by every
-	// job). Default gpu.NewWGPU. Tests pass a func returning gpu.NewFake().
+	// GPUs enumerates adapters and opens one Device per GPU slot (once per process; the device is
+	// reused by the successive jobs that hold that slot). Default: gpu.WGPUProvider, or, when
+	// NewDevice is set, a single-adapter provider around it. Tests pass a *gpu.FakeProvider.
+	GPUs gpu.Provider
+	// NewDevice creates the one GPU device of a single-GPU worker. Kept for compatibility; GPUs
+	// takes precedence.
 	NewDevice func() (gpu.Device, error)
 
 	// DialOptions are appended to the gRPC dial options (tests: bufconn dialer + insecure creds).

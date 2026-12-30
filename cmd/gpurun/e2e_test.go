@@ -42,6 +42,11 @@ func startE2E(t *testing.T, withWorker bool) *e2eEnv { return startE2EShares(t, 
 
 // startE2EShares is startE2E with the worker mounting the given logical shares.
 func startE2EShares(t *testing.T, withWorker bool, workerShares map[string]string) *e2eEnv {
+	return startE2EOpts(t, withWorker, workerShares, nil)
+}
+
+// startE2EOpts is startE2EShares with a hook to adjust the worker's config (slots, GPUs, ...).
+func startE2EOpts(t *testing.T, withWorker bool, workerShares map[string]string, mod func(*client.Config)) *e2eEnv {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("e2e skipped in -short mode")
@@ -84,11 +89,15 @@ func startE2EShares(t *testing.T, withWorker bool, workerShares map[string]strin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			workErr <- client.Run(ctx, client.Config{
+			wcfg := client.Config{
 				ServerAddr: env.addr, Token: e2eWorkerToken, Insecure: true, Name: "w-e2e", WorkDir: filepath.Join(dir, "worker"),
 				MaxJobs: 1, Labels: map[string]string{"site": "test"}, Version: "e2e", Shares: workerShares,
 				NewDevice: func() (gpu.Device, error) { return gpu.NewFake(), nil },
-			})
+			}
+			if mod != nil {
+				mod(&wcfg)
+			}
+			workErr <- client.Run(ctx, wcfg)
 		}()
 		select {
 		case err := <-workErr:

@@ -26,6 +26,7 @@ import (
 	"gpurun/internal/pkg"
 	"gpurun/internal/runner"
 	"gpurun/internal/shares"
+	"gpurun/internal/slots"
 	"gpurun/internal/vfs"
 )
 
@@ -68,6 +69,7 @@ type job struct {
 	fwdDone     chan struct{}
 	limitHit    atomic.Bool
 	limitSize   atomic.Uint64
+	alloc       *slots.Alloc // CPU/GPU slots held from accept until the job leaves w.jobs
 	mu          sync.Mutex
 	cancelWhy   string
 	end         *runEnd
@@ -76,6 +78,52 @@ type job struct {
 }
 
 func (j *job) phase() pb.JobPhase { return pb.JobPhase(j.ph.Load()) }
+
+// assignment is what the job holds, in wire form.
+func (j *job) assignment() *pb.SlotAssignment {
+	if j.alloc == nil {
+		return nil
+	}
+	a := &pb.SlotAssignment{}
+	for _, c := range j.alloc.CPU {
+		a.CpuSlots = append(a.CpuSlots, uint32(c))
+	}
+	if j.alloc.HasGPU() {
+		g := uint32(j.alloc.GPUIndex)
+		a.GpuIndex = &g
+	}
+	return a
+}
+
+// device is the GPU device of the job's GPU slot, nil when it holds none (the guest then has no
+// gpu module). The job has exclusive use of it until its slots are released.
+func (j *job) device() gpu.Device {
+	if j.alloc == nil || !j.alloc.HasGPU() {
+		return nil
+	}
+	return j.w.gpuDevs[j.alloc.GPUSlot()]
+}
+
+// needSlots is the slot demand of a spec: requirements.cpu_slots (0 = 1) and a GPU slot when the
+// job needs a GPU.
+func needSlots(spec *pb.JobSpec) (cpu int, gpu bool) {
+	r := spec.GetRequirements()
+	cpu = int(r.GetCpuSlots())
+	if cpu < 1 {
+		cpu = 1
+	}
+	return cpu, r.GetGpu()
+}
+
+// finish takes the job out of the worker's table and gives its slots back. It is the only place
+// either happens, and it is idempotent, so every exit path (result sent, ack could not be sent,
+// panic) can call it.
+func (w *worker) finish(j *job) {
+	w.mu.Lock()
+	delete(w.jobs, j.key)
+	w.mu.Unlock()
+	j.alloc.Release()
+}
 
 func (j *job) requestCancel(reason string) {
 	j.mu.Lock()
@@ -113,10 +161,13 @@ func (w *worker) onOffer(s *session, o *pb.JobOffer) {
 		return
 	}
 	ack := &pb.JobAck{JobId: o.JobId, Attempt: o.Attempt}
-	j, existing, reason := w.accept(o)
+	j, existing, reason, busy := w.accept(o)
 	if reason != "" {
 		ack.Reason = reason
-		w.log.Info("rejecting offer", "job", o.JobId, "attempt", o.Attempt, "reason", reason)
+		ack.SlotsBusy = busy
+		fc, fg := w.slots.Free()
+		ack.FreeCpuSlots, ack.FreeGpuSlots = uint32(fc), uint32(fg)
+		w.log.Info("rejecting offer", "job", o.JobId, "attempt", o.Attempt, "reason", reason, "slots_busy", busy)
 	} else {
 		ack.Accepted = true
 	}
@@ -129,9 +180,7 @@ func (w *worker) onOffer(s *session, o *pb.JobOffer) {
 	if err != nil {
 		// The server never learned we took the job; do not run it.
 		w.log.Warn("could not send job ack; dropping the job", "job", j.key, "err", err)
-		w.mu.Lock()
-		delete(w.jobs, j.key)
-		w.mu.Unlock()
+		w.finish(j)
 		j.workCancel()
 		j.cancel()
 		return
@@ -142,36 +191,43 @@ func (w *worker) onOffer(s *session, o *pb.JobOffer) {
 	go func() { defer w.wg.Done(); w.runJob(j) }()
 }
 
-// accept validates the offer and reserves a slot. It returns the (new or existing) job, or a
-// rejection reason.
-func (w *worker) accept(o *pb.JobOffer) (j *job, existing bool, reason string) {
+// accept validates the offer and reserves the job's slots. It returns the (new or existing) job,
+// or a rejection reason; busy marks a rejection that is only because the slots are taken right
+// now (the server re-queues such a job and retries soon). The worker's own slot table is the
+// authority: an offer the server thought would fit is still refused if it does not, and the
+// check-and-reserve is atomic under w.mu, so offers racing with completions or each other can
+// never oversubscribe the worker.
+func (w *worker) accept(o *pb.JobOffer) (j *job, existing bool, reason string, busy bool) {
 	spec := o.GetSpec()
 	switch {
 	case !jobIDRE.MatchString(o.JobId):
-		return nil, false, "invalid job id"
+		return nil, false, "invalid job id", false
 	case o.Attempt == 0:
-		return nil, false, "invalid attempt"
+		return nil, false, "invalid attempt", false
 	case spec == nil:
-		return nil, false, "offer has no job spec"
+		return nil, false, "offer has no job spec", false
 	}
 	key := jobKey{o.JobId, o.Attempt}
 	digests, reason := w.checkSpec(spec)
 	if reason != "" {
-		return nil, false, reason
+		return nil, false, reason, false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if old, ok := w.jobs[key]; ok {
-		return old, true, "" // duplicate offer: idempotent
+		return old, true, "", false // duplicate offer: idempotent
 	}
 	if w.draining {
-		return nil, false, "worker is draining"
+		return nil, false, "worker is draining", false
 	}
 	if w.stopping {
-		return nil, false, "worker is shutting down"
+		return nil, false, "worker is shutting down", false
 	}
-	if len(w.jobs) >= w.cfg.MaxJobs {
-		return nil, false, fmt.Sprintf("no free slot (max %d jobs)", w.cfg.MaxJobs)
+	cpu, needGPU := needSlots(spec)
+	alloc, err := w.slots.AcquireFit(cpu, needGPU, w.gpuFits(spec.GetRequirements()))
+	if err != nil {
+		var be *slots.BusyError
+		return nil, false, err.Error(), errors.As(err, &be) && !be.Never
 	}
 	ctx, cancel := context.WithCancel(w.bg)
 	wctx, wcancel := context.WithCancel(ctx)
@@ -180,10 +236,28 @@ func (w *worker) accept(o *pb.JobOffer) (j *job, existing bool, reason string) {
 		dir: filepath.Join(w.jobsDir, fmt.Sprintf("%s-%d", key.id, key.attempt)),
 		ctx: ctx, cancel: cancel, workCtx: wctx, workCancel: wcancel,
 		q: newEventQueue(w.cfg.EventQueueSize), fwdDone: make(chan struct{}),
+		alloc: alloc,
 	}
 	j.ph.Store(int32(pb.JobPhase_PHASE_STAGING))
 	w.jobs[key] = j
-	return j, false, ""
+	return j, false, "", false
+}
+
+// gpuFits restricts which GPU slot a job may get: with min_gpu_buffer_bytes, only adapters whose
+// max buffer size is large enough.
+func (w *worker) gpuFits(r *pb.Requirements) func(adapter int) bool {
+	min := r.GetMinGpuBufferBytes()
+	if min == 0 {
+		return nil
+	}
+	return func(adapter int) bool {
+		for _, g := range w.gpuInfo {
+			if g.Index == adapter {
+				return g.Info.MaxBufferSize >= min
+			}
+		}
+		return false
+	}
 }
 
 // checkSpec validates the spec and this worker's ability to run it. It returns the digests the
@@ -251,8 +325,11 @@ func (w *worker) checkSpec(spec *pb.JobSpec) ([]string, string) {
 	}
 
 	req := spec.Requirements
-	if req.GetGpu() && w.dev == nil {
+	if req.GetGpu() && len(w.gpuDevs) == 0 {
 		return nil, "job needs a GPU; this worker has none"
+	}
+	if cpu, _ := needSlots(spec); cpu > w.cpuSlots {
+		return nil, fmt.Sprintf("job needs %d cpu slots; this worker has %d", cpu, w.cpuSlots)
 	}
 	if req != nil {
 		static := w.static()
@@ -270,7 +347,7 @@ func (w *worker) checkSpec(spec *pb.JobSpec) ([]string, string) {
 		if a := static.GetAbiVersion(); a > 0 && req.MinAbiVersion > a {
 			return nil, fmt.Sprintf("needs ABI >= %d, worker implements %d", req.MinAbiVersion, a)
 		}
-		if req.MinGpuBufferBytes > 0 && (w.dev == nil || static.GetGpu().GetMaxBufferSize() < req.MinGpuBufferBytes) {
+		if req.MinGpuBufferBytes > 0 && !w.anyGPUFits(req.MinGpuBufferBytes) {
 			return nil, "gpu buffer size requirement not met"
 		}
 		if req.MinMemoryBytes > 0 {
@@ -288,6 +365,15 @@ func (w *worker) checkSpec(spec *pb.JobSpec) ([]string, string) {
 }
 
 func (w *worker) static() *pb.Capabilities { return w.staticCaps }
+
+func (w *worker) anyGPUFits(minBuffer uint64) bool {
+	for _, g := range w.gpuInfo {
+		if g.Info.MaxBufferSize >= minBuffer {
+			return true
+		}
+	}
+	return false
+}
 
 func (w *worker) onCancel(c *pb.Cancel) {
 	if c == nil {
@@ -335,8 +421,10 @@ func (w *worker) forward(j *job) {
 func (w *worker) sendState(j *job, ph pb.JobPhase) {
 	j.ph.Store(int32(ph))
 	if s := w.currentSession(); s != nil {
+		fc, fg := w.slots.Free()
 		s.trySend(&pb.WorkerMessage{Msg: &pb.WorkerMessage_JobState{JobState: &pb.JobState{
 			JobId: j.key.id, Attempt: j.key.attempt, Phase: ph,
+			Slots: j.assignment(), FreeCpuSlots: uint32(fc), FreeGpuSlots: uint32(fg),
 		}}})
 	}
 }
@@ -344,6 +432,7 @@ func (w *worker) sendState(j *job, ph pb.JobPhase) {
 // ---------- running a job ----------
 
 func (w *worker) runJob(j *job) {
+	defer w.finish(j) // whatever happens below, the slots are given back
 	var res *pb.JobResult
 	func() {
 		defer func() {
@@ -360,9 +449,7 @@ func (w *worker) runJob(j *job) {
 		w.log.Error("spooling result", "job", j.key.String(), "err", err)
 	}
 	w.startDelivery(res, j)
-	w.mu.Lock()
-	delete(w.jobs, j.key)
-	w.mu.Unlock()
+	w.finish(j)
 	j.workCancel()
 	j.cancel()
 	w.log.Info("job finished", "job", j.key.String(), "reason", res.Reason, "exit", res.ExitCode, "outputs", len(res.Outputs))
@@ -478,6 +565,13 @@ func (w *worker) process(j *job) *pb.JobResult {
 	if err != nil {
 		return w.failure(j, "host_error", err, true)
 	}
+	if j.device() == nil {
+		// Without a GPU slot the guest has no gpu module and would only trap at instantiation:
+		// say what is wrong instead.
+		if uses, _ := pkg.ImportsModule(p.Wasm, "gpu"); uses {
+			return w.failure(j, "host_error", errors.New("the guest imports the gpu module but the job holds no GPU slot: submit it with requirements.gpu (gpurun submit --require-gpu)"), true)
+		}
+	}
 	if j.workCtx.Err() != nil {
 		return w.canceledResult(j)
 	}
@@ -509,7 +603,7 @@ func (w *worker) process(j *job) *pb.JobResult {
 				MaxOutputBytes: maxOut,
 			},
 		},
-		Node:   w.nodeDoc(),
+		Node:   w.nodeDoc(j),
 		Inputs: vfsInputs(plans),
 		Store:  w.store,
 	})
@@ -576,8 +670,9 @@ func (w *worker) process(j *job) *pb.JobResult {
 		})
 	}()
 	start := time.Now()
-	code, runErr := runner.Run(runCtx, &p2, w.devOrNil(), runner.Config{
+	code, runErr := runner.Run(runCtx, &p2, j.device(), runner.Config{
 		Rec:              rec,
+		Slots:            j.slotsRecord(),
 		CompilationCache: w.wasmCache,
 		FS:               layout.FS,
 		ForceExit:        func(c int) { w.onForceExit(j, c) },
@@ -710,11 +805,14 @@ func (w *worker) decideReason(j *job, code int, runErr error) (reason, errStr st
 	return reason, errStr
 }
 
-func (w *worker) devOrNil() gpu.Device {
-	if w.dev == nil {
-		return nil
+// slotsRecord is what run_start records about the job's slots.
+func (j *job) slotsRecord() map[string]any {
+	m := map[string]any{"cpu": j.alloc.CPU, "cpu_total": j.w.cpuSlots}
+	if j.alloc.HasGPU() {
+		m["gpu_index"] = j.alloc.GPUIndex
+		m["gpu_name"] = j.w.gpuInfo[j.alloc.GPUSlot()].Info.Name
 	}
-	return w.dev
+	return m
 }
 
 // onForceExit runs when the runner is about to terminate the process because a guest is stuck
@@ -732,16 +830,21 @@ func (w *worker) onForceExit(j *job, code int) {
 	w.forceExit(code)
 }
 
-func (w *worker) nodeDoc() vfs.NodeDoc {
+// nodeDoc is /node/info.json for job j: the machine, the CPU slots the job reserved and, when it
+// holds a GPU slot, the GPU of that slot (with its adapter index).
+func (w *worker) nodeDoc(j *job) vfs.NodeDoc {
 	c := w.static()
 	d := vfs.NodeDoc{
 		Name: w.name, Hostname: c.Hostname, OS: c.Os, Arch: c.Arch,
 		CPUCores: c.GetTotal().GetCpuCores(), MemoryBytes: c.GetTotal().GetMemoryBytes(),
 		ABIVersion: c.AbiVersion, Version: w.cfg.Version, Labels: w.cfg.Labels,
+		CPUSlots: uint32(len(j.alloc.CPU)), CPUSlotIDs: append([]int(nil), j.alloc.CPU...),
 	}
-	if g := c.Gpu; g != nil && w.dev != nil {
+	if j.alloc.HasGPU() {
+		g := w.gpuInfo[j.alloc.GPUSlot()].Info
 		d.GPU = &vfs.GPUDoc{
-			Name: g.Name, Vendor: g.Vendor, Backend: g.Backend, DeviceType: g.DeviceType, Driver: g.Driver,
+			Index: j.alloc.GPUIndex,
+			Name:  g.Name, Vendor: g.Vendor, Backend: g.Backend, DeviceType: g.DeviceType, Driver: g.Driver,
 			MaxBufferSize: g.MaxBufferSize, MaxStorageBindingSize: g.MaxStorageBindingSize,
 			MaxInvocationsPerWorkgroup: g.MaxInvocationsPerWorkgroup,
 		}

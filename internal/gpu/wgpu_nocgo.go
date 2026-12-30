@@ -10,3 +10,11 @@ import "errors"
 func NewWGPU() (Device, error) {
 	return nil, errors.New("gpu: this gpurun binary was built without cgo, so it has no GPU support")
 }
+
+// NewWGPUAt is unavailable without cgo (see NewWGPU).
+func NewWGPUAt(index int) (Device, error) { return NewWGPU() }
+
+// ListWGPUAdapters is unavailable without cgo: a static CPU-only build has no GPU slots.
+func ListWGPUAdapters() ([]Adapter, error) {
+	return nil, errors.New("gpu: this gpurun binary was built without cgo, so it has no GPU support")
+}

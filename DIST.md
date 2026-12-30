@@ -23,8 +23,9 @@ Single binary, new subcommands (all in `cmd/gpurun`):
 2. worker -> `Status{available, running_jobs, load1}` every `status_interval_s` (default 15 s). The server
    treats a worker as lost after 3 missed intervals with no message at all. gRPC keepalive (client pings
    every 30 s, `PermitWithoutStream`) is also on.
-3. server -> `JobOffer{job_id, attempt, spec}` only when the worker has a free slot and satisfies the
-   requirements. worker -> `JobAck{accepted}` (reject if no longer able: busy, low disk, unknown ABI ...).
+3. server -> `JobOffer{job_id, attempt, spec}` only when the worker has the free slots the job needs (§11) and
+   satisfies the requirements. worker -> `JobAck{accepted}` (reject if no longer able: slots taken, low disk,
+   unknown ABI ...; the worker's own slot table has the last word).
 4. accepted: the worker negotiates a source for each input (§9: local cache, shared file share, or stream),
    fetches every missing blob (package + streamed inputs) with `Blobs.Get` (resumable, parallel up
    to 4, verified), prepares the guest filesystem, and sends `JobState{PHASE_STAGING}` then
@@ -46,7 +47,8 @@ a running job). The server has one store under `<data-dir>/blobs`. Submitters up
 
 **Job status** (server): `QUEUED -> OFFERED -> STAGING -> RUNNING -> UPLOADING -> SUCCEEDED | FAILED | CANCELED`.
 - A `JobAck{accepted=false}` returns the job to QUEUED, excluding that worker for this attempt number's
-  remaining offers for a short time (default 30 s); the attempt counter is not consumed.
+  remaining offers for a short time (default 30 s); the attempt counter is not consumed. A rejection that sets
+  `slots_busy` (only the worker's slots were taken, §11) is retried after `min(that cooldown, 2 s)`.
 - Terminal status from `JobResult`: exit_code 0 and reason `ok` -> SUCCEEDED; reason `canceled` -> CANCELED;
   anything else -> FAILED (reason is the runner's: guest_exit, guest_trap, timeout, heartbeat_timeout, gpu_error,
   output_limit, host_error, ...). A job's `exit_code`, `reason`, `error`, `outputs` are copied into JobInfo.
@@ -60,9 +62,10 @@ a running job). The server has one store under `<data-dir>/blobs`. Submitters up
 - `Jobs.Cancel`: QUEUED -> CANCELED at once; otherwise send `Cancel` to the worker, status becomes CANCELED when
   its result arrives (or after the reconnect grace if the worker is gone).
 - Scheduling: FIFO by submit time among jobs that fit; a worker is picked by best fit (prefer CPU-only
-  workers for non-GPU jobs, then most free memory). Requirements: `gpu` (worker has caps.gpu), memory/cpu/gpu
-  buffer/abi minimums vs the worker's last announced `available`/`caps`, `worker` pin (name or id), label
-  equality. `max_concurrent_jobs` slots per worker (default 1: the GPU is shared).
+  workers for non-GPU jobs, then workers where the job strands no GPU slot, then most free memory). Requirements:
+  `gpu` (the job takes a GPU slot), `cpu_slots`, memory/cpu/gpu buffer/abi minimums vs the worker's last announced
+  `available`/`caps`, `worker` pin (name or id), label equality. Capacity is counted in slots (§11): one CPU slot
+  per core, one GPU slot per GPU adapter.
 - The server persists everything needed to survive a restart under `<data-dir>`: job table (atomic JSON
   snapshot or per-job `job.json`), per-job event log, blobs. On start, QUEUED jobs stay queued; jobs that were
   OFFERED/STAGING go back to QUEUED; RUNNING/UPLOADING become orphaned with a fresh grace period.
@@ -115,12 +118,13 @@ Inputs are staged completely before the guest starts (no lazy fetch in v1).
 gpurun serve   --listen :7070 --data-dir DIR [--worker-token-file F] [--submit-token-file F | --token-file F]
                [--tls-cert F --tls-key F] [--keep-weeks 12] [--reconnect-grace 15m] [--max-attempts 3]
 gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--work-dir DIR]
-               [--max-jobs 1] [--label k=v]... [--cache-size 20GiB] [--tls-ca F] [--insecure] [--allow-sleep]
-               [--finish-jobs] [--no-gpu] [--share NAME=/local/path]...
+               [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
+               [--label k=v]... [--cache-size 20GiB] [--tls-ca F] [--insecure] [--allow-sleep]
+               [--finish-jobs] [--no-gpu] [--share NAME=/local/path]...     # --max-jobs N: deprecated alias of --cpu-slots
 gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...]
                [--input GUESTPATH=LOCALFILE]... [--input-dir DIR] [--param k=v]... [--name N] [--label k=v]...
                [--input-shared ROOT:REL[=GUESTPATH]]... [--share ROOT=/local]... [--verify P] [--input-shared-fallback]
-               [--require-gpu] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
+               [--require-gpu] [--cpu-slots N] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
                [--wait] [--follow] [--out DIR]
 gpurun jobs    --server ... list [--status S,..] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
 gpurun workers --server ...
@@ -188,8 +192,8 @@ Remote servers use `--tls-cert/--tls-key` on `serve` and `--tls-ca CA.pem` on cl
   has no jobs or unacked results. The server never sends Drain in v1.
 - **Results can be duplicated** (after reconnects, after `accepted=false`); the server re-acks idempotently. The worker
   sends a result only after the job's events drained (or after 5 s).
-- **Slots.** The server holds a worker slot until the result is acked; the worker counts a job from accept until the
-  result is sent.
+- **Slots.** The server holds a job's slots until the result is acked; the worker holds them from accept until the
+  result is sent (so the server is never more optimistic than the worker; see §11).
 - **Events.** Event log per job: `jobs/<id>/events.dat` + fixed-width `events.idx`, O(1) seek to any seq. Server job
   events are `{"type":"job_state","status","worker","attempt","reason","time"}` (terminal ones add exit_code,
   events_dropped), including same-status ones such as "worker reattached".
@@ -198,10 +202,11 @@ Remote servers use `--tls-cert/--tls-key` on `serve` and `--tls-ca CA.pem` on cl
 - **Guest filesystem.** `/in`, `/out`, `/tmp`, `/job/spec.json`, `/node/info.json` exist for every run, local runs
   included (`gpurun run --in/--out/--param`). wazero lets a guest create a *relative* symlink in `/out`; collection rejects
   symlinks, which fails the job with `host_error`. In local mode `/job/spec.json` lists the real files under `--in`.
-- **GPU sharing.** One GPU device is shared by all concurrent jobs on a worker; the worker serializes GPU calls with a
-  mutex (the Device contract is single-goroutine). `MaxJobs > 1` therefore overlaps CPU work, not GPU work.
-- **CPU-only workers** (`--no-gpu` or no usable GPU) have no `gpu` wasm module: guests that import it (even only
-  `heartbeat`) trap at instantiation, and the watchdog is off.
+- **GPU sharing: superseded by §11.** Earlier versions shared one GPU device between all jobs of a worker behind a
+  mutex. Now every GPU adapter is its own slot, held by one job at a time, with its own device and no lock.
+- **Jobs without a GPU slot** (CPU-only workers, or jobs that do not ask for a GPU) have no `gpu` wasm module: guests
+  that import it (even only `heartbeat`) cannot run; the worker fails the job with `host_error` and a message that says
+  to submit with `--require-gpu`. The watchdog is off.
 - **Not covered by v1:** TLS client certificates (token auth only), per-job
   GPU time accounting, resuming uploads that failed mid-stream (downloads resume), multiple servers/HA.
 
@@ -209,7 +214,7 @@ Remote servers use `--tls-cert/--tls-key` on `serve` and `--tls-ca CA.pem` on cl
 
 The wgpu backend is a cgo library, so it is compiled only when cgo is on (`//go:build cgo`). With
 `CGO_ENABLED=0` the same source builds a **static, GPU-less binary** (`gpu.NewWGPU` returns an error and the
-worker runs CPU-only: `--no-gpu`); this is what `make build-linux` produces for linux/amd64 and linux/arm64. CPU-only
+worker runs CPU-only: `--no-gpu`, i.e. 0 GPU slots; CPU slots work as everywhere else, §11); this is what `make build-linux` produces for linux/amd64 and linux/arm64. CPU-only
 workers can run any package that does not import the `gpu` module (see `guest/examples/cpuhash`), and the scheduler
 prefers them for non-GPU jobs. A job with `--require-gpu` is never placed on one: it stays QUEUED.
 
@@ -463,3 +468,120 @@ re-reading one of those blocks and one new block moved exactly 4.0 MiB.
   smaller than a block cost a whole block (use `--lazy-block-size 1MiB` for sparse access patterns). Only inputs fetched from
   the server can be lazy (not shared files, which are already read in place; not outputs). Verification of a complete file
   costs one sequential read of it, at the end. Block-size changes discard cached partials.
+
+## 11. Slots: cores and GPUs as job capacity
+
+A worker advertises **slots** instead of one `max_jobs` number, and never runs more concurrent work than it has.
+
+**Model.** One **CPU slot** per logical core and one **GPU slot** per GPU adapter. A job holds, from the moment the
+worker accepts it until the worker has sent its result:
+
+| | CPU slots | GPU slots |
+|---|---|---|
+| CPU-only job (default) | `requirements.cpu_slots`, default **1** | 0 |
+| GPU job (`requirements.gpu`) | `requirements.cpu_slots`, default **1**, in addition | exactly **1** |
+
+A job's CPU slot count is never 0: the guest always runs on a core, so `cpu_slots = 0` on the wire means "default 1" and
+there is no way to ask for none (a GPU job holds 1 CPU slot *and* 1 GPU slot). A job may ask for more (`gpurun submit
+--cpu-slots N`, up to 1024) to reserve cores for host-side work or a whole machine. So a 16-core worker runs 16
+one-core jobs at once, and the 17th waits.
+
+"Needs a GPU" is `requirements.gpu` (`--require-gpu`); `gpurun submit` also sets it itself when the package's wasm
+imports the `gpu` module (read from the import section, no compile), so an unmodified submit of a GPU package keeps
+working. **Behaviour change:** a job without a GPU slot gets no `gpu` module (before, any job on a GPU worker got the
+shared device). A guest that imports it anyway fails with `host_error` ("the guest imports the gpu module but the job
+holds no GPU slot: submit it with requirements.gpu"); raw API clients must set `requirements.gpu` for such guests.
+
+**Worker flags** (`gpurun client`; `-h` has the same text):
+
+| flag | meaning |
+|---|---|
+| `--cpu-slots N\|auto` | `auto` (default): `runtime.GOMAXPROCS(0)` minus `--reserve-cores`, at least 1. N (1..1024) is used as given and may exceed the core count (oversubscription is the operator's call). `0` is refused: every job needs a CPU slot, so such a worker could run nothing |
+| `--reserve-cores K` | leave K cores out of the *automatic* count for the OS and the worker itself (default 0; ignored with an explicit N) |
+| `--gpu-slots auto\|none\|0,2` | which adapters get a slot. `auto` (default): every adapter except software rasterisers (device type `cpu`, e.g. llvmpipe); `none`; or adapter indices as shown by `--list-gpus` (an index that does not exist is a startup error; listing a software adapter explicitly is allowed) |
+| `--no-gpu` | alias for `--gpu-slots none` |
+| `--list-gpus` | print adapter index, type, backend and name, then exit |
+| `--max-jobs N` | **deprecated** alias for `--cpu-slots N` (warns; removed after one release). Both together are an error. Note the GPU is no longer shared: with `--max-jobs 4` on one GPU, at most one GPU job runs at a time |
+
+**Containers and `auto`.** `runtime.NumCPU()` reports the host's cores even in a container; the Go runtime's default
+`GOMAXPROCS` (Go >= 1.25, cgroup-aware, re-evaluated when the limit changes) honours the cgroup CPU limit, so that is what
+`auto` uses. Checked with a static linux binary under Docker Desktop on a 10-core host: no limit -> 10, `--cpus=2.5` ->
+3 (rounded up), `--cpus=1` -> **2** (the runtime never goes below 2), `-e GOMAXPROCS=2 --cpus=4` -> 2 (an explicit
+`GOMAXPROCS` wins). So a `--cpus=1` container advertises 2 slots under `auto`: pass `--cpu-slots 1`. gpurun never sets
+or changes `GOMAXPROCS` itself.
+
+**GPU slots, adapters and devices.** At start the worker lists the adapters (wgpu, native backends only: Metal, Vulkan,
+DX12, so one GPU does not appear again through the GL fallback), picks the ones `--gpu-slots` selects and opens **one
+device per adapter** (`gpu.NewWGPUAt(index)`), once per process. The job that holds GPU slot *i* uses device *i*,
+exclusively. Because no two jobs ever share a device, the old mutex around the device is gone (a `gpu.Device` is
+single-goroutine by contract, and successive jobs on a slot run in different goroutines one after another, ordered by
+the slot table's own lock). Tests pin this with `gpu.Fake`, which is not goroutine-safe, under `-race` (concurrent GPU jobs
+on 2 slots; many sequential jobs reusing one slot). Devices outlive jobs: a guest that leaks GPU buffers leaks them until
+the worker restarts (same as before). A `CGO_ENABLED=0` build has no wgpu: 0 GPU slots, CPU slots as usual. The adapter
+enumeration is behind `gpu.Provider` (real: `gpu.WGPUProvider`; tests: `gpu.FakeProvider{N: 2}`), so slot-to-adapter
+assignment is tested without a GPU. On a machine with one GPU (Apple M4) there is one slot, adapter 0.
+
+The guest sees its slots in `/node/info.json`: `cpu_slots` (how many it reserved), `cpu_slot_ids`, and `gpu` with
+`index` (the adapter of its GPU slot) and the usual name/driver/limits, or `"gpu": null` for a job without a GPU slot
+(`cpu_cores` stays the machine's core count). The run log's `run_start` has `slots: {cpu: [ids], cpu_total, gpu_index,
+gpu_name}`.
+
+**Protocol (new fields only; old peers ignore them).**
+
+| message | fields |
+|---|---|
+| `Capabilities` | `cpu_slots` (total; 0 = pre-slot worker), `gpu_slots[]` = `GPUSlot{index, info: GPUInfo, memory_bytes (0 = unknown)}`; `gpu` repeats slot 0 and `max_concurrent_jobs` = `cpu_slots` for old readers |
+| `Requirements` | `cpu_slots` (0 = 1) |
+| `Status` (every interval), `JobState`, `JobAck` | `free_cpu_slots`, `free_gpu_slots` as the worker's own table sees them (informational for the server) |
+| `JobState`, `RunningJob` (in `Hello`) | `slots: SlotAssignment{cpu_slots[], gpu_index?}`: what the job holds |
+| `JobAck` | `slots_busy`: rejected only because the slots are taken |
+| `JobInfo` | `slots` (what the job holds), `queue_reason` (also slot reasons) |
+| `WorkerInfo` | `cpu_slots_total/free`, `gpu_slots_total/free` (the server's accounting) |
+
+**Scheduling.** The server never keeps a slot counter: a worker's usage is the sum over the jobs assigned to it
+(OFFERED..UPLOADING, orphaned ones included), so it is rebuilt by construction after a server restart (orphaned jobs come
+back from disk), a worker reconnect (the jobs in `Hello.running` are re-attached; a job the worker no longer lists is
+abandoned and its slots are free again) or any other path that removes a job. A queued job is offered to a worker only if
+the worker is connected, not draining, matches all other requirements, has `cpu_slots` free CPU slots and, for a GPU job,
+a free GPU slot. FIFO among jobs that fit, as before, plus:
+
+- *Best fit.* Non-GPU jobs prefer workers without a GPU (as before), then workers where they leave no GPU slot stranded
+  (idle GPUs beyond the cores left over, since a GPU job also needs a core), then most free memory, then most free cpu slots.
+- *No starvation of wide jobs.* A job that is blocked only because a worker has too few free CPU slots reserves the free
+  slots of the suitable worker with the most of them, so a stream of younger one-core jobs cannot keep a 4-core job waiting
+  forever (a GPU job blocked only on a busy GPU does not hold cores back: its own cores come back with the GPU job that
+  frees the slot, and it is considered first).
+- *Reasons.* `QUEUED` jobs carry `queue_reason`: "waiting for N free cpu slots on any worker (the most free is k on W)",
+  "no worker with a free GPU slot", and **"unschedulable: needs N cpu slots but the largest suitable worker (W) has M ..."**
+  (or "needs a gpu slot but no suitable connected worker has one") when no connected worker could ever take the job. Such a
+  job stays queued (a bigger worker may connect; cancel it otherwise), does not block other jobs, and says so in `jobs get`.
+- *`min_gpu_buffer_bytes`.* With unequal GPUs the server only counts free slots, so it offers such a job only when a
+  suitable slot is guaranteed free (free slots > unsuitable slots); the worker picks a suitable slot itself.
+- *Pre-slot workers* (`cpu_slots == 0`) keep the old model: `max_concurrent_jobs` slots, one shared GPU.
+
+**Rejection (the worker does not trust the server).** `accept` checks and reserves the job's slots under one lock, so
+offers racing each other or a completion can never oversubscribe: a job that does not fit is answered with
+`JobAck{accepted: false, slots_busy: true, free_*, reason: "no free slots: job needs 2 cpu slot(s) (1/4 free) ..."}`.
+The server re-queues it, does not count an attempt or a failure, and retries after at most 2 s (a plain rejection keeps
+the 30 s cooldown). A job that needs more slots than the worker has at all is a plain rejection ("job needs 4 cpu
+slots; this worker has 3"). Duplicate offers of an accepted job are answered idempotently without taking slots twice.
+
+**Lifecycle.** The worker releases a job's slots in exactly one place (`worker.finish`, idempotent, also deferred in
+`runJob`): when the result has been handed to the delivery queue, or when the ack could not be sent, or on a panic. That
+covers success, failure, cancel, shutdown and timeouts; a guest that has to be force-exited takes the whole process with it.
+Tests (one set for the worker, one for the server) run random mixes of successes, failures, cancels (queued and running),
+missing blobs, wrong-slot guests and busy refusals and assert the slot tables are full-free at the end. The server frees a job's slots when the result is
+accepted (or the attempt abandoned or cancelled), i.e. after the worker did.
+
+**Observability.** `gpurun workers`: `CPU SLOTS` and `GPU SLOTS` as used/total (`--json` has the raw `cpu_slots_*`,
+`gpu_slots_*` and each worker's `gpu_slots`). `gpurun jobs get`: `slots: cpu 2,3; gpu 0` and the requirement line
+(`gpu=true cpu-slots=2`); the same under `slots` in `--json`.
+
+**Limits.** CPU slots are accounting, not CPU pinning or cgroups: nothing stops a job from using more CPU than it reserved.
+A wazero guest cannot itself: a wasip1 guest has one thread of execution (no thread spawning, and wazero's compiler is
+configured with a single compile worker), so it uses about one core. What can exceed the slot count is host-side work
+done for the job: wgpu/Metal driver threads, the Go GC, hashing and transferring blobs while staging and uploading, and the
+gRPC layer. Memory is not a slot: `min_memory_bytes` is checked against what is free when the job is offered, so many
+parallel jobs can still oversubscribe RAM (lower `--cpu-slots` or give jobs a `min_memory_bytes`). Slot ids are labels, not
+cores. A pre-slot server paired with a slot-aware worker over-offers GPU jobs (it treats the GPU as shared); the worker
+refuses them as above, correct but with the old server's 30 s cooldown.

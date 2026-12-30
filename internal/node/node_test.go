@@ -78,3 +78,40 @@ func TestRealGPUInfo(t *testing.T) {
 		t.Errorf("incomplete info: %+v", i)
 	}
 }
+
+func TestCapabilitiesSlots(t *testing.T) {
+	c := Capabilities(nil, Options{CPUSlots: 6, MaxJobs: 2,
+		GPUSlots: []GPUSlot{
+			{Index: 0, Info: gpu.DeviceInfo{Name: "A", DeviceType: "discrete-gpu"}, MemoryBytes: 8 << 30},
+			{Index: 2, Info: gpu.DeviceInfo{Name: "B", DeviceType: "integrated-gpu"}},
+		}})
+	if c.CpuSlots != 6 || c.MaxConcurrentJobs != 6 {
+		t.Errorf("cpu slots %d, max jobs %d (slots override MaxJobs)", c.CpuSlots, c.MaxConcurrentJobs)
+	}
+	if len(c.GpuSlots) != 2 || c.GpuSlots[1].Index != 2 || c.GpuSlots[1].Info.Name != "B" || c.GpuSlots[0].MemoryBytes != 8<<30 {
+		t.Errorf("gpu slots %+v", c.GpuSlots)
+	}
+	if c.Gpu == nil || c.Gpu.Name != "A" {
+		t.Errorf("legacy gpu field = %+v, want the first slot", c.Gpu)
+	}
+	// A bare device announces one slot (adapter 0); no slots announces a pre-slot worker.
+	if c := Capabilities(gpu.NewFake(), Options{CPUSlots: 1}); len(c.GpuSlots) != 1 || c.GpuSlots[0].Index != 0 {
+		t.Errorf("single device slots: %+v", c.GpuSlots)
+	}
+	if c := Capabilities(nil, Options{MaxJobs: 3}); c.CpuSlots != 0 || len(c.GpuSlots) != 0 {
+		t.Errorf("pre-slot worker announced slots: %+v", c)
+	}
+}
+
+func TestDefaultCPUSlots(t *testing.T) {
+	n := DefaultCPUSlots(0)
+	if n != runtime.GOMAXPROCS(0) || n < 1 {
+		t.Errorf("DefaultCPUSlots(0) = %d, GOMAXPROCS %d", n, runtime.GOMAXPROCS(0))
+	}
+	if got := DefaultCPUSlots(1); got != max(1, n-1) {
+		t.Errorf("reserve 1: %d", got)
+	}
+	if got := DefaultCPUSlots(1000); got != 1 {
+		t.Errorf("reserve everything must still leave one slot, got %d", got)
+	}
+}

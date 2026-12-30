@@ -1,13 +1,29 @@
 // Package node probes the machine a worker runs on and describes it as pb.Capabilities.
 package node
 
+import "gpurun/internal/gpu"
+
 // Options configure Capabilities.
 type Options struct {
 	Name    string            // worker name; default hostname
 	WorkDir string            // where jobs are staged (disk space is measured here)
 	Version string            // gpurun version string to announce
-	MaxJobs int               // max_concurrent_jobs; default 1
+	MaxJobs int               // max_concurrent_jobs; default 1 (ignored when CPUSlots > 0)
 	Labels  map[string]string // announced as-is
+
+	// CPUSlots > 0 makes the worker slot-aware: it is announced as Capabilities.cpu_slots (and as
+	// max_concurrent_jobs for old readers). 0 announces a pre-slot worker (MaxJobs only).
+	CPUSlots int
+	// GPUSlots lists the GPU slots (one per adapter). Empty with a non-nil dev announces one slot
+	// (adapter 0) for that device.
+	GPUSlots []GPUSlot
+}
+
+// GPUSlot is one GPU slot as announced: the adapter index it stands for and what is known of it.
+type GPUSlot struct {
+	Index       int
+	Info        gpu.DeviceInfo
+	MemoryBytes uint64 // 0 = unknown
 }
 
 // The implemented API (see stub.go for the signatures):

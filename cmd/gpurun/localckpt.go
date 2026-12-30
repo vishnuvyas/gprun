@@ -92,7 +92,7 @@ func (lc *localCkpt) attach(ctx context.Context, ctrl *ctl.Control, ckptDir stri
 		}
 		cm.SetSeq(lc.lastSeq)
 		if lc.resume != nil {
-			rec.Emit("resume_from", map[string]any{"checkpoint_id": lc.resume.CheckpointID, "seq": lc.resume.Seq,
+			rec.Emit("resume_from", map[string]any{"checkpoint_id": lc.resume.CheckpointID, "checkpoint_seq": lc.resume.Seq,
 				"step": lc.resume.Step, "bytes": lc.resume.TotalSize, "files": len(lc.resume.Files)})
 			fmt.Fprintf(stderr, "gpurun: resuming from checkpoint %d (step %d) in %s\n", lc.resume.Seq, lc.resume.Step, lc.dir)
 		}

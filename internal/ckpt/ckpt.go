@@ -309,11 +309,11 @@ func (c *Committer) Commit(ctx context.Context, step uint64, meta []byte) (uint6
 	}
 	start := time.Now()
 	seq := c.seq + 1
-	c.emit("checkpoint_begin", map[string]any{"seq": seq, "step": step})
+	c.emit("checkpoint_begin", map[string]any{"checkpoint_seq": seq, "step": step})
 
 	files, total, err := scan(c.Dir, c.MaxBytes)
 	if err != nil {
-		c.emit("checkpoint_failed", map[string]any{"seq": seq, "step": step, "error": err.Error()})
+		c.emit("checkpoint_failed", map[string]any{"checkpoint_seq": seq, "step": step, "error": err.Error()})
 		return 0, err
 	}
 	m := &Manifest{
@@ -326,13 +326,13 @@ func (c *Committer) Commit(ctx context.Context, step uint64, meta []byte) (uint6
 		}
 		fh, err := os.Open(f.abs)
 		if err != nil {
-			c.emit("checkpoint_failed", map[string]any{"seq": seq, "step": step, "error": err.Error()})
+			c.emit("checkpoint_failed", map[string]any{"checkpoint_seq": seq, "step": step, "error": err.Error()})
 			return 0, fmt.Errorf("checkpoint: %w", err)
 		}
 		d, n, err := c.Store.Put(fh)
 		fh.Close()
 		if err != nil {
-			c.emit("checkpoint_failed", map[string]any{"seq": seq, "step": step, "error": err.Error()})
+			c.emit("checkpoint_failed", map[string]any{"checkpoint_seq": seq, "step": step, "error": err.Error()})
 			return 0, fmt.Errorf("checkpoint: storing %s: %w", f.rel, err)
 		}
 		m.Files = append(m.Files, File{Path: f.rel, Digest: d, Size: n})
@@ -354,13 +354,13 @@ func (c *Committer) Commit(ctx context.Context, step uint64, meta []byte) (uint6
 		return 0, fmt.Errorf("checkpoint: %w", err)
 	}
 	if err := writeAtomic(filepath.Join(c.ManifestDir, manifestName(seq)), doc); err != nil {
-		c.emit("checkpoint_failed", map[string]any{"seq": seq, "step": step, "error": err.Error()})
+		c.emit("checkpoint_failed", map[string]any{"checkpoint_seq": seq, "step": step, "error": err.Error()})
 		return 0, fmt.Errorf("checkpoint: recording the manifest: %w", err)
 	}
 	c.seq = seq
 	ref := &pb.BlobRef{Digest: md, Size: uint64(mn)}
 	c.emit("checkpoint_commit", map[string]any{
-		"seq": seq, "step": step, "checkpoint_id": m.CheckpointID, "bytes": m.TotalSize, "files": len(m.Files),
+		"checkpoint_seq": seq, "step": step, "checkpoint_id": m.CheckpointID, "bytes": m.TotalSize, "files": len(m.Files),
 		"seconds": time.Since(start).Seconds(), "manifest": md,
 	})
 	if c.OnCommit != nil {

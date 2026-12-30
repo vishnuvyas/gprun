@@ -705,7 +705,7 @@ func (w *worker) process(j *job) *pb.JobResult {
 		w.emitInputSources(j, rec, plans)
 		j.recP.Store(rec)
 		if r := j.resume; r != nil {
-			rec.Emit("resume_from", map[string]any{"checkpoint_id": r.CheckpointId, "seq": r.Seq, "step": r.Step,
+			rec.Emit("resume_from", map[string]any{"checkpoint_id": r.CheckpointId, "checkpoint_seq": r.Seq, "step": r.Step,
 				"from_attempt": r.Attempt, "bytes": r.TotalSize, "files": len(r.Files)})
 		}
 	}

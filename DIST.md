@@ -49,6 +49,7 @@ a running job). The server has one store under `<data-dir>/blobs`. Submitters up
 - A `JobAck{accepted=false}` returns the job to QUEUED, excluding that worker for this attempt number's
   remaining offers for a short time (default 30 s); the attempt counter is not consumed. A rejection that sets
   `slots_busy` (only the worker's slots were taken, §11) is retried after `min(that cooldown, 2 s)`.
+- `PAUSING`/`PAUSED` (section 12) are *effective* statuses shown over a RUNNING job; slots and attempts are untouched.
 - Terminal status from `JobResult`: exit_code 0 and reason `ok` -> SUCCEEDED; reason `canceled` -> CANCELED;
   anything else -> FAILED (reason is the runner's: guest_exit, guest_trap, timeout, heartbeat_timeout, gpu_error,
   output_limit, host_error, ...). A job's `exit_code`, `reason`, `error`, `outputs` are copied into JobInfo.
@@ -87,6 +88,7 @@ The guest sees exactly these mounts (WASI preopens), same for remote jobs and lo
 | `/pkg` | ro | the package tar's files (as today) |
 | `/in` | ro | the job's input files, laid out by `InputFile.path` (hardlinked/copied from the blob cache, or symlinks to files on a shared file share, §9; local mode: an existing directory). Mounted as a read-only `fs.FS`: no writes, truncation, chmod, links or renames reach the underlying files |
 | `/out` | rw | results. Everything under it when the job ends (any outcome) is collected and uploaded, path relative to `/out`. Regular files only: symlinks/specials fail the job (`output_limit`-style host_error). |
+| `/ckpt` | rw | checkpoint state (section 12): empty on a fresh start, the resumed checkpoint's files on a resume; snapshotted by `checkpoint_commit`, never collected as an output |
 | `/tmp` | rw | scratch, discarded |
 | `/job/spec.json` | ro, synthesized | `vfs.JobDoc`: job_id, name, attempt, args, params, labels, submitter, limits, inputs[] |
 | `/node/info.json` | ro, synthesized | `vfs.NodeDoc`: worker name, hostname, os, arch, cpu_cores, memory, gpu{}, abi_version, version, labels |
@@ -125,8 +127,9 @@ gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...]
                [--input GUESTPATH=LOCALFILE]... [--input-dir DIR] [--param k=v]... [--name N] [--label k=v]...
                [--input-shared ROOT:REL[=GUESTPATH]]... [--share ROOT=/local]... [--verify P] [--input-shared-fallback]
                [--require-gpu] [--cpu-slots N] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
-               [--wait] [--follow] [--out DIR]
+               [--checkpoint-every D] [--max-checkpoint SIZE] [--wait] [--follow] [--out DIR]
 gpurun jobs    --server ... list [--status S,..] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
+                 | pause ID [--pause-timeout D] | resume ID | checkpoint ID [--wait D] | checkpoints ID
 gpurun workers --server ...
 gpurun run     PKG.tar [--in DIR] [--out DIR] [--param k=v]... [existing flags] [-- args]
 ```
@@ -585,3 +588,155 @@ gRPC layer. Memory is not a slot: `min_memory_bytes` is checked against what is 
 parallel jobs can still oversubscribe RAM (lower `--cpu-slots` or give jobs a `min_memory_bytes`). Slot ids are labels, not
 cores. A pre-slot server paired with a slot-aware worker over-offers GPU jobs (it treats the GPU as shared); the worker
 refuses them as above, correct but with the old server's 30 s cooldown.
+
+## 12. Pause, resume and checkpoints
+
+Runs can be paused and resumed, and a guest can save its state into a **checkpoint**: an immutable, content-addressed,
+storable and portable artifact (blobs plus a manifest). After a lost attempt the next one **restarts from the latest
+checkpoint** instead of from scratch. The guest-facing contract is in SPEC.md ("Control, pause and checkpoints"); this
+section is the system design.
+
+### 12.1 Why checkpoints are cooperative
+
+Checked against wazero 1.12 (`api`, `experimental`): `Module.Memory()` and `ExportedGlobal` give a guest's linear
+memory and globals, and `experimental.Snapshotter` is a setjmp/longjmp for a host function within one call stack, but
+**nothing captures or restores the wasm call stack and registers**, and nothing suspends and resumes an instance across a
+process. A Go-wasip1 or Rust guest's execution state includes that call stack (and Go's own scheduler state in linear
+memory is only meaningful together with it); GPU buffers live in the host and are not in wasm memory at all. So a generic
+snapshot is impossible and checkpointing is **cooperative**: the guest decides what its state is (model weights, optimizer
+state, an RNG, a step counter), writes it into `/ckpt`, calls `checkpoint_commit`, and on a restart reads it back. The
+runtime provides the plumbing so that this is easy (library helpers, `SaveBuffer`/`LoadBuffer` for GPU buffers) and safe
+(atomic, size-limited, copied, verified, uploaded, retained). The same plumbing is what a later migration feature
+builds on: `STOP_REQUESTED` plus exit 75 means "checkpoint and leave"; a restart elsewhere is a resume.
+
+### 12.2 Pause
+
+Pause blocks the guest at its next host call (SPEC.md lists which), because a running instance cannot be frozen.
+
+- **States.** `Jobs.Pause` makes the job `PAUSING`; when the guest is actually blocked the worker reports `PHASE_PAUSED`
+  and the status becomes `PAUSED`. `Jobs.Resume` makes it `RUNNING` at once (the worker follows within a moment).
+  Only RUNNING jobs can be paused (QUEUED/STAGING/finished jobs: `FAILED_PRECONDITION`). A pause does not follow a
+  job to another attempt: a requeued job starts running.
+- **Effective status, not a lifecycle status.** `PAUSING = 9`, `PAUSED = 10` are appended to `JobStatus` (and
+  `PHASE_PAUSING = 4`, `PHASE_PAUSED = 5` to `JobPhase`; nothing renumbered). On the server the lifecycle status stays
+  RUNNING; `JobInfo.status`, list filters (`--status paused`) and `job_state` events show the effective status derived
+  from what the user asked (`wanted`) and what the worker reported. So the scheduler, slot accounting, attempts and
+  orphan handling needed no change: a paused job is a running one that holds its slots.
+- **Clocks.** While the guest is *blocked*: `limits.timeout_seconds` does not advance (the cap is enforced by a loop that
+  subtracts paused time instead of `context.WithTimeout`), the liveness watchdog does not advance (its age is
+  `now - last liveness - paused time since then`, so a 300 s limit that was 299 s old before a one-hour pause still has
+  1 s left), and the guest's monotonic clock stands still. While a pause is only *requested* (`PAUSING`) the clocks run.
+  Submitted GPU work drains while paused. Blocked calls do not count as "in call", so `guest_stalled` never names a pause.
+- **Cancel and shutdown** release a blocked guest immediately (the gate waits on the run context): a paused job cancels
+  like any other, and a worker shutting down does not hang on it.
+- **Honest limits.** A CPU-only guest that never makes a host call cannot be paused promptly; Go guests do (the runtime
+  reads the clock, and `time.Sleep`/`fmt.Println` are pause points), a tight arithmetic loop does not. Such a pause stays
+  `PAUSING`; `jobs pause --pause-timeout 30s` makes the *worker* give up after that long, report the reason in a
+  `JobState.note`, emit `pause_failed`, and let the job run on (the server clears the pause: status RUNNING with the
+  reason in the `job_state` event). Pause is not a checkpoint: a paused job can be cancelled or resumed, nothing more. A
+  worker or server restart does not lose the pause: the server persists `PAUSING/PAUSED` in `JobInfo.status` and the
+  reattach handshake reconciles both sides (`reconcile`: it re-sends PauseJob/ResumeJob until they agree).
+
+### 12.3 Checkpoint format
+
+`checkpoint_commit(step, meta)` runs on the guest's goroutine, so `/ckpt` cannot change under it:
+
+1. walk `/ckpt` (regular files only; names validated like input paths; total size checked against
+   `max_checkpoint_bytes`, nothing is stored when it is exceeded);
+2. copy each file into the worker's blob store **while hashing it** (`blobs.Store.Put`: a real copy, fsynced, never a
+   hardlink or reflink the guest could write through);
+3. build the manifest, store it as a blob too, and **last** write `<work-dir>/ckpt/<job>-<attempt>/<seq>.json` by temp
+   file + fsync + rename. That rename is the commit point: until it, the previous checkpoint is the newest; after it, the
+   checkpoint is durable locally. A failure or crash at any earlier point leaves unreferenced blobs at worst (the cache GC
+   removes them) and the previous manifest untouched (tested with a failing store).
+
+Manifest (`internal/ckpt`, canonical JSON, also stored as a blob; `CheckpointRef` is its wire form):
+```json
+{"version":1,"checkpoint_id":"ck3-9f2a41c0","job_id":"...","attempt":1,"seq":3,"step":300,"meta":{"epoch":2},
+ "created_at":"2026-12-29T10:00:00Z","files":[{"path":"model/w.bin","digest":"sha256:...","size":1048576}],"total_size":1048576}
+```
+`seq` is host-assigned, 1, 2, 3 ... per job and **continues across attempts** (the resumed attempt's committer starts after
+the resumed checkpoint's seq); `step` and `meta` are the guest's. Because files are plain blobs, a checkpoint is portable:
+any worker that can fetch the blobs can restore it, and it dedupes with every other blob (unchanged files cost nothing to
+upload; a checkpoint that differs in one file uploads one blob).
+
+### 12.4 Upload, retention and the server's record
+
+After the local commit the worker queues the checkpoint for upload (`blobs.UploadMissing`: only blobs the server lacks)
+and reports `CheckpointCommitted{checkpoint}` **only when everything is in the server's store**, so a reported
+checkpoint is always restorable. Uploads are asynchronous and newest-wins (a checkpoint superseded before its upload
+started is skipped), retried with backoff, and a finished job waits up to 30 s for the last one (2 s if it was cancelled).
+Until then the worker's cache GC protects the blobs. The server validates the report (syntax, paths, totals, blobs
+present, an active attempt of that job), appends it to `JobInfo.checkpoints` (persisted with the job record: no
+persistence code of its own), and emits `{"type":"checkpoint_committed","seq","step","bytes","files","checkpoint_id"}`.
+
+**Retention.** The server keeps the latest `K` per job (default 2; `CheckpointSpec.keep`), and when one is dropped it
+removes its blobs at once *unless any other checkpoint, input, package or output still references them*; a **succeeded**
+job drops all its checkpoints (nothing can resume from them); failed and cancelled jobs keep their latest `K` until the
+job itself is deleted by retention. `retain()`'s referenced-blob set includes checkpoints, so the 7-day blob GC never
+removes a live one. Worker-side, local manifests of a job are removed when it ends and its blobs age out of the LRU cache.
+
+### 12.5 Restart from a checkpoint
+
+When an attempt ends *retryably* (worker lost past the reconnect grace, worker shutdown, server-side abandon: the only
+cases the server retries today; guest failures, timeouts, host errors are final) the job is re-queued, and **every offer
+carries `JobOffer.resume_from` = the job's newest checkpoint** (none: unchanged behavior, from scratch). The worker:
+
+1. validates it (`ckpt.ValidateRef`; a malformed one is rejected with a reason) and counts its files in the disk check;
+2. downloads the file blobs and the manifest blob **like inputs** (`Blobs.Get`, resumable, verified, cache hits free; they
+   are protected from cache GC while the job lives);
+3. populates `/ckpt` with *copies* of the files, writes `resume: {checkpoint_id, seq, step, meta}` into `/job/spec.json`,
+   emits `resume_from`, and starts the committer at `seq`;
+4. fails the job (`host_error`) if the package does not declare checkpoint support, or the guest's restore does.
+
+The guest decides what a resume means (`gpu.Resume()`); a guest that cannot restore should fail loudly rather than
+silently restart. `attempts`/`max_attempts` behave as before: a resume consumes an attempt like a restart does.
+
+### 12.6 Checkpoint requests, periodic checkpoints and STOP
+
+`Jobs.Checkpoint(job_id, wait_timeout_s)` sends `CheckpointRequest{request_id}` to the worker, which raises
+`CHECKPOINT_REQUESTED`; the guest takes it at its next safe point and the next commit satisfies the request. With a wait the
+RPC returns the checkpoint once it is committed *and uploaded* (or a message saying it was requested but not committed in
+time, or the error). Refusals (`FAILED_PRECONDITION`): not RUNNING; **paused** (a guest frozen at an arbitrary host call
+cannot take a consistent checkpoint: resume first); a package without checkpoint support ("can still be paused");
+a worker that disagrees reports the same through `CheckpointCommitted.error`. `submit --checkpoint-every D` makes the worker
+raise the flag every `max(D, manifest min_interval_seconds)`, measured from the last commit. `STOP_REQUESTED` is plumbed
+through the ABI and the library and local `--control-file stop`, but no server command raises it yet (that is the
+migration phase's trigger).
+
+### 12.7 Protocol additions (all additive)
+
+| message | fields |
+|---|---|
+| `JobStatus` / `JobPhase` | `PAUSING = 9`, `PAUSED = 10` / `PHASE_PAUSING = 4`, `PHASE_PAUSED = 5` |
+| `JobSpec` | `checkpoint: CheckpointSpec{supported, min_interval_seconds, every_seconds, keep}` (filled by `submit` from the manifest; the worker re-reads the manifest and is the authority) |
+| `JobLimits` | `max_checkpoint_bytes` |
+| `JobInfo` | `checkpoints: CheckpointRef[]` (oldest first) |
+| `Jobs` | `Pause(job_id, timeout_s)`, `Resume`, `Checkpoint(job_id, wait_timeout_s)`, `Checkpoints(job_id)` |
+| `ServerMessage` | `PauseJob`, `ResumeJob`, `CheckpointRequest`; `JobOffer.resume_from` |
+| `WorkerMessage` | `CheckpointCommitted{checkpoint, request_ids, error}`; `JobState.note` |
+| `WorkerInfo` | `paused_job_ids` |
+
+Old peers ignore the new fields; an old worker never reports pause states and ignores `resume_from` (the job restarts from
+scratch, as before).
+
+### 12.8 Observability
+
+`gpurun jobs list` has a CHECKPOINT column (`#3 step 300 5m ago`); `jobs get` shows PAUSED/PAUSING, the newest checkpoint
+and the checkpoint policy; `jobs checkpoints ID` lists seq, step, size, files, attempt, age, id and meta; `gpurun workers`
+shows `JOBS 2 (1 paused)`. Run-log events: `pause_requested`, `paused`, `resumed`, `pause_failed`, `checkpoint_requested`,
+`checkpoint_begin`, `checkpoint_commit` (bytes, seconds), `resume_from`; server events: `job_state` with PAUSING/PAUSED
+and `checkpoint_committed`.
+
+### 12.9 Limits
+
+- Checkpointing needs a guest that implements it; the runtime cannot do it for a guest that does not. Pausing works for any
+  guest that makes host calls.
+- `checkpoint_commit` blocks the guest while it copies and hashes `/ckpt` (a 1 GiB checkpoint is a few seconds); size, not
+  count, is what costs. Frequent large checkpoints are the guest's choice; `min_interval_seconds` guards the automatic ones.
+- `/ckpt` is limited at commit time (`max_checkpoint_bytes`) and hard-stopped at twice that while the guest writes
+  (`output_limit`-style failure), because a guest may hold the previous and the next version at once.
+- Checkpoints are only as consistent as the guest makes them: buffers must be flushed and files closed first.
+- A worker lost *between* local commit and upload loses that checkpoint (the previous one is used).
+- A pause is not persisted across attempts; a hard crash of the server loses nothing but an in-flight request.
+- Exactly-once side effects are not provided: work done after the last checkpoint is redone.

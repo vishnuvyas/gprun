@@ -89,6 +89,12 @@ func main() {
 		for {
 			x++
 		}
+	case "spin": // announces itself, then never calls the host again
+		fmt.Println("spinning")
+		x := 0
+		for {
+			x++
+		}
 	case "bigout": // n bytes into /out/big, then beat for a long time
 		os.WriteFile("/out/big", make([]byte, n), 0o644)
 		fmt.Println("wrote big")

@@ -51,13 +51,19 @@ wasm32. All handles are `i32`, `0` = invalid/none. Pointers are `i32` offsets in
 | `sync` | `() → errno i32` | Submit pending work and block until the GPU is idle. |
 | `log` | `(level i32, msg_ptr i32, msg_len i32, fields_ptr i32, fields_len i32) → errno i32` | Structured log. `level`: 0 debug, 1 info, 2 warn, 3 error (out of range clamps). `fields` = optional JSON **object** text formatted by the guest (`fields_len` 0 = none); non-object/invalid text is kept as a JSON string and flagged `fields_invalid`. Message is cut to 8 KiB (`truncated`), fields over 64 KiB are dropped (`truncated`). Bad pointers → errno 2 (fatal under fail-fast). |
 | `heartbeat` | `(step i64, total i64) → errno i32` | Progress report (`total` 0 = unknown). Cheap; call freely. |
+| `control_poll` | `() → flags i32` | Host-to-guest signals, a bitmask: `1` PAUSE_REQUESTED, `2` CHECKPOINT_REQUESTED, `4` STOP_REQUESTED. Never blocks (even while paused). See "Control, pause and checkpoints". |
+| `checkpoint_commit` | `(step i64, meta_ptr i32, meta_len i32) → errno i32` | Snapshot `/ckpt` into an immutable checkpoint. `meta` is optional JSON (at most 64 KiB; `meta_len` 0 = none). Failures return an errno and a `last_error` text but never stop the guest. |
 | `last_error` | `(ptr i32, cap i32) → n i32` | Copies the last error message (UTF-8, truncated to `cap`) into guest memory; returns bytes written. |
 
 Ordering rule: operations take effect in call order. Any call other than `dispatch` first submits all
 pending recorded dispatches (so writes/reads/destroys never reorder against earlier dispatches).
 
 Errno values: `0` OK, `1` invalid handle, `2` out of range / bad pointer, `3` validation or compile error,
-`4` device/driver error, `5` other.
+`4` device/driver error, `5` other, and for `checkpoint_commit` only: `6` checkpointing is not enabled for this
+run, `7` `/ckpt` is larger than the checkpoint size limit, `8` storing the checkpoint failed. Errnos 6-8 are never
+fatal, not even under fail-fast. `control_poll` and `checkpoint_commit` were added without changing the ABI version
+(new imports on the same module are additive; an old guest never imports them, and an old host that lacks them fails a
+guest that does at instantiation).
 
 ## Timeout and long runs
 
@@ -68,6 +74,8 @@ safe point and `gpurun` exits 124; a guest blocked inside a host call is not int
 returns, which is why the watchdog has a forced-exit stage. A guest that keeps submitting real GPU work (or
 heartbeating) is never stopped by the watchdog, by design; only the optional cap bounds it.
 
+Time spent **paused** does not count against `limits.timeout_seconds` (see "Control, pause and checkpoints").
+
 Hours-long-run details:
 - Liveness timestamps use Go's monotonic clock, so wall-clock jumps (NTP steps, sleep/wake) cannot look like a stall.
 - On macOS `gpurun run` holds `caffeinate -i -m -s -w <pid>` for the life of the run so an idle Mac does not
@@ -75,6 +83,61 @@ Hours-long-run details:
   sleep such as closing a laptop lid outside clamshell mode. `run_start.sleep_prevented` records whether it was held.
 - The event log grows slowly: one host heartbeat per minute, one guest-heartbeat event per 10 s at most, plus
   whatever the guest logs/prints (capped; see Run log).
+
+## Control, pause and checkpoints
+
+(The distributed side is DIST.md section 12; this is the guest contract.)
+
+**Why cooperative.** A wasm instance cannot be snapshotted generically: a guest's execution state is its wasm call stack
+and registers, which wazero 1.12 neither exposes nor restores (`experimental.Snapshotter` is an in-memory setjmp for a
+host function inside one call stack, not a serializable state; memory and mutable globals can be read, but not the
+stack), and a GPU guest's buffers live in the host. So the *guest* decides what its state is, writes it to `/ckpt`,
+commits it, and on a restart reads it back.
+
+- **`/ckpt`** is a read-write guest directory like `/out` (not collected as a result). On a fresh start it is empty; on
+  a resume it holds, as plain copies, the files of the checkpoint being resumed. Its size limit is
+  `limits.max_checkpoint_bytes` (manifest; default 1 GiB; a job spec can override it); `checkpoint_commit` fails with
+  errno 7 above it.
+- **`checkpoint_commit(step, meta)`** copies every regular file under `/ckpt` (a copy, never a hardlink: the guest may
+  keep modifying its files), hashes them into content-addressed blobs, and then records a manifest (`checkpoint_id`,
+  `job_id`, `attempt`, `seq`, `step`, `meta`, `created_at`, `files[{path,digest,size}]`, `total_size`). It returns when
+  that is durable on the host. It is all-or-nothing: the manifest is written last by an atomic rename, so a failure or crash
+  leaves the previous checkpoint intact. `seq` is assigned by the host (1, 2, ...; it keeps growing after a resume);
+  `step` is the guest's own progress counter. Close or flush files before committing: the host copies what is on disk.
+  Symlinks and special files in `/ckpt` are an error.
+- **`control_poll()`** returns the flags. `PAUSE_REQUESTED` is set from the request until the pause is lifted.
+  `CHECKPOINT_REQUESTED` is set by a user request or by `submit --checkpoint-every` and stays set until the next
+  successful `checkpoint_commit`: take a checkpoint at the next safe point. `STOP_REQUESTED` is never cleared: finish
+  the step, checkpoint and exit with **75** (EX_TEMPFAIL, "stopped for migration/eviction"; the run log's `reason` is
+  `stopped`).
+- **`/job/spec.json`** gains `checkpoint` (`max_bytes`, `min_interval_seconds`, `every_seconds`; present when the package
+  supports checkpoints) and, when the attempt starts from a checkpoint, `resume: {checkpoint_id, seq, step, meta}`.
+- The manifest declares support: `"checkpoint": {"supported": true, "min_interval_seconds": 0}`. A checkpoint-capable
+  package that runs on a job *without* a GPU slot still gets the `gpu` module, backed by a device-less stub (GPU imports
+  fail with errno 4), so a CPU-only guest can use `heartbeat`, `log`, `control_poll` and `checkpoint_commit`.
+
+**Pause.** A running wasm instance cannot be frozen, so a pause blocks the guest at its **next host call**: every `gpu`
+import except `control_poll` and `last_error`, plus `clock_time_get`, `poll_oneoff`/sleep and writes to
+stdout/stderr (so a Go guest, whose runtime reads the clock constantly, pauses promptly). While paused: the guest's
+monotonic clock stands still (a pause is not a jump in `time.Since`), `limits.timeout_seconds` and the liveness watchdog
+do **not** advance, GPU work already submitted drains, and slots stay held. Cancellation and worker shutdown release a
+blocked guest at once, and a guest blocked in a pause is never "stalled". Honest limits: a guest that makes no host call
+(a pure CPU loop) cannot be paused. The request stays *pending* (state `PAUSING`; the clocks keep running, so the watchdog
+can still act) until a host call happens, or until `--pause-timeout`, after which the pause fails with a message
+and the guest runs on. A paused guest is frozen at an arbitrary host call, so it cannot be asked for a checkpoint.
+
+**Run log events.** `pause_requested`, `paused`, `resumed` (`paused_ms`), `pause_canceled` (lifted before the guest
+blocked), `pause_failed`, `checkpoint_requested`, `checkpoint_begin`, `checkpoint_commit` (`checkpoint_seq`, `step`,
+`bytes`, `files`, `seconds`, `checkpoint_id`), `checkpoint_failed`, `resume_from` (`checkpoint_seq`, `step`, ...),
+`stop_requested`. `host_heartbeat` gains `paused_ms` and `pause_state`; `run_start` records `checkpoint_supported`.
+(`checkpoint_seq`, not `seq`: `seq` is the event's own number.)
+
+**Local runs.** `gpurun run --ckpt-dir DIR [--resume] [--ckpt-every DUR] [--ckpt-keep N] [--control-file F]`: checkpoints go
+to `DIR/blobs` + `DIR/manifests` (the same artifact a worker uploads); `--resume` starts from the newest one in DIR
+(without it a run starts from scratch but numbers its checkpoints after the existing ones); `SIGUSR1` requests a
+checkpoint, `SIGUSR2` toggles pause, and each line written to `--control-file` (`pause`, `resume`, `checkpoint`, `stop`) is
+a command. Guest library: `guest/gpu` (`gpu.Control`, `gpu.ShouldCheckpoint`, `gpu.ShouldStop`, `gpu.Checkpoint`,
+`gpu.Resume`, `gpu.SaveBuffer`/`gpu.LoadBuffer`, `gpu.ExitStopped`); demo: `guest/examples/ckptdemo`.
 
 ## Guest liveness watchdog
 
@@ -132,7 +195,7 @@ directories and `*.jsonl.gz` files in them are ever deleted; the current week is
 | `guest_stalled` | no heartbeat and no GPU progress within the limit | since_last_liveness_ms, limit_ms, in_call, in_call_ms, gpu_progress_age_ms, stats |
 | `run_end` | always, last | exit_code, reason, elapsed_ms, error?, gpu_error?, stats, dropped_events? |
 
-`reason`: `ok`, `guest_exit` (non-zero exit), `guest_trap`, `timeout`, `heartbeat_timeout`, `interrupted`, `gpu_error`, `host_error`. `forced_exit: true` marks a run ended by the watchdog's process exit (below).
+`reason`: `ok`, `guest_exit` (non-zero exit), `stopped` (exit 75 after STOP_REQUESTED), `guest_trap`, `timeout`, `heartbeat_timeout`, `interrupted`, `gpu_error`, `host_error`. `forced_exit: true` marks a run ended by the watchdog's process exit (below).
 `stats` = per-import `ops{calls,total_ms}`, `bytes_written/read`, `errors`, `in_call`/`in_call_ms` (the import the
 guest is blocked in right now), `guest_heartbeats`, `last_step`, `last_total`, `last_beat_age_ms`.
 
@@ -191,10 +254,12 @@ shaders/*.wgsl       (any extra files are allowed; everything under the tar is e
   "version": "0.1.0",
   "entry": "main.wasm",
   "args": ["-n", "1024"],
-  "limits": { "max_memory_pages": 16384, "timeout_seconds": 0, "heartbeat_timeout_seconds": 300 }
+  "limits": { "max_memory_pages": 16384, "timeout_seconds": 0, "heartbeat_timeout_seconds": 300, "max_checkpoint_bytes": 1073741824 },
+  "checkpoint": { "supported": false, "min_interval_seconds": 0 }
 }
 ```
-`limits` is optional (defaults: 16384 pages = 1 GiB, no overall time limit, 300 s heartbeat timeout). The tar's contents are mounted read-only
+`limits` is optional (defaults: 16384 pages = 1 GiB, no overall time limit, 300 s heartbeat timeout, 1 GiB of `/ckpt`).
+`checkpoint` is optional (default: unsupported; see "Control, pause and checkpoints"). The tar's contents are mounted read-only
 in the guest at `/pkg` via WASI preview1 (so the guest reads shaders with `os.ReadFile("/pkg/shaders/x.wgsl")`).
 The guest gets stdout/stderr passed through, args = `[manifest.name] + manifest.args + CLI extra args`,
 no network, no host filesystem. Run model: instantiate and run `_start` to completion.

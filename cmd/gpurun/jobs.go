@@ -22,9 +22,9 @@ const jobsUsage = `usage: gpurun jobs [--server HOST:PORT ...] <command>
   watch  ID [--from SEQ] [--no-follow]                            replay and follow a job's events;
                                                                   exits with the job's exit code once it ended
   cancel ID                                                       cancel a job
-  pause  ID [--timeout DUR]                                       block the guest at its next host call (PAUSING, then
+  pause  ID [--pause-timeout DUR]                                 block the guest at its next host call (PAUSING, then
                                                                   PAUSED); slots stay held, the timeout and watchdog clocks stop.
-                                                                  --timeout: give up (the job runs on) if the guest
+                                                                  --pause-timeout (alias --timeout): give up (the job runs on) if the guest
                                                                   makes no host call within DUR (a CPU-bound guest cannot be paused)
   resume ID                                                       undo pause
   checkpoint ID [--wait DUR]                                      ask the guest for a checkpoint at its next safe point;
@@ -133,7 +133,9 @@ func cmdJobs(args []string, stdout, stderr io.Writer) int {
 		}
 		needID = true
 	case "pause":
-		timeout := fl.Duration("timeout", 0, "")
+		var timeout time.Duration
+		fl.DurationVar(&timeout, "timeout", 0, "")
+		fl.DurationVar(&timeout, "pause-timeout", 0, "") // alias
 		run = func(c *clientCtx, id string) int {
 			st, err := c.cli.Pause(c.ctx, id, uint32(timeout.Round(time.Second)/time.Second))
 			if err != nil {

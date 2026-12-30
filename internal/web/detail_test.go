@@ -456,12 +456,28 @@ func TestSlowStreamClientDropsAndResyncs(t *testing.T) {
 	_ = start
 
 	// Flood the hub with changes while the client is stuck: the server must stay responsive.
+	// The client queue holds streamClientQueue (128) events. Keeping the flood to ~70 queued jobs
+	// and two flushes overflows the queue (each flush emits a job event per queued job, plus worker
+	// and summary) without leaving a queued-job backlog bigger than the queue: submitting any new
+	// job later re-marks every queued job, which would otherwise drop the client again and swallow
+	// the after-resync event.
+	probe := e.srv.Subscribe()
+	defer probe.Cancel()
 	w := e.worker("wa", "alpha", caps(8, 0))
 	deadline := time.Now().Add(10 * time.Second)
+	clientDropped := func() bool {
+		e.web.hub.mu.Lock()
+		defer e.web.hub.mu.Unlock()
+		for c := range e.web.hub.clients {
+			if c.dropped.Load() {
+				return true
+			}
+		}
+		return false
+	}
 	n := 0
-	for e.web.hub.dropped.Load() == 0 && time.Now().Before(deadline) && n < 1500 {
+	submitOne := func() string {
 		id := e.submit(nil)
-		_ = id
 		n++
 		if n%4 == 0 {
 			// the server keeps answering normally under the flood
@@ -477,28 +493,88 @@ func TestSlowStreamClientDropsAndResyncs(t *testing.T) {
 			_ = m
 		default:
 		}
-		// flag check: the client queue fills only when offers are dropped by sseClient.offer
-		e.web.hub.mu.Lock()
-		for c := range e.web.hub.clients {
-			if c.dropped.Load() {
-				e.web.hub.dropped.Add(0)
-				goto dropped
+		return id
+	}
+	const firstWave = 70
+	first := make([]string, 0, firstWave)
+	for len(first) < firstWave && !clientDropped() && time.Now().Before(deadline) {
+		first = append(first, submitOne())
+	}
+	// Let the hub flush the first wave before adding one more job: the two modest batches
+	// overflow the queue without building a huge backlog.
+	if !clientDropped() && time.Now().Before(deadline) && len(first) > 0 {
+		last := first[len(first)-1]
+		flushTimer := time.NewTimer(time.Until(deadline))
+		flushed := false
+	waitFlush:
+		for !flushed && !clientDropped() {
+			select {
+			case ch := <-probe.C:
+				for _, id := range ch.Jobs {
+					if id == last {
+						flushed = true
+						break
+					}
+				}
+			case <-flushTimer.C:
+				break waitFlush
 			}
 		}
-		e.web.hub.mu.Unlock()
-		continue
-	dropped:
-		e.web.hub.mu.Unlock()
-		break
+		flushTimer.Stop()
+		if flushed && !clientDropped() && time.Now().Before(deadline) {
+			submitOne()
+			for !clientDropped() && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
 	}
-	// release the client: it is told to resync exactly once, and then gets live events again
+	if !clientDropped() {
+		t.Fatal("flood did not drop the slow client")
+	}
+	// release the client: it is told to resync, and then gets live events again
 	close(bw.release)
 	eventually(t, 10*time.Second, "resync event", func() bool { return strings.Contains(bw.text(), "event: resync") })
 	if e.web.hub.dropped.Load() == 0 {
 		t.Error("the drop was not counted")
 	}
-	if got := strings.Count(bw.text(), "event: resync"); got != 1 {
-		t.Errorf("%d resync events, want exactly 1", got)
+	// The flood above can still have changes in flight in the hub: dispatches already running, and
+	// marks waiting for the next 200ms hub flush. While the client is slow or dropped those are
+	// skipped (or drained), so the client can legitimately fall behind and resync a second time
+	// before the backlog is gone. Let the stream settle (no client dropped or queued, every drop
+	// answered by a resync, and >2 hub flush intervals of quiet output) before testing live events,
+	// so the after-resync change cannot be swallowed by a residual drop.
+	quiet := 500 * time.Millisecond
+	settleDeadline := time.Now().Add(10 * time.Second)
+	lastLen, lastDropped := -1, uint64(0)
+	stableSince := time.Now()
+	for {
+		e.web.hub.mu.Lock()
+		busy := false
+		for c := range e.web.hub.clients {
+			if c.dropped.Load() || len(c.ch) > 0 {
+				busy = true
+			}
+		}
+		e.web.hub.mu.Unlock()
+		text := bw.text()
+		dropped := e.web.hub.dropped.Load()
+		resyncs := uint64(strings.Count(text, "event: resync"))
+		if busy || len(text) != lastLen || dropped != lastDropped || dropped != resyncs {
+			stableSince = time.Now()
+			lastLen, lastDropped = len(text), dropped
+		} else if time.Since(stableSince) >= quiet {
+			if resyncs == 0 {
+				t.Error("no resync event")
+			}
+			if resyncs != dropped {
+				t.Errorf("%d resync events for %d drops", resyncs, dropped)
+			}
+			break
+		}
+		if time.Now().After(settleDeadline) {
+			t.Fatalf("stream did not settle: dropped=%d resyncs=%d busy=%v", dropped, resyncs, busy)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	bw.mu.Lock()
 	bw.block = false

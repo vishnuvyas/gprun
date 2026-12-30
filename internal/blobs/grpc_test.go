@@ -396,7 +396,14 @@ type countingClient struct {
 	gets     atomic.Int32
 	inflight atomic.Int32
 	maxSeen  atomic.Int32
-	hold     time.Duration
+
+	// rendezvous > 0: the first N Get calls all wait until N of them are in flight at once (so the
+	// test observes the parallelism deterministically instead of hoping sleeps overlap).
+	rendezvous int32
+	arrived    atomic.Int32
+	met        chan struct{}
+	// onlyPass != "": Get calls for any other digest block until their context is cancelled.
+	onlyPass string
 }
 
 func (c *countingClient) Put(ctx context.Context, opts ...grpc.CallOption) (pb.Blobs_PutClient, error) {
@@ -413,8 +420,21 @@ func (c *countingClient) Get(ctx context.Context, in *pb.GetRequest, opts ...grp
 			break
 		}
 	}
-	time.Sleep(c.hold)
-	c.inflight.Add(-1)
+	defer c.inflight.Add(-1)
+	if c.rendezvous > 0 && c.arrived.Add(1) <= c.rendezvous {
+		if c.arrived.Load() == c.rendezvous {
+			close(c.met)
+		}
+		select {
+		case <-c.met:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if c.onlyPass != "" && in.Digest != c.onlyPass {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return c.BlobsClient.Get(ctx, in, opts...)
 }
 
@@ -447,7 +467,7 @@ func TestUploadSkipWhenHas(t *testing.T) {
 
 func TestDownloadAllParallelism(t *testing.T) {
 	srvStore, _ := openStore(t)
-	cli := &countingClient{BlobsClient: startServer(t, srvStore), hold: 30 * time.Millisecond}
+	cli := &countingClient{BlobsClient: startServer(t, srvStore), rendezvous: 3, met: make(chan struct{})}
 	var ds []string
 	for i := 0; i < 12; i++ {
 		ds = append(ds, mustPut(t, srvStore, randBytes(int64(100+i), 1000+i)))
@@ -466,26 +486,27 @@ func TestDownloadAllParallelism(t *testing.T) {
 	if cli.gets.Load() != 11 {
 		t.Fatalf("gets %d", cli.gets.Load())
 	}
-	if m := cli.maxSeen.Load(); m < 2 || m > 3 {
+	if m := cli.maxSeen.Load(); m != 3 {
 		t.Fatalf("max concurrency %d", m)
 	}
 }
 
 func TestDownloadAllErrorPropagation(t *testing.T) {
 	srvStore, _ := openStore(t)
-	cli := &countingClient{BlobsClient: startServer(t, srvStore), hold: 20 * time.Millisecond}
+	missing := DigestBytes([]byte("missing blob"))
+	// every Get except the one for the missing blob hangs until the first failure cancels it
+	cli := &countingClient{BlobsClient: startServer(t, srvStore), onlyPass: missing}
 	var ds []string
 	for i := 0; i < 20; i++ {
 		ds = append(ds, mustPut(t, srvStore, randBytes(int64(500+i), 100)))
 	}
-	missing := DigestBytes([]byte("missing blob"))
 	list := append([]string{ds[0], missing}, ds[1:]...)
 	dl, _ := openStore(t)
 	err := DownloadAll(context.Background(), cli, dl, list, 2)
 	if err == nil || !errors.Is(err, ErrNotFound) || !contains(err.Error(), missing) {
 		t.Fatalf("err %v", err)
 	}
-	if cli.gets.Load() >= 20 {
+	if cli.gets.Load() > 2 { // ds[0] and the missing blob were running; nothing else may start
 		t.Fatalf("remaining downloads not canceled: %d gets", cli.gets.Load())
 	}
 	if err := DownloadAll(context.Background(), cli, dl, []string{"nope"}, 2); !errors.Is(err, ErrBadDigest) {

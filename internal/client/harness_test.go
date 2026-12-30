@@ -125,6 +125,9 @@ func main() {
 				os.Exit(5)
 			}
 			for j := 0; j < got; j++ {
+				if j&0xffff == 0 {
+					heartbeat(0, 0) // verifying 16 MiB is CPU-bound for longer than a 1 s limit under load
+				}
 				if buf[j] != byte(uint64(off+j)*131+(uint64(off+j)>>8)*7+(uint64(off+j)>>20)*13) {
 					bad++
 				}

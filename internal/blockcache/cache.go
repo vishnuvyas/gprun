@@ -131,6 +131,10 @@ type Cache struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	closed  bool
+
+	// removeAll deletes a partial's directory (os.RemoveAll; tests substitute it to force the
+	// interleavings of removal with a concurrent flush).
+	removeAll func(dir string) error
 }
 
 // New opens (creating if needed) a cache in cfg.Dir and loads the partials a previous process left.
@@ -141,7 +145,7 @@ func New(cfg Config) (*Cache, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	c := &Cache{cfg: cfg, entries: map[string]*entry{}, sem: make(chan struct{}, cfg.Parallel)}
+	c := &Cache{cfg: cfg, entries: map[string]*entry{}, sem: make(chan struct{}, cfg.Parallel), removeAll: os.RemoveAll}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.scan()
 	c.wg.Add(1)
@@ -287,7 +291,7 @@ func (c *Cache) GC(maxBytes int64, protect map[string]bool) int {
 			break
 		}
 		total -= cd.e.presentBytes.Load()
-		os.RemoveAll(cd.e.dir)
+		cd.e.removeDir()
 		delete(c.entries, cd.e.digest)
 		n++
 	}
@@ -375,6 +379,7 @@ type entry struct {
 	inflight map[int64]*flight
 	ra       map[int64]bool // blocks a read-ahead fetched that no demand read has used yet
 	state    int
+	dead     bool // the directory is being (or has been) removed or adopted: flush must not write into it
 	failErr  error
 	pw       *promo
 	fill     bool
@@ -476,7 +481,7 @@ func (e *entry) flush() {
 	e.flushMu.Lock()
 	defer e.flushMu.Unlock()
 	e.mu.Lock()
-	if !e.dirty || e.state != stOK {
+	if !e.dirty || e.state != stOK || e.dead {
 		e.mu.Unlock()
 		return
 	}
@@ -877,23 +882,54 @@ func (e *entry) doPromote(ctx context.Context, data dataFile) error {
 		e.drop()
 		return fmt.Errorf("%w: the assembled file hashes to %s; the partial was evicted", blobs.ErrDigestMismatch, got)
 	}
+	// From here the directory is taken apart: a flush (the periodic flusher, a handle release) that
+	// wrote meta.tmp/meta into it concurrently would leave files behind, or recreate the partial.
+	// flushMu excludes flushes; dead keeps later ones away.
+	e.flushMu.Lock()
+	e.setDead(true)
 	os.Remove(filepath.Join(e.dir, "meta"))
 	os.Remove(filepath.Join(e.dir, "manifest"))
 	if err := e.c.cfg.Store.Adopt(e.digest, filepath.Join(e.dir, "data")); err != nil {
+		e.mu.Lock()
+		e.dead, e.dirty = false, true // still a partial: persist its bitmap again
+		e.mu.Unlock()
+		e.flushMu.Unlock()
 		return err
 	}
-	e.drop()
+	e.c.removeAll(e.dir)
+	e.flushMu.Unlock()
+	e.unlink()
 	return nil
 }
 
-// drop removes the entry from the cache and deletes its directory.
-func (e *entry) drop() {
+func (e *entry) setDead(v bool) {
+	e.mu.Lock()
+	e.dead = v
+	e.mu.Unlock()
+}
+
+// unlink removes the entry from the cache's map.
+func (e *entry) unlink() {
 	e.c.mu.Lock()
 	if e.c.entries[e.digest] == e {
 		delete(e.c.entries, e.digest)
 	}
 	e.c.mu.Unlock()
-	os.RemoveAll(e.dir)
+}
+
+// removeDir deletes the directory (not the map entry) with flushes excluded. GC calls it with
+// c.mu held, so it must never be called by code that holds flushMu.
+func (e *entry) removeDir() {
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
+	e.setDead(true)
+	e.c.removeAll(e.dir)
+}
+
+// drop removes the entry from the cache and deletes its directory.
+func (e *entry) drop() {
+	e.removeDir()
+	e.unlink()
 }
 
 // ---------- background fill ----------

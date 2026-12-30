@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -17,11 +19,14 @@ import (
 )
 
 const jobsUsage = `usage: gpurun jobs [--server HOST:PORT ...] <command>
-  list   [--status S,...] [--name PREFIX] [--limit N] [--json]   list jobs, newest first
+  list   [--status S,...] [--name PREFIX] [--limit N] [--json]   list jobs, newest first (PRIO; QUEUED #n = queue position)
   get    ID [--json]                                              show one job
   watch  ID [--from SEQ] [--no-follow]                            replay and follow a job's events;
                                                                   exits with the job's exit code once it ended
   cancel ID                                                       cancel a job
+  priority ID <N | +N | -N | top | bottom>                        change a job's queue priority (higher runs first):
+                                                                  N sets it, +N/-N add to it, top = one above the highest
+                                                                  queued priority, bottom = one below the lowest
   fetch  ID [--out DIR]                                           download a finished job's outputs
 Connection flags (--server, --token-file, --tls-ca, --tls-server-name, --insecure) go before or after
 the command; defaults come from $GPURUN_SERVER and $GPURUN_TOKEN.
@@ -91,7 +96,9 @@ func cmdJobs(args []string, stdout, stderr io.Writer) int {
 				return printJSON(stdout, stderr, info)
 			}
 			printJobDetail(stdout, info)
-			printInputSources(stdout, jobInputSources(c, info))
+			srcs, prios := jobEventDetails(c, info)
+			printPriorityHistory(stdout, prios)
+			printInputSources(stdout, srcs)
 			return 0
 		}
 		needID = true
@@ -124,6 +131,41 @@ func cmdJobs(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 		needID = true
+	case "priority":
+		// "-5" and "+5" are values here, not flags: set them aside before flag parsing
+		var vals, flagArgs []string
+		for _, a := range rest {
+			if priorityValue.MatchString(a) {
+				vals = append(vals, a)
+			} else {
+				flagArgs = append(flagArgs, a)
+			}
+		}
+		pos, ok, code := parseInterspersed(fl, flagArgs)
+		if !ok {
+			return code
+		}
+		var id, arg string
+		switch {
+		case len(pos) == 1 && len(vals) == 1:
+			id, arg = pos[0], vals[0]
+		case len(pos) == 2 && len(vals) == 0:
+			id, arg = pos[0], pos[1]
+		default:
+			return usageErr(stderr, "jobs priority: want a job ID and a priority (N, +N, -N, top or bottom)")
+		}
+		mode, v, err := parsePriorityArg(arg)
+		if err != nil {
+			return usageErr(stderr, "jobs priority: "+err.Error())
+		}
+		return withClient(&cf, stdout, stderr, func(c *clientCtx) int {
+			r, err := c.cli.SetPriority(c.ctx, id, mode, v)
+			if err != nil {
+				return fail(stderr, rpcErr(err, &cf))
+			}
+			fmt.Fprintln(stdout, priorityResult(id, r))
+			return 0
+		})
 	case "fetch":
 		out := fl.String("out", "", "")
 		run = func(c *clientCtx, id string) int {
@@ -169,6 +211,45 @@ func cmdJobs(args []string, stdout, stderr io.Writer) int {
 	return 2
 }
 
+var priorityValue = regexp.MustCompile(`^[+-]?\d+$`)
+
+// parsePriorityArg understands N (set), +N / -N (add) and top / bottom.
+func parsePriorityArg(a string) (pb.PriorityMode, int32, error) {
+	switch strings.ToLower(a) {
+	case "top":
+		return pb.PriorityMode_PRIORITY_TOP, 0, nil
+	case "bottom":
+		return pb.PriorityMode_PRIORITY_BOTTOM, 0, nil
+	}
+	if !priorityValue.MatchString(a) {
+		return 0, 0, fmt.Errorf("%q is not a priority: want N, +N, -N, top or bottom", a)
+	}
+	n, err := strconv.ParseInt(strings.TrimPrefix(a, "+"), 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%q does not fit in 32 bits", a)
+	}
+	if a[0] == '+' || a[0] == '-' {
+		return pb.PriorityMode_PRIORITY_ADD, int32(n), nil
+	}
+	return pb.PriorityMode_PRIORITY_SET, int32(n), nil
+}
+
+func priorityResult(id string, r *pb.SetPriorityResponse) string {
+	var b strings.Builder
+	if r.GetOldPriority() == r.GetNewPriority() {
+		fmt.Fprintf(&b, "job %s: priority stays %d", id, r.GetNewPriority())
+	} else {
+		fmt.Fprintf(&b, "job %s: priority %d -> %d", id, r.GetOldPriority(), r.GetNewPriority())
+	}
+	switch {
+	case r.GetStatus() == pb.JobStatus_QUEUED:
+		fmt.Fprintf(&b, " (queue position %d)", r.GetQueuePosition())
+	default:
+		fmt.Fprintf(&b, " (%s: applies if it is re-queued)", r.GetStatus())
+	}
+	return b.String()
+}
+
 func usageErr(stderr io.Writer, msg string) int {
 	fmt.Fprintf(stderr, "gpurun: %s\n", msg)
 	return 2
@@ -206,7 +287,7 @@ func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
 		return
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATUS\tWORKER\tSUBMITTED\tRUNTIME\tEXIT")
+	fmt.Fprintln(tw, "ID\tNAME\tPRIO\tSTATUS\tWORKER\tSUBMITTED\tRUNTIME\tEXIT")
 	for _, j := range jobs {
 		st := j.GetStatus().String()
 		if j.GetStatus() == pb.JobStatus_QUEUED && j.GetQueuePosition() > 0 {
@@ -233,7 +314,7 @@ func printJobTable(w io.Writer, jobs []*pb.JobInfo, now time.Time) {
 		if worker == "" {
 			worker = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", j.GetJobId(), dash(j.GetSpec().GetName()), st, worker, sub, runtime, exit)
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", j.GetJobId(), dash(j.GetSpec().GetName()), j.GetPriority(), st, worker, sub, runtime, exit)
 	}
 	tw.Flush()
 }
@@ -265,6 +346,11 @@ func printJobDetail(w io.Writer, j *pb.JobInfo) {
 	if e := j.GetError(); e != "" {
 		row("error", e)
 	}
+	prio := fmt.Sprint(j.GetPriority())
+	if sp := j.GetSpec(); sp != nil && sp.GetPriority() != j.GetPriority() {
+		prio += fmt.Sprintf(" (submitted with %d)", sp.GetPriority())
+	}
+	row("priority", prio)
 	row("worker", dash(j.GetWorkerName()))
 	if sl := j.GetSlots(); sl != nil && (len(sl.GetCpuSlots()) > 0 || sl.GpuIndex != nil) {
 		row("slots", slotsString(sl))
@@ -355,25 +441,42 @@ type lazyStats struct {
 	Final           bool    `json:"final"`
 }
 
-// jobInputSources replays the job's events for the input_source records (best effort: a job that
-// has not started staging has none).
-func jobInputSources(c *clientCtx, info *pb.JobInfo) []inputSource {
-	if info.GetStatus() == pb.JobStatus_QUEUED || len(info.GetSpec().GetInputs()) == 0 {
-		return nil
-	}
+// priorityChange is one priority_changed event.
+type priorityChange struct {
+	Time     time.Time
+	Old, New int32
+	Status   string
+}
+
+// jobEventDetails replays the job's events once for what `jobs get` summarizes: the input_source
+// records (where a worker got each input from; best effort, a job that has not started staging
+// has none) and the priority history.
+func jobEventDetails(c *clientCtx, info *pb.JobInfo) ([]inputSource, []priorityChange) {
+	wantInputs := info.GetStatus() != pb.JobStatus_QUEUED && len(info.GetSpec().GetInputs()) > 0
 	var out []inputSource
+	var prios []priorityChange
 	last := map[string]int{} // a retried attempt reports again: keep the latest per path
 	_ = c.cli.Watch(c.ctx, info.GetJobId(), 0, false, func(ev *pb.JobEvent) error {
 		var m struct {
 			Type string `json:"type"`
 			inputSourceJSON
 			lazyStats
+			Old    int32  `json:"old"`
+			New    int32  `json:"new"`
+			Status string `json:"status"`
+			Time   string `json:"time"`
 		}
 		if json.Unmarshal(ev.GetJson(), &m) != nil {
 			return nil
 		}
 		switch m.Type {
+		case "priority_changed":
+			t, _ := time.Parse(time.RFC3339Nano, m.Time)
+			prios = append(prios, priorityChange{Time: t, Old: m.Old, New: m.New, Status: m.Status})
 		case "input_source":
+			if !wantInputs {
+				return nil
+			}
 			is := m.inputSourceJSON.toSource()
 			if i, ok := last[is.Path]; ok {
 				out[i] = is
@@ -389,7 +492,21 @@ func jobInputSources(c *clientCtx, info *pb.JobInfo) []inputSource {
 		}
 		return nil
 	})
-	return out
+	return out, prios
+}
+
+func printPriorityHistory(w io.Writer, ch []priorityChange) {
+	if len(ch) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "priority history:")
+	for _, c := range ch {
+		when := "-"
+		if !c.Time.IsZero() {
+			when = c.Time.Local().Format(time.RFC3339)
+		}
+		fmt.Fprintf(w, "  %s  %d -> %d  (while %s)\n", when, c.Old, c.New, strings.ToLower(c.Status))
+	}
 }
 
 type inputSourceJSON struct {

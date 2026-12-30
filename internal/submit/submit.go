@@ -132,6 +132,12 @@ func (c *Client) Cancel(ctx context.Context, jobID string) (pb.JobStatus, error)
 	return r.GetStatus(), nil
 }
 
+// SetPriority changes a job's priority (see pb.PriorityMode). It is not retried: an add is not
+// idempotent.
+func (c *Client) SetPriority(ctx context.Context, jobID string, mode pb.PriorityMode, value int32) (*pb.SetPriorityResponse, error) {
+	return c.jobs.SetPriority(ctx, &pb.SetPriorityRequest{JobId: jobID, Mode: mode, Value: value})
+}
+
 // Workers lists registered workers.
 func (c *Client) Workers(ctx context.Context) ([]*pb.WorkerInfo, error) {
 	var out *pb.WorkersResponse

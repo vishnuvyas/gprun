@@ -79,6 +79,7 @@ type Config struct {
 	// uploaded before reporting its result (default 10m).
 	StopUploadWait   time.Duration
 	ProgressInterval time.Duration // how often a running job's live ETA is reported to the server (default 15s)
+	HealthInterval   time.Duration // how often the host's health is sampled for the server's dashboard (default 10s)
 }
 
 // The implemented API (see stub.go):

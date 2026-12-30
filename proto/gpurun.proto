@@ -688,6 +688,35 @@ message Status {
   double load1 = 3;
   uint32 free_cpu_slots = 4;  // as the worker's own slot table sees it (informational for the server)
   uint32 free_gpu_slots = 5;
+  // Host health sampled by the worker (WEB.md section 4, DIST.md section 17). Field numbers 200+
+  // are used by the web dashboard feature. Unset on an old worker.
+  Health health = 200;
+}
+
+// Health is what a worker measures about its own host every ~10 s. The worker only measures; the
+// SERVER derives the ok/warn/critical status from it (internal/node/health thresholds, DIST.md
+// section 17). Anything the platform cannot tell is left unset (optional) or 0 (sizes): "unknown".
+message Health {
+  optional double load1 = 1;
+  optional double load5 = 2;
+  optional double load15 = 3;
+  uint32 cpu_cores = 4;                // logical cores of the host (for load thresholds); 0 = unknown
+  uint64 mem_total_bytes = 5;          // 0 = unknown
+  uint64 mem_available_bytes = 6;      // memory that could be given to a new process without swapping
+  uint64 disk_total_bytes = 7;         // filesystem of the worker's work directory; 0 = unknown
+  uint64 disk_free_bytes = 8;          // free to unprivileged users
+  optional uint64 process_rss_bytes = 9;  // resident set of the worker process (macOS: see DIST.md 17)
+  optional double uptime_s = 10;       // uptime of the worker process
+  optional double host_uptime_s = 11;  // uptime of the machine
+  GpuDeviceState gpu_device = 12;
+  google.protobuf.Timestamp sampled = 13;  // when the worker took the sample
+  string gpu_detail = 14;              // when gpu_device is FAILED: what failed
+}
+
+enum GpuDeviceState {
+  GPU_DEVICE_UNKNOWN = 0;  // no GPU slots, or the backend cannot tell
+  GPU_DEVICE_OK = 1;       // every GPU slot's device is healthy
+  GPU_DEVICE_FAILED = 2;   // at least one device failed an integrity check or returned a device error
 }
 
 message JobAck {

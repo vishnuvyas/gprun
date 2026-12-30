@@ -26,8 +26,9 @@ type Fake struct {
 	submits    int
 	lastErr    string
 	closed     bool
-	progress   atomic.Int64 // monotonic nanos of last (simulated) completion
-	name       string       // Info().Name; "Fake GPU" if empty
+	failMsg    atomic.Pointer[string] // MarkFailed: the simulated sticky device failure
+	progress   atomic.Int64           // monotonic nanos of last (simulated) completion
+	name       string                 // Info().Name; "Fake GPU" if empty
 	index      int
 }
 
@@ -267,4 +268,16 @@ func (p *FakeProvider) Device(index int) *Fake {
 		}
 	}
 	return out
+}
+
+// MarkFailed simulates a device that failed for good (a lost-submission integrity failure): Failed
+// reports it from now on. It does not change what the other methods return.
+func (f *Fake) MarkFailed(msg string) { f.failMsg.Store(&msg) }
+
+// Failed implements FailureReporter.
+func (f *Fake) Failed() (bool, string) {
+	if m := f.failMsg.Load(); m != nil {
+		return true, *m
+	}
+	return false, ""
 }

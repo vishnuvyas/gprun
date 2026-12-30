@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -103,6 +104,8 @@ type worker struct {
 
 	staticCaps *pb.Capabilities
 	forceExit  func(code int)
+
+	health atomic.Pointer[pb.Health] // latest host sample (health.go), attached to every Status
 }
 
 var warmOnce sync.Once
@@ -275,6 +278,7 @@ func newWorker(cfg Config) (*worker, error) {
 		w.startDelivery(res, nil)
 	}
 	go w.gc()
+	w.startHealth()
 	log.Info("worker ready", "id", w.id, "name", w.name, "cpu_slots", w.cpuSlots, "gpu_slots", len(w.gpuDevs), "work_dir", w.workDir)
 	return w, nil
 }
@@ -713,7 +717,7 @@ func (w *worker) statusLoop(s *session, every time.Duration) {
 		fc, fg := w.slots.Free()
 		s.trySend(&pb.WorkerMessage{Msg: &pb.WorkerMessage_Status{Status: &pb.Status{
 			Available: node.Available(w.workDir), RunningJobs: uint32(n), Load1: node.Load1(),
-			FreeCpuSlots: uint32(fc), FreeGpuSlots: uint32(fg),
+			FreeCpuSlots: uint32(fc), FreeGpuSlots: uint32(fg), Health: w.health.Load(),
 		}}})
 		select {
 		case <-s.done:

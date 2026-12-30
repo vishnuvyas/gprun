@@ -70,3 +70,12 @@ type DeviceInfo struct {
 	MaxStorageBindingSize                     uint64
 	MaxInvocationsPerWorkgroup                uint32
 }
+
+// FailureReporter is optionally implemented by a Device that can say, from any goroutine, whether it
+// has failed for good (an integrity-check failure: every later call returns ErrDevice). The worker's
+// health telemetry (WEB.md section 4) reports it as `gpu_device_ok`. Devices that do not implement it
+// are assumed healthy.
+type FailureReporter interface {
+	// Failed returns true and a short reason once the device is unusable. Safe for concurrent use.
+	Failed() (bool, string)
+}

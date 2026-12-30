@@ -310,11 +310,7 @@ func TestWatchOutput(t *testing.T) {
 		t.Fatal("fired early")
 	}
 	put(t, l, "a/g", "0123456789")
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("did not return after exceeding")
-	}
+	<-done // a watcher that never fires hangs here (go test timeout)
 	if calls.Load() != 1 || got.Load() != 13 {
 		t.Errorf("calls=%d size=%d", calls.Load(), got.Load())
 	}
@@ -328,11 +324,7 @@ func TestWatchOutput(t *testing.T) {
 	}()
 	time.Sleep(30 * time.Millisecond)
 	cancel()
-	select {
-	case <-done2:
-	case <-time.After(5 * time.Second):
-		t.Fatal("did not return on cancel")
-	}
+	<-done2
 }
 
 const guestPath = "testdata/guest/main.go"

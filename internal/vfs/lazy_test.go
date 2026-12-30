@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/tetratelabs/wazero"
 
@@ -31,12 +30,20 @@ type patternFile struct {
 	fail error // returned for reads at or after failAt
 	at   int64
 	wait chan struct{}
+	// entered, if set, is signalled (never blocking) when a read starts waiting on wait.
+	entered chan struct{}
 }
 
 func (p *patternFile) Size() int64 { return p.size }
 
 func (p *patternFile) ReadAt(b []byte, off int64) (int, error) {
 	if p.wait != nil {
+		if p.entered != nil {
+			select {
+			case p.entered <- struct{}{}:
+			default:
+			}
+		}
 		<-p.wait
 	}
 	if p.fail != nil && off+int64(len(b)) > p.at {
@@ -147,7 +154,7 @@ func TestLazyInputReadErrorReachesGuest(t *testing.T) {
 func TestLazyInputBlockedReadCancel(t *testing.T) {
 	p := buildGuestPackageFrom(t, "testdata/lazyguest/main.go")
 	ctx, cancel := context.WithCancel(context.Background())
-	pf := &patternFile{size: 8 << 20, wait: make(chan struct{})}
+	pf := &patternFile{size: 8 << 20, wait: make(chan struct{}), entered: make(chan struct{}, 1)}
 	l, err := Prepare(Spec{
 		Dir: filepath.Join(t.TempDir(), "job"), Job: JobDoc{JobID: "j"},
 		Inputs: []Input{{Path: "data/big.bin", Lazy: pf}},
@@ -162,14 +169,10 @@ func TestLazyInputBlockedReadCancel(t *testing.T) {
 		code, _ := runner.Run(ctx, p, gpu.NewFake(), runner.Config{FS: l.FS, CompilationCache: lazyCC}, &so, &se, []string{"1", "5"})
 		done <- code
 	}()
-	time.Sleep(200 * time.Millisecond)
+	<-pf.entered // the guest is blocked inside the lazy read
 	cancel()
 	close(pf.wait) // a real source unblocks itself on cancel; here the test plays that role
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("guest did not stop")
-	}
+	<-done         // a guest that does not stop hangs here (go test timeout)
 }
 
 func TestLazyInputPrepareErrors(t *testing.T) {

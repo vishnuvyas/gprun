@@ -643,8 +643,8 @@ func TestConcurrency(t *testing.T) {
 		t.Fatalf("caps: %+v", c)
 	}
 	// Both cpu-only jobs run at the same time.
-	ss.offer("a", 1, f.slotSpec(t, false, 0, "sleep", "1500"))
-	ss.offer("b", 1, f.slotSpec(t, false, 0, "sleep", "1500"))
+	ss.offer("a", 1, f.slotSpec(t, false, 0, "sleep", "60000"))
+	ss.offer("b", 1, f.slotSpec(t, false, 0, "sleep", "60000"))
 	ss.waitPhase(t, "a", pb.JobPhase_PHASE_RUNNING)
 	ss.waitPhase(t, "b", pb.JobPhase_PHASE_RUNNING)
 	if len(ss.filter(func(m *pb.WorkerMessage) bool { return m.GetResult() != nil })) != 0 {
@@ -655,9 +655,17 @@ func TestConcurrency(t *testing.T) {
 		t.Errorf("third job accepted with 2 cpu slots: %+v", a)
 	}
 	for _, id := range []string{"a", "b"} {
-		if r := ss.waitResult(t, id); r.Reason != "ok" {
+		ss.cancelJob(id, 1)
+	}
+	for _, id := range []string{"a", "b"} {
+		if r := ss.waitResult(t, id); r.Reason != "canceled" {
 			t.Errorf("%s: %+v", id, r)
 		}
+	}
+	// the cancelled jobs gave their slots back
+	ss.offer("c2", 1, f.slotSpec(t, false, 0, "exit", "0"))
+	if a := ss.waitAck(t, "c2"); !a.Accepted {
+		t.Errorf("job after the slots were released: %+v", a)
 	}
 }
 

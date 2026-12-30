@@ -77,7 +77,9 @@ func main() {
 	n, _ := strconv.Atoi(os.Args[len(os.Args)-1])
 	b, _ := os.ReadFile("/node/info.json")
 	os.WriteFile("/out/node.json", b, 0o644)
-	time.Sleep(time.Duration(n) * time.Millisecond)
+	for end := time.Now().Add(time.Duration(n) * time.Millisecond); time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 `
 

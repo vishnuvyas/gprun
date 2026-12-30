@@ -81,7 +81,7 @@ func TestE2ESlotsLimitConcurrency(t *testing.T) {
 	env := startE2EOpts(t, true, nil, func(c *client.Config) { c.MaxJobs, c.CPUSlots, c.NoGPU = 0, 3, true })
 	var ids []string
 	for i := 0; i < 5; i++ {
-		code, so, se := env.cli(t, "submit", cpuTar, "--name", "slot-job", "--", "900")
+		code, so, se := env.cli(t, "submit", cpuTar, "--name", "slot-job", "--", "1500")
 		if code != 0 {
 			t.Fatalf("submit %d: %d %s", i, code, se)
 		}

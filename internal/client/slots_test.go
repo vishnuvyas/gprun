@@ -37,9 +37,12 @@ func main() {
 	n, _ := strconv.Atoi(os.Args[2])
 	b, _ := os.ReadFile("/node/info.json")
 	os.WriteFile("/out/node.json", b, 0o644)
+	os.Stdout.WriteString("ready\n")
 	switch mode {
-	case "sleep":
-		time.Sleep(time.Duration(n) * time.Millisecond)
+	case "sleep": // in short steps, so a cancel takes effect between them
+		for end := time.Now().Add(time.Duration(n) * time.Millisecond); time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
 	case "exit":
 		os.Exit(n)
 	}
@@ -67,6 +70,7 @@ func main() {
 	n, _ := strconv.Atoi(os.Args[2])
 	b, _ := os.ReadFile("/node/info.json")
 	os.WriteFile("/out/node.json", b, 0o644)
+	os.Stdout.WriteString("ready\n")
 	end := time.Now().Add(time.Duration(n) * time.Millisecond)
 	for time.Now().Before(end) {
 		h := bufferCreate(64, 0)
@@ -134,6 +138,21 @@ func (f *fakeServer) slotSpec(t *testing.T, gpuJob bool, cpuSlots uint32, args .
 	}
 	return &pb.JobSpec{Name: "slot", Package: &pb.BlobRef{Digest: d, Size: uint64(n)}, Args: args, Submitter: "tester",
 		Requirements: &pb.Requirements{Gpu: gpuJob, CpuSlots: cpuSlots}}
+}
+
+// waitReady waits until the slot guest of job id has started and written /out/node.json (it
+// prints "ready"): only then does a cancel leave a node.json behind.
+func (s *srvSession) waitReady(t *testing.T, id string) {
+	t.Helper()
+	eventually(t, 60*time.Second, id+" to start", func() bool {
+		_, parsed := s.events(id)
+		for _, ev := range parsed {
+			if ev["type"] == "guest_output" && strings.TrimSpace(fmt.Sprint(ev["line"])) == "ready" {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 type nodeJSON struct {
@@ -255,7 +274,7 @@ func TestCPUSlotPackingAndRejection(t *testing.T) {
 	startWorker(t, f, func(c *Config) { c.MaxJobs = 0; c.CPUSlots = 3; c.NoGPU = true })
 	ss := f.waitSession(t)
 	for _, id := range []string{"a", "b", "c"} {
-		ss.offer(id, 1, f.slotSpec(t, false, 0, "sleep", "1200"))
+		ss.offer(id, 1, f.slotSpec(t, false, 0, "sleep", "60000")) // held until cancelled below
 		if a := ss.waitAck(t, id); !a.Accepted {
 			t.Fatalf("%s rejected: %+v", id, a)
 		}
@@ -270,6 +289,10 @@ func TestCPUSlotPackingAndRejection(t *testing.T) {
 	if a := ss.waitAck(t, "big"); a.Accepted || a.SlotsBusy || !strings.Contains(a.Reason, "needs 4 cpu slots") {
 		t.Errorf("oversized job: %+v", a)
 	}
+	for _, id := range []string{"a", "b", "c"} {
+		ss.waitReady(t, id)
+		ss.cancelJob(id, 1)
+	}
 	var res []*pb.JobResult
 	for _, id := range []string{"a", "b", "c"} {
 		res = append(res, ss.waitResult(t, id))
@@ -277,7 +300,7 @@ func TestCPUSlotPackingAndRejection(t *testing.T) {
 	seen := map[int]bool{}
 	for _, r := range res {
 		n := nodeInfoOf(t, f, r)
-		if r.Reason != "ok" || n.CPUSlots != 1 || len(n.CPUSlotIDs) != 1 || n.GPU != nil {
+		if r.Reason != "canceled" || n.CPUSlots != 1 || len(n.CPUSlotIDs) != 1 || n.GPU != nil {
 			t.Errorf("%s: %+v %+v", r.JobId, r, n)
 		}
 		seen[n.CPUSlotIDs[0]] = true
@@ -311,8 +334,8 @@ func TestGPUSlotExclusivityAndAssignment(t *testing.T) {
 	prov := &gpu.FakeProvider{N: 2}
 	startWorker(t, f, func(c *Config) { c.MaxJobs = 0; c.CPUSlots = 4; c.GPUs = prov; c.NewDevice = nil })
 	ss := f.waitSession(t)
-	ss.offer("g0", 1, f.slotSpec(t, true, 0, "gpu", "1000"))
-	ss.offer("g1", 1, f.slotSpec(t, true, 0, "gpu", "1000"))
+	ss.offer("g0", 1, f.slotSpec(t, true, 0, "gpu", "60000")) // held until cancelled below
+	ss.offer("g1", 1, f.slotSpec(t, true, 0, "gpu", "60000"))
 	for _, id := range []string{"g0", "g1"} {
 		if a := ss.waitAck(t, id); !a.Accepted {
 			t.Fatalf("%s: %+v", id, a)
@@ -328,9 +351,13 @@ func TestGPUSlotExclusivityAndAssignment(t *testing.T) {
 	if a := ss.waitAck(t, "c0"); !a.Accepted {
 		t.Errorf("cpu job refused while only the gpu slots are busy: %+v", a)
 	}
+	ss.waitReady(t, "g0")
+	ss.waitReady(t, "g1")
+	ss.cancelJob("g0", 1)
+	ss.cancelJob("g1", 1)
 	r0, r1 := ss.waitResult(t, "g0"), ss.waitResult(t, "g1")
 	n0, n1 := nodeInfoOf(t, f, r0), nodeInfoOf(t, f, r1)
-	if r0.Reason != "ok" || r1.Reason != "ok" || n0.GPU == nil || n1.GPU == nil || n0.GPU.Index == n1.GPU.Index {
+	if r0.Reason != "canceled" || r1.Reason != "canceled" || n0.GPU == nil || n1.GPU == nil || n0.GPU.Index == n1.GPU.Index {
 		t.Fatalf("results %+v %+v nodes %+v %+v", r0, r1, n0, n1)
 	}
 	for _, n := range []nodeJSON{n0, n1} {

@@ -916,6 +916,12 @@ func (w *worker) decideReason(j *job, code int, runErr error) (reason, errStr st
 	if errStr == "" && runErr != nil {
 		errStr = runErr.Error()
 	}
+	// A cancel (or shutdown) also unblocks the guest's host calls, in particular a blocked lazy read,
+	// which fail; the guest may then exit on that I/O error before the runner notices the cancelled
+	// context. Which of the two the runner reports is a race, but the cause is the cancel.
+	if (reason == "guest_exit" || reason == "guest_trap") && j.workCtx.Err() != nil && j.cancelReason() != "" {
+		reason, errStr = "interrupted", ""
+	}
 	if reason == "interrupted" {
 		reason = "canceled"
 		if j.cancelReason() == "worker_shutdown" {

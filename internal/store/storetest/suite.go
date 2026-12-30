@@ -76,6 +76,7 @@ func Run(t *testing.T, f Factory) {
 		return s
 	}
 	t.Run("CRUD", func(t *testing.T) { testCRUD(t, f) })
+	t.Run("WorkerHistory", func(t *testing.T) { testWorkerHistory(t, open(t)) })
 	t.Run("Events", func(t *testing.T) { testEvents(t, open(t)) })
 	t.Run("EventsBeforeJobRecord", func(t *testing.T) { testEventsBeforeJob(t, f) })
 	t.Run("ListFilters", func(t *testing.T) { testList(t, open(t)) })

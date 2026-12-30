@@ -79,6 +79,8 @@ type Stats struct {
 // before it durable, and Sync waits for everything outstanding. A crash can therefore lose only the
 // newest events of a job whose state has not been persisted since, never a persisted state.
 type Store interface {
+	WorkerHistoryStore
+
 	// PutJob inserts or replaces the record of a job (Spec is written on the first call only).
 	PutJob(rec *JobRecord) error
 	GetJob(id string) (*JobRecord, error) // ErrNotFound

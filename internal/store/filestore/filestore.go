@@ -6,6 +6,7 @@ package filestore
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,6 +42,10 @@ type entry struct {
 	finished time.Time
 	name     string
 	digests  []string
+	worker   string // worker id (web dashboard history)
+	gpu      bool
+	pkg      string // store.PackageName
+	pkgDig   string
 }
 
 // jobRecord is the job.json layout (unchanged from the first versions; Info is protojson).
@@ -103,6 +108,7 @@ func indexOf(rec *store.JobRecord) *entry {
 		e.finished = rec.Info.Finished.AsTime()
 	}
 	e.digests = digestsOf(rec)
+	e.worker, e.gpu, e.pkg, e.pkgDig = rec.WorkerID, store.NeedsGPU(rec.Spec), store.PackageName(rec.Spec), rec.Spec.GetPackage().GetDigest()
 	return e
 }
 
@@ -501,4 +507,78 @@ func atomicWrite(path string, data []byte) error {
 		d.Close()
 	}
 	return nil
+}
+
+// QueryWorkerJobs filters the in-memory index (id, status, worker, name, package) and reads job.json
+// only for the page it returns.
+func (s *Store) QueryWorkerJobs(f store.WorkerJobsFilter) (store.WorkerJobsPage, error) {
+	if f.WorkerID == "" {
+		return store.WorkerJobsPage{}, errors.New("filestore: QueryWorkerJobs needs a worker id")
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	es := s.sortedEntries(func(e *entry) bool {
+		if e.worker != f.WorkerID || !f.WantsStatus(e.status) {
+			return false
+		}
+		if f.GPU != nil && e.gpu != *f.GPU {
+			return false
+		}
+		if f.Text != "" {
+			q := strings.ToLower(f.Text)
+			hit := false
+			for _, v := range []string{e.id, e.name, e.pkg, e.pkgDig} {
+				if strings.Contains(strings.ToLower(v), q) {
+					hit = true
+					break
+				}
+			}
+			if !hit {
+				return false
+			}
+		}
+		return true
+	})
+	page := store.WorkerJobsPage{Total: len(es)}
+	for i := len(es) - 1; i >= 0 && len(page.Records) < limit; i-- { // sortedEntries is oldest first
+		e := es[i]
+		if !f.Before.Older(e.created, e.id) {
+			continue
+		}
+		rec, err := s.readRecord(e.id)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return page, err
+		}
+		page.Records = append(page.Records, rec)
+	}
+	return page, nil
+}
+
+func (s *Store) WorkerTotals() (map[string]store.WorkerTotals, error) {
+	out := map[string]store.WorkerTotals{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.jobs {
+		if e.worker == "" {
+			continue
+		}
+		t := out[e.worker]
+		switch e.status {
+		case pb.JobStatus_SUCCEEDED:
+			t.Succeeded++
+		case pb.JobStatus_FAILED:
+			t.Failed++
+		case pb.JobStatus_CANCELED:
+			t.Canceled++
+		default:
+			continue
+		}
+		out[e.worker] = t
+	}
+	return out, nil
 }

@@ -101,7 +101,8 @@ func (e *e2eEnv) startWorkerSlots(t *testing.T, name string, slots int, mod func
 	done := make(chan struct{})
 	cfg := client.Config{
 		ServerAddr: e.addr, Token: e2eWorkerToken, Insecure: true, Name: name, WorkDir: filepath.Join(e.dir, "worker-"+name),
-		CPUSlots: slots, Version: "e2e", ShutdownGrace: 20 * time.Second,
+		WasmCacheDir: filepath.Join(e.dir, "wasm-cache"), // compiled once for every worker of the test
+		CPUSlots:     slots, Version: "e2e", ShutdownGrace: 20 * time.Second,
 		NewDevice: func() (gpu.Device, error) { return gpu.NewFake(), nil },
 	}
 	if mod != nil {
@@ -124,6 +125,12 @@ func (e *e2eEnv) startWorkerSlots(t *testing.T, name string, slots int, mod func
 		return false
 	})
 	return stopFn
+}
+
+// gpus gives a worker n fake GPU slots (the demo and test guests import the gpu module, so each job
+// of them holds one).
+func gpus(n int) func(*client.Config) {
+	return func(c *client.Config) { c.GPUs = &gpu.FakeProvider{N: n} }
 }
 
 func ckptDemoArgs(steps int, every int, delay string, extra ...string) []string {
@@ -257,21 +264,13 @@ func TestE2EMigrateGuestIgnoresStop(t *testing.T) {
 	tar := ckptDemoPackage(t)
 	env := startE2E(t, false)
 	env.startWorker(t, "w1")
-	env.startWorker(t, "w2")
-	want := env.baselineDigest(t, tar, 200)
+	want := env.baselineDigest(t, tar, 240)
 
-	// 1. abort (default); w2 is held busy by a pinned blocker so the job lands on w1
-	blocker := env.submitJob(t, guestPackage(t), []string{"--worker", "w2"}, "sleep")
-	env.waitStatus(t, blocker, pb.JobStatus_RUNNING, 30*time.Second)
-	id := env.submitJob(t, tar, nil, ckptDemoArgs(200, 20, "25ms", "-ignore-stop")...)
-	env.waitStatus(t, id, pb.JobStatus_RUNNING, 30*time.Second)
-	if env.info(t, id).GetWorkerName() != "w1" {
-		t.Skip("the job did not land on w1")
-	}
+	// 1. abort (default): the guest never looks at STOP_REQUESTED
+	id := env.submitJob(t, tar, nil, ckptDemoArgs(240, 20, "60ms", "-ignore-stop")...)
 	w := env.watchSteps(t, id)
-	waitUntil(t, 60*time.Second, "a checkpoint", func() bool { return len(w.seqsCopy()) >= 1 })
-	env.cli(t, "jobs", "cancel", blocker)
-	env.waitStatus(t, blocker, pb.JobStatus_CANCELED, 30*time.Second)
+	waitUntil(t, 90*time.Second, "a checkpoint", func() bool { return len(w.seqsCopy()) >= 1 })
+	env.startWorker(t, "w2")
 
 	code, so, se := env.cli(t, "jobs", "migrate", id, "--to", "w2", "--migrate-timeout", "2s")
 	if code == 0 || !strings.Contains(so+se, "guest did not stop in time") || !strings.Contains(so+se, "keeps running on w1") {
@@ -286,7 +285,7 @@ func TestE2EMigrateGuestIgnoresStop(t *testing.T) {
 	if code != 0 || !strings.Contains(so, "guest did not stop in time: the attempt is cancelled") || !strings.Contains(so, "resumed on w2 from checkpoint") {
 		t.Fatalf("--force migrate: %d\n%s\n%s", code, so, se)
 	}
-	env.waitStatus(t, id, pb.JobStatus_SUCCEEDED, 90*time.Second)
+	env.waitStatus(t, id, pb.JobStatus_SUCCEEDED, 120*time.Second)
 	info := env.info(t, id)
 	if h := info.GetAttemptHistory(); len(h) != 2 || h[0].WorkerName != "w1" || h[1].WorkerName != "w2" || h[1].ResumedFromSeq == 0 || info.GetRetriesUsed() != 0 {
 		t.Fatalf("history %v retries %d", attemptNames(info), info.GetRetriesUsed())
@@ -303,29 +302,33 @@ func TestE2EMigrateGuestIgnoresStop(t *testing.T) {
 			t.Errorf("migrate_failed reason %q", r)
 		}
 	}
+}
 
-	// 3. no checkpoint at all: --force aborts; --force --restart starts from scratch (same digest, deterministic)
-	blocker = env.submitJob(t, guestPackage(t), []string{"--worker", "w2"}, "sleep")
-	env.waitStatus(t, blocker, pb.JobStatus_RUNNING, 30*time.Second)
-	id2 := env.submitJob(t, tar, nil, ckptDemoArgs(200, 0, "25ms", "-ignore-stop")...)
-	env.waitStatus(t, id2, pb.JobStatus_RUNNING, 30*time.Second)
-	if env.info(t, id2).GetWorkerName() != "w1" {
-		t.Skip("the job did not land on w1")
-	}
-	env.cli(t, "jobs", "cancel", blocker)
-	code, so, se = env.cli(t, "jobs", "migrate", id2, "--to", "w2", "--migrate-timeout", "1s", "--force")
+// No checkpoint at all: --force aborts (the job keeps running); --force --restart starts from
+// scratch on the target and, the guest being deterministic, gets the same result.
+func TestE2EMigrateForceWithoutCheckpoint(t *testing.T) {
+	tar := ckptDemoPackage(t)
+	env := startE2E(t, false)
+	env.startWorker(t, "w1")
+	want := env.baselineDigest(t, tar, 120)
+	id := env.submitJob(t, tar, nil, ckptDemoArgs(120, 0, "80ms", "-ignore-stop")...)
+	w := env.watchSteps(t, id)
+	waitUntil(t, 90*time.Second, "progress", func() bool { return w.step.Load() >= 3 })
+	env.startWorker(t, "w2")
+
+	code, so, se := env.cli(t, "jobs", "migrate", id, "--to", "w2", "--migrate-timeout", "1s", "--force")
 	if code == 0 || !strings.Contains(so+se, "no checkpoint to resume from") {
 		t.Fatalf("--force without a checkpoint: %d\n%s\n%s", code, so, se)
 	}
-	if env.info(t, id2).GetStatus() != pb.JobStatus_RUNNING {
+	if env.info(t, id).GetStatus() != pb.JobStatus_RUNNING {
 		t.Fatal("the job must keep running")
 	}
-	code, so, se = env.cli(t, "jobs", "migrate", id2, "--to", "w2", "--migrate-timeout", "1s", "--force", "--restart")
+	code, so, se = env.cli(t, "jobs", "migrate", id, "--to", "w2", "--migrate-timeout", "1s", "--force", "--restart")
 	if code != 0 || !strings.Contains(so, "restarted from scratch on w2") {
 		t.Fatalf("--force --restart: %d\n%s\n%s", code, so, se)
 	}
-	env.waitStatus(t, id2, pb.JobStatus_SUCCEEDED, 90*time.Second)
-	if got := env.digestOf(t, id2); got != want {
+	env.waitStatus(t, id, pb.JobStatus_SUCCEEDED, 120*time.Second)
+	if got := env.digestOf(t, id); got != want {
 		t.Fatalf("restart from scratch: digest %s want %s", got, want)
 	}
 }
@@ -414,19 +417,20 @@ func TestE2EMigrateWaitTimeoutDropsThePin(t *testing.T) {
 func TestE2EDrainMigrateThreeJobs(t *testing.T) {
 	tar := ckptDemoPackage(t)
 	env := startE2E(t, false)
-	env.startWorkerSlots(t, "w1", 4, nil)
-	want := env.baselineDigest(t, tar, 100)
+	env.startWorkerSlots(t, "w1", 4, gpus(4))
+	want := env.baselineDigest(t, tar, 300)
+	sleeper := env.submitJob(t, guestPackage(t), nil, "sleep")
+	env.waitStatus(t, sleeper, pb.JobStatus_RUNNING, 90*time.Second)
 	var ids []string
 	for i := 0; i < 3; i++ {
-		ids = append(ids, env.submitJob(t, tar, nil, ckptDemoArgs(100, 25, "40ms")...))
-	}
-	sleeper := env.submitJob(t, guestPackage(t), nil, "sleep")
-	for _, id := range append(append([]string{}, ids...), sleeper) {
-		env.waitStatus(t, id, pb.JobStatus_RUNNING, 60*time.Second)
+		ids = append(ids, env.submitJob(t, tar, nil, ckptDemoArgs(300, 50, "60ms")...))
 	}
 	w := env.watchSteps(t, ids[2])
+	for _, id := range ids {
+		env.waitStatus(t, id, pb.JobStatus_RUNNING, 90*time.Second)
+	}
 	waitUntil(t, 60*time.Second, "progress", func() bool { return w.step.Load() >= 5 })
-	env.startWorkerSlots(t, "w2", 4, nil)
+	env.startWorkerSlots(t, "w2", 4, gpus(4))
 
 	code, so, se := env.cli(t, "workers", "drain", "w1", "--migrate", "--timeout", "6s")
 	// the sleeper cannot be migrated: it is listed and left running, so the worker is not empty
@@ -445,7 +449,7 @@ func TestE2EDrainMigrateThreeJobs(t *testing.T) {
 		if h := info.GetAttemptHistory(); len(h) != 2 || h[0].WorkerName != "w1" || h[1].WorkerName != "w2" || info.GetRetriesUsed() != 0 {
 			t.Fatalf("job %s history %v", id, attemptNames(info))
 		}
-		requireEveryStepOnce(t, env.events(t, id), 100)
+		requireEveryStepOnce(t, env.events(t, id), 300)
 		if got := env.digestOf(t, id); got != want {
 			t.Fatalf("job %s digest %s want %s", id, got, want)
 		}
@@ -476,15 +480,14 @@ func TestE2EDrainMigrateThreeJobs(t *testing.T) {
 func TestE2EWorkerShutdownMigrates(t *testing.T) {
 	tar := ckptDemoPackage(t)
 	env := startE2E(t, false)
-	stop1 := env.startWorkerSlots(t, "w1", 2, nil)
-	want := env.baselineDigest(t, tar, 140)
-	id := env.submitJob(t, tar, nil, ckptDemoArgs(140, 0, "25ms")...)
+	stop1 := env.startWorkerSlots(t, "w1", 2, gpus(2))
+	want := env.baselineDigest(t, tar, 300)
 	plain := env.submitJob(t, guestPackage(t), nil, "sleep")
-	env.waitStatus(t, id, pb.JobStatus_RUNNING, 30*time.Second)
-	env.waitStatus(t, plain, pb.JobStatus_RUNNING, 30*time.Second)
+	env.waitStatus(t, plain, pb.JobStatus_RUNNING, 90*time.Second) // (its first start compiles the guest: slow under -race)
+	id := env.submitJob(t, tar, nil, ckptDemoArgs(300, 0, "50ms")...)
 	w := env.watchSteps(t, id)
-	waitUntil(t, 60*time.Second, "progress", func() bool { return w.step.Load() >= 15 })
-	env.startWorkerSlots(t, "w2", 2, nil)
+	waitUntil(t, 90*time.Second, "progress", func() bool { return w.step.Load() >= 15 })
+	env.startWorkerSlots(t, "w2", 2, gpus(2))
 
 	stop1() // graceful shutdown of w1
 
@@ -496,7 +499,7 @@ func TestE2EWorkerShutdownMigrates(t *testing.T) {
 	if info.GetRetriesUsed() != 0 {
 		t.Errorf("retries_used %d", info.GetRetriesUsed())
 	}
-	requireEveryStepOnce(t, env.events(t, id), 140)
+	requireEveryStepOnce(t, env.events(t, id), 300)
 	if got := env.digestOf(t, id); got != want {
 		t.Fatalf("digest %s want %s", got, want)
 	}

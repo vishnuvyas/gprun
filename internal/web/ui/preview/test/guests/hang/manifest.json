@@ -1,0 +1,1 @@
+{"name":"hang","version":"0.1.0","entry":"main.wasm","args":[],"limits":{"heartbeat_timeout_seconds":3}}

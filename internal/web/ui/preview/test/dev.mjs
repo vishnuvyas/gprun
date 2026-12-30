@@ -1,0 +1,21 @@
+// usage: node dev.mjs <jobId> [timeoutMs] [--headed] : run one fake job in headless Chrome and dump the result.
+import { loadPlaywright, startServer, CHROME } from './lib.mjs';
+const [, , job, to, flag] = process.argv;
+const { chromium } = loadPlaywright();
+const port = 20000 + Math.floor(Math.random() * 20000);
+const srv = await startServer(port);
+const browser = await chromium.launch({ executablePath: CHROME, headless: flag !== '--headed', args: (process.env.CHROME_ARGS || '').split(' ').filter(Boolean) });
+const page = await browser.newPage();
+page.on('console', (m) => console.log('[console]', m.type(), m.text()));
+page.on('pageerror', (e) => console.log('[pageerror]', e.message));
+await page.goto(`http://localhost:${port}/test/index.html`);
+await page.waitForFunction(() => window.harnessReady);
+const t0 = Date.now();
+const r = await page.evaluate(([j, t]) => window.harness.run(j, { timeoutMs: t }), [job, Number(to) || 120000]);
+console.log('wall ms', Date.now() - t0);
+for (const s of r.statuses) console.log('STATUS', s.t, s.state, s.text);
+for (const l of r.logs.slice(0, 400)) console.log(`LOG ${l.seq} ${l.stream}/${l.level} ${l.text}`);
+if (r.logs.length > 400) console.log('... logs', r.logs.length);
+console.log('progress', JSON.stringify(r.progress.slice(-5)), 'outputs', JSON.stringify(r.outputs.map((o) => [o.path, o.size, o.sha256.slice(0, 12)])), 'stats', JSON.stringify(r.stats));
+await browser.close();
+srv.kill();

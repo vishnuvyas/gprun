@@ -1,0 +1,1 @@
+{"name":"wasitest","version":"0.1.0","entry":"main.wasm","args":["-x","y"]}

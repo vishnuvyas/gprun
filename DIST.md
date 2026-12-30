@@ -103,7 +103,8 @@ Inputs are staged completely before the guest starts (no lazy fetch in v1).
 
 - Tokens: server `--worker-token-file`, `--submit-token-file` (or `GPURUN_WORKER_TOKEN`/`GPURUN_SUBMIT_TOKEN`;
   a single `--token-file` sets both). Sent as `authorization: Bearer <token>` metadata. Constant-time compare.
-  Coordinator requires the worker role, Jobs the submit role, Blobs either. No token configured = refuse to
+  Coordinator requires the worker role, Jobs the submit role, Blobs either. A third, optional `view` role
+  (`--view-token-file`) only reads the web dashboard (§17) and grants nothing on these services. No token configured = refuse to
   start unless `--insecure-no-auth` (loopback listeners only).
 - TLS: server `--tls-cert/--tls-key`; client/submit `--tls-ca FILE` (trust a private CA) or the system roots,
   `--tls-server-name`. Plaintext requires explicit `--insecure` on clients (and the server refuses to
@@ -121,6 +122,7 @@ gpurun serve   --listen :7070 --data-dir DIR [--worker-token-file F] [--submit-t
                [--tls-cert F --tls-key F] [--keep-weeks 12] [--reconnect-grace 15m] [--max-attempts 3]
                [--store sqlite|files] [--db-path F] [--db-sync full|normal]        # §12
                [--history-keep N] [--sjf-tiebreak]                                  # §15
+               [--http-addr ADDR] [--no-http] [--view-token-file F]                 # §17 dashboard
 gpurun db-check (--data-dir DIR | --db FILE) [--quick] [--backup-to FILE]           # §12.7
 gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--work-dir DIR]
                [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
@@ -684,6 +686,8 @@ referenced by stored jobs, blob last-use times). The server keeps the job table 
 | `job_blobs` | `(job_id, digest, kind)`: package and input digests (kind 0, written once) and output digests (kind 1, replaced on result), `ON DELETE CASCADE`. `SELECT DISTINCT digest` is the blob GC's "referenced" set |
 | `blob_use` | `digest -> last_used`, the 7-day unreferenced-blob GC clock |
 
+Migration `0003_worker_history.sql` (§17) adds `jobs_worker_hist (worker_id, submitted_at DESC, id DESC)` and `jobs_worker_status (worker_id, status)`: the dashboard's per-worker history is one index range scan and the lifetime totals a covering index scan.
+
 The persistent queue is the partial index `jobs_queue ON jobs(priority DESC, submitted_at, id) WHERE status = 1`: `ListJobs{Queue: true}`
 returns QUEUED jobs in scheduling order straight from it (no sort). After a restart the server rebuilds its in-memory queue from the same
 columns, so queued jobs come back in the same order with the same priorities.
@@ -1186,3 +1190,125 @@ migration fails (exit 1).
 - **ETA.** A resumed attempt is flagged (`resumedAttempt`) and, as for any resume, is not recorded in the run history. The live ETA of the destination attempt
   counts its own active time from 0 (it is not carried across the migration); its remaining-time estimate comes from the guest's progress fraction, so it is right
   once the guest reports one.
+
+## 17. Web dashboard (`internal/web`)
+
+`gpurun serve` also serves a live, read-only dashboard: workers with health and capacity, lifetime totals and current jobs;
+a worker's paginated job history; the queue and running jobs; a job's detail, metrics and a greppable log; and a browser
+preview of a job's package. The contract (every JSON shape, accessibility rules, the preview runtime) is **WEB.md**; this
+section is how the server side is built and operated.
+
+### 17.1 Flags and listeners
+
+| flag | meaning |
+|---|---|
+| `--http-addr ADDR` | dashboard listener, default `127.0.0.1:8080` |
+| `--no-http` | do not serve it |
+| `--view-token-file F` / `$GPURUN_VIEW_TOKEN` | optional token that may only view |
+
+Rules mirror the gRPC listener (§3): TLS reuses `--tls-cert/--tls-key` (HTTPS, HTTP/2); a non-loopback `--http-addr` needs TLS
+(or `--allow-plaintext`) and tokens; `--insecure-no-auth` requires a loopback `--http-addr` (or `--no-http`). The listener is
+bound before the server starts (a busy port is a startup error), and shuts down with the gRPC server (live streams are closed
+first). Static files, `/healthz`, `/login` and `/api/v1/session` need no credentials; every other `/api/*` path and `/blobs/*`
+need the **view** role.
+
+### 17.2 Auth
+
+Roles (`internal/rpcauth`): `worker`, `submit`, new `view`. A submit token may also view; a worker token may not; the view
+token grants nothing on gRPC (it must differ from the worker token; the server refuses to start otherwise). Browser:
+`POST /login` (JSON or form) with a token sets an HttpOnly, SameSite=Strict cookie (`Secure` and the `__Host-` prefix with TLS)
+holding `v1.<expiry|role|nonce>.<HMAC-SHA256>`; the key is random per server start (a restart ends all sessions), the lifetime
+12 h, never the token itself. API clients send `Authorization: Bearer`. Tokens are compared in constant time (SHA-256 of both sides,
+every entry). Brute force: per client address (TCP peer, never `X-Forwarded-For`), 5 failed logins or wrong bearer tokens in
+5 minutes lock the address out for 1 minute, doubling per further failure up to 15 minutes (429 + `Retry-After`); at most 10 000
+addresses are tracked. Cross-site login posts are refused (Origin / Sec-Fetch-Site). With `--insecure-no-auth` no login is
+needed, but requests whose Host is not a loopback name, or that browsers mark cross-site, are refused (DNS rebinding).
+
+### 17.3 Worker health telemetry
+
+Every worker samples its host every 10 s (`client.Config.HealthInterval`) and attaches the latest sample to each `Status`
+(`Status.health`, field 200, message `Health`): load averages (1/5/15), CPU cores, memory total and **available**, total and
+free bytes of the filesystem holding the work directory, the worker process's resident set, process uptime, host uptime and
+`gpu_device` (`UNKNOWN` without GPU slots, `OK`, `FAILED` when a slot's device reported a sticky failure through
+`gpu.FailureReporter`: the wgpu backend fails a device that lost submitted work; no job has to fail first). Pure Go, no cgo:
+Linux reads `/proc/{loadavg,meminfo,uptime,self/statm}` and `statfs`; macOS uses `sysctl` (`vm.loadavg`, `hw.memsize`,
+`kern.boottime`, the VM page counters; available = free + speculative + file-backed + purgeable pages) and `statfs`. Anything a
+platform cannot tell stays unset and the dashboard shows it as unknown (null). **macOS caveat:** without cgo there is no
+current-RSS call; `process_rss_bytes` is the process's peak resident set (`ru_maxrss`).
+
+The **server** derives `health.status` (`internal/health`, constants in `health.Default`):
+
+| status | when (any one rule; the worst wins) |
+|---|---|
+| `critical` | free disk < 5 % of the work directory's filesystem; available memory < 5 %; load1 > 3 x cores; GPU device failed |
+| `warn` | free disk < 10 %; available memory < 10 %; load1 > 1.5 x cores |
+| `unknown` | no report yet (older worker), the newest report is older than 3 status intervals (45 s by default), the worker is offline (its last numbers stay visible), or the platform reported nothing usable |
+| `ok` | otherwise |
+
+`reasons` lists every rule that fired in words ("disk 4.0% free (20.0 GiB of 500.0 GiB) < 5%"). Staleness uses the server's clock
+at receipt. Lifetime `totals` (succeeded / failed / canceled) are one indexed store query by worker id (cached for 250 ms after a job
+finishes, 30 s otherwise); a job counts for the worker it last ran on.
+
+### 17.4 Data the API serves
+
+All from the server's in-memory job table and worker registry (read under the server lock into plain values, `internal/server/webview.go`)
+plus the store for what is not in memory: a worker's history (`Store.QueryWorkerJobs`, keyset pages by `(created, id)`, status filter
+in the index, type/text filtered in Go with a 20 000-row bound on counting), lifetime totals, job events, referenced-blob checks.
+Both stores implement all of it; with `--store files` the history filters the in-memory index and reads `job.json` only for the page
+(no new SQL, so the dashboard works but a very large file store is slower); the deprecated file store keeps no run history, so ETAs fall
+back to hints (§15.2). Worker `recent_events` is an in-memory ring of 50 (connects, disconnects, drains, rejected offers/connections),
+lost on restart. A worker that has not connected since a restart appears only while it holds a job from before it.
+
+**Live updates.** State changes mark the job, the worker, the queue order and the summary in a hub (`internal/server/hub.go`); every
+200 ms the marks become one `Change` batch for each subscriber. Guest output and heartbeat events never mark anything. The web layer
+subscribes while at least one browser is connected, turns each batch into events built once (JobRow, Worker, summary) and offers them to
+each client's bounded queue (128 events) without blocking: an overflowing client has its queue dropped and receives one `resync`
+event. A subscriber that stops reading is merged into a pending batch (and becomes `Resync` past 5 000 ids); the scheduler is never
+involved. Limits: 200 live connections (20 per address); heartbeat comment every 15 s; a write that stalls for 30 s drops the client; sessions end the
+stream when they expire.
+
+### 17.5 Logs: what is kept, caps, retention
+
+No new forwarding or storage was needed. The worker already streams every run-log event to the server (§1, Events): guest
+stdout/stderr lines (`guest_output`, 8 KiB per line, longer lines arrive as `partial` chunks), structured guest logs (`guest_log`),
+lifecycle events and heartbeats, through a bounded non-blocking queue (8192 events) that drops the newest guest lines under
+backpressure and never stalls the guest or the result (`events_dropped` in the result and the final `job_state` event). The server
+persists each as an event of the job (§12, table `events`), so the dashboard log is a filtered view of the stored event stream:
+
+* caps (existing): 200 000 guest output/log/heartbeat events per run, 32 MiB of captured output per run; beyond them the worker
+  counts `dropped_events` / `output_dropped_bytes` in `run_end`. The API reports `truncated: true` and the counters are visible as
+  `event` lines;
+* retention: the events live and die with the job (`--keep-weeks`, §12.6); blob GC is unaffected;
+* `GET /api/v1/jobs/{id}/log` scans at most 400 000 events or 3 s per request (`has_more` says to continue from `next_seq`),
+  `q` is a substring or, with `regex=1`, an RE2 pattern (linear time; at most 512 characters and 4 000 compiled instructions), text is sanitised
+  (invalid UTF-8 replaced, ANSI escape sequences removed, control characters shown as control pictures, 16 KiB per line);
+* `/log/stream` is the SSE tail with the same filters and `Last-Event-ID` resume.
+
+Job detail derives its lifecycle events and metrics from the same stream, incrementally and cached (64 jobs): `run_end` gives
+dispatch count, bytes written to / read from GPU buffers and the time blocked in `sync`/`buffer_read` (reported as `gpu_seconds`,
+a lower bound of GPU busy time); a running job uses its latest `host_heartbeat`. Peak memory is not recorded by the runtime.
+
+### 17.6 Blobs and preview
+
+`GET /blobs/{digest}` serves only a blob that a stored job references (`Store.BlobReferenced`: package, input or output; index
+`job_blobs_digest`), so there is nothing to enumerate; `Range` (one range), `ETag` = the digest, `Cache-Control: private, immutable`,
+`attachment`, at most 32 concurrent downloads, write stalls of 60 s drop the client. `GET /api/v1/jobs/{id}/preview` reads
+`manifest.json` out of the package tar by walking tar headers over the seekable blob, and says why a preview is impossible
+(package missing from the store, unreadable, over 256 MiB); shared-file-share inputs are skipped with a note.
+
+### 17.7 Security notes
+
+* Strict CSP, COOP/COEP, nosniff, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` on every response including errors (exact values: WEB.md section 2).
+* Log text, job names and worker names are data: the API returns plain strings and the UI must never insert them as HTML.
+* The API is GET-only (405 otherwise); nothing in the dashboard changes server state, including preview.
+* The cookie never carries the token; sessions are per-process; the view token cannot call gRPC.
+* Plain-HTTP deployments on a LAN need `--allow-plaintext` and expose tokens in transit: use TLS. A reverse proxy may terminate it, but the server never trusts `X-Forwarded-*`, so login rate limiting then sees the proxy's address and session cookies lack `Secure` unless TLS is served here.
+* The embedded UI directory also ships `test/` and `README*` files (never served).
+
+### 17.8 Tests
+
+`internal/web` (handlers on both stores: `GPURUN_TEST_STORE=files go test ./internal/web`), including a contract test that checks every
+field and type of WEB.md section 4 and that WEB.md and the code mention the same field names; `internal/web/api`, `internal/health`
+(threshold table), `internal/node` (sampler on the host OS), `internal/server` (hub, slow subscriber, health ingestion),
+`internal/store/*` (history queries, plans, concurrency), `internal/rpcauth`, and `cmd/gpurun/web_e2e_test.go` (real server and workers, real guests,
+real HTTP: workers, history, queue order, detail, logs, SSE, Range download).

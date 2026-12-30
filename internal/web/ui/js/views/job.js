@@ -12,6 +12,12 @@ import { announce } from "../announce.js";
 
 const METRIC_LABEL = { gpu_seconds: ["GPU time", duration], dispatches: ["GPU dispatches", num], bytes_uploaded: ["Uploaded to GPU", bytes], bytes_downloaded: ["Read back from GPU", bytes], peak_memory_bytes: ["Peak memory", bytes] };
 
+// attempts[].worker is the worker NAME (string) with worker_id beside it (WEB.md); an {id,name} object is accepted too.
+const attemptWorker = (a) => {
+  const name = typeof a.worker === "string" ? a.worker : a.worker?.name;
+  const id = a.worker_id ?? a.worker?.id;
+  return name ? (id ? h("a", { href: href.worker(id) }, name) : name) : "n/a";
+};
 export function mountJob(main, setup, id) {
   setup({ title: "Job", skips: [["log", "Skip to log"], ["preview", "Skip to preview"]] });
   const cleanups = [];
@@ -54,14 +60,14 @@ export function mountJob(main, setup, id) {
         ["Limits", h("code", {}, JSON.stringify(d.spec?.limits ?? {}))],
         ["Requirements", h("code", {}, JSON.stringify(d.spec?.requirements ?? {}))],
       ]), h("h3", {}, "Inputs"), d.spec?.inputs?.length ? h("ul", {}, d.spec.inputs.map((i) => h("li", {}, h("code", {}, i.path), ` ${bytes(i.size)} (${i.source})`))) : h("p", {}, "No inputs.")));
-    clear(metrics).append(h("h2", {}, "Metrics"), kv(Object.entries(d.metrics || {}).map(([k, v]) => { const m = METRIC_LABEL[k]; return [m ? m[0] : k.replaceAll("_", " "), m && typeof v === "number" ? m[1](v) : String(v)]; })));
+    clear(metrics).append(h("h2", {}, "Metrics"), kv(Object.entries(d.metrics || {}).map(([k, v]) => { const m = METRIC_LABEL[k]; return [m ? m[0] : k.replaceAll("_", " "), m && typeof v === "number" ? m[1](v) : v == null ? "n/a" : typeof v === "object" ? JSON.stringify(v) : String(v)]; })));
     clear(attempts).append(h("h2", {}, "Attempts"));
     if (!d.attempts?.length) attempts.append(h("p", {}, "No attempts yet."));
     else attempts.append(h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "Attempts (scrollable table)" }, h("table", {},
       h("caption", {}, "Attempts of this job"),
       h("thead", {}, h("tr", {}, ["Attempt", "Worker", "Started", "Ended", "Resumed from checkpoint", "Exit code", "Reason"].map((c) => h("th", { scope: "col" }, c)))),
-      h("tbody", {}, d.attempts.map((a) => h("tr", {}, h("th", { scope: "row" }, String(a.attempt)), h("td", {}, a.worker ? h("a", { href: href.worker(a.worker.id) }, a.worker.name) : "n/a"),
-        h("td", {}, timeEl(a.started_at)), h("td", {}, timeEl(a.ended_at)), h("td", {}, a.resumed_from_checkpoint ? "yes" : "no"), h("td", {}, a.exit_code != null ? String(a.exit_code) : "n/a"), h("td", {}, a.reason || "n/a")))))));
+      h("tbody", {}, d.attempts.map((a) => h("tr", {}, h("th", { scope: "row" }, String(a.attempt)), h("td", {}, attemptWorker(a)),
+        h("td", {}, timeEl(a.started_at)), h("td", {}, timeEl(a.ended_at)), h("td", {}, a.resumed_from_checkpoint != null && a.resumed_from_checkpoint !== false ? (a.resumed_from_checkpoint === true ? "yes" : `yes (checkpoint ${a.resumed_from_checkpoint})`) : "no"), h("td", {}, a.exit_code != null ? String(a.exit_code) : "n/a"), h("td", {}, a.reason || "n/a")))))));
     clear(events).append(h("h2", {}, "Events"));
     if (!d.events?.length) events.append(h("p", {}, "No events."));
     else events.append(h("div", { class: "table-wrap", tabindex: "0", role: "region", "aria-label": "Events (scrollable table)" }, h("table", {},

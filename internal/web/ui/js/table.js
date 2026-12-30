@@ -6,7 +6,7 @@ import { live } from "./live.js";
 import { parseHash, replaceQuery, href } from "./router.js";
 import { jobBadge } from "./glyphs.js";
 import { timeEl } from "./timeel.js";
-import { bytes, duration, num, eta as fmtEta } from "./format.js";
+import { bytes, duration, num, eta as fmtEta, etaLeft } from "./format.js";
 import { progress } from "./capbar.js";
 import { announce } from "./announce.js";
 
@@ -16,8 +16,8 @@ const SIZES = [10, 25, 50, 100, 200];
 const slots = (j) => `${j.cpu_slots} cpu${j.gpu ? " + GPU" : ""}`;
 const exitText = (j) => (j.exit_code != null ? `exit ${j.exit_code}` : "") + (j.reason ? `${j.exit_code != null ? ", " : ""}${j.reason}` : "") || "n/a";
 const waitOrEta = (j) => {
-  if (j.status === "queued") return j.eta?.start_in_s != null ? `starts in ~${duration(j.eta.start_in_s)} (waiting ${duration(j.queue_wait_s)})` : `waiting ${duration(j.queue_wait_s)}`;
-  if (j.status === "running" || j.status === "paused") return j.eta?.remaining_s != null ? `${duration(j.eta.remaining_s)} left` : "n/a";
+  if (j.status === "queued") return j.eta?.start_in_s != null ? `${startsIn(j.eta.start_in_s)} (waiting ${duration(j.queue_wait_s)})` : `waiting ${duration(j.queue_wait_s)}`;
+  if (j.status === "running" || j.status === "paused") return j.eta?.remaining_s != null ? etaLeft(j.eta.remaining_s) : "n/a";
   return j.queue_wait_s != null ? `waited ${duration(j.queue_wait_s)}` : "n/a";
 };
 const nameCell = (j) => h("td", { "data-label": "Job" }, h("a", { class: "row-title", href: href.job(j.id) }, j.name), h("span", { class: "sub mono" }, j.package + " · " + j.id));
@@ -33,7 +33,7 @@ export const COLUMNS = {
   submitted: { label: "Submitted", sort: "submitted", cell: (j) => h("td", { class: "nowrap" }, timeEl(j.submitted_at)) },
   started: { label: "Started", sort: "started", cell: (j) => h("td", { class: "nowrap" }, timeEl(j.started_at || j.submitted_at)) },
   waiteta: { label: "Wait / ETA", cell: (j) => h("td", {}, waitOrEta(j)) },
-  progress: { label: "Progress", cell: (j) => h("td", {}, j.status === "running" || j.status === "paused" ? progress(j.progress, j.eta?.remaining_s != null ? fmtEta(j.eta.remaining_s) + " left" : null) : "n/a") },
+  progress: { label: "Progress", cell: (j) => h("td", {}, j.status === "running" || j.status === "paused" ? progress(j.progress, etaLeft(j.eta?.remaining_s)) : "n/a") },
   slots: { label: "Slots / GPU", cell: (j) => h("td", {}, slots(j)) },
   duration: { label: "Duration", sort: "duration", cls: "num", cell: (j) => h("td", { class: "num nowrap" }, duration(j.duration_s)) },
   wait: { label: "Queue wait", cls: "num", cell: (j) => h("td", { class: "num nowrap" }, duration(j.queue_wait_s)) },
@@ -42,6 +42,7 @@ export const COLUMNS = {
   output: { label: "Output", cls: "num", cell: (j) => h("td", { class: "num nowrap" }, j.output_bytes == null ? "n/a" : bytes(j.output_bytes)) },
 };
 
+const startsIn = (s) => (s == null ? "start unknown" : s < 1 ? "starts imminently (estimate)" : `starts in ~${duration(s)}`);
 export function createJobsTable({ root, path, caption, columns, prefix = "", defaultSize = 50, defaultSort = "", defaultStatus = "", showReason = false, idBase, noun = "jobs", fixedParams = {} }) {
   const id = idBase || uid("jt");
   const P = (k) => prefix + k;
@@ -175,7 +176,7 @@ export function createJobsTable({ root, path, caption, columns, prefix = "", def
     return tr;
   }
   function reasonRow(j) {
-    const eta = j.eta ? `Estimate: starts in ~${duration(j.eta.start_in_s)} (${j.eta.basis || "no basis given"}, confidence ${j.eta.confidence || "unknown"}).` : "";
+    const eta = j.eta ? `Estimate: ${j.eta.start_in_s == null ? "start unknown" : startsIn(j.eta.start_in_s)} (${j.eta.basis || "no basis given"}, confidence ${j.eta.confidence || "unknown"}).` : "";
     return h("tr", { class: "reason-row", role: "row", id: `${id}-why-${j.id}` }, h("td", { role: "cell", colspan: String(cols.length) }, h("span", { class: "reason-text" }, `Why #${j.queue_position} is waiting: `), j.queue_reason || "No reason reported by the server.", h("span", { class: "sub" }, eta)));
   }
   function toggleReason(jid, btn) {
@@ -194,7 +195,7 @@ export function createJobsTable({ root, path, caption, columns, prefix = "", def
       rowsById.set(j.id, ent);
     }
     clear(tbody).append(frag);
-    if (!items.length) tbody.append(h("tr", {}, h("td", { colspan: String(cols.length) }, h("span", { class: "empty-note" }, `No ${noun} match these filters.`))));
+    if (!items.length) tbody.append(h("tr", {}, h("td", { colspan: String(cols.length) }, h("span", { class: "empty-note" }, (S.q || S.type || S.status !== defaultStatus) ? `No ${noun} match these filters.` : `No ${noun} to show.`))));
   }
 
   function renderPager() {

@@ -58,6 +58,8 @@ export function relTime(iso, now = Date.now()) {
 }
 
 export function eta(seconds) { return seconds == null ? "n/a" : duration(seconds); }
+// Remaining time of a running job. The server clamps at 0 once a job has run longer than its estimate: say so instead of "0 ms left".
+export function etaLeft(seconds) { return seconds == null ? null : seconds < 1 ? "past its estimate" : `${duration(seconds)} left`; }
 export function plural(n, one, many) { return `${num(n)} ${n === 1 ? one : many || one + "s"}`; }
 
 // Strip ANSI escape sequences and other control characters (shown as a visible symbol, never executed).

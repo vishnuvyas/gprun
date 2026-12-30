@@ -3,7 +3,7 @@ import { h } from "./dom.js";
 import { href } from "./router.js";
 import { stateBadge, healthBadge } from "./glyphs.js";
 import { capbar, progress } from "./capbar.js";
-import { bytes, duration, num } from "./format.js";
+import { bytes, duration, num, etaLeft } from "./format.js";
 import { timeEl } from "./timeel.js";
 
 export function workerBody(w, { link = true, headingLevel = 3 } = {}) {
@@ -30,7 +30,7 @@ export function workerBody(w, { link = true, headingLevel = 3 } = {}) {
     h("dt", {}, "Platform"), h("dd", {}, `${w.os}/${w.arch}, ${w.version || "version n/a"}`)));
   const cur = w.current || [];
   frag.push(h("p", { class: "sub", style: null }, cur.length ? `Current jobs (${cur.length}):` : "No current jobs."));
-  if (cur.length) frag.push(h("ul", { class: "current-jobs" }, cur.map((c) => h("li", {}, h("a", { href: href.job(c.job_id) }, c.name), ` ${c.phase.toUpperCase()} `, progress(c.progress, c.eta_s != null ? duration(c.eta_s) + " left" : null)))));
+  if (cur.length) frag.push(h("ul", { class: "current-jobs" }, cur.map((c) => h("li", {}, h("a", { href: href.job(c.job_id) }, c.name), ` ${c.phase.toUpperCase()} `, progress(c.progress, etaLeft(c.eta_s))))));
   return frag;
 }
 

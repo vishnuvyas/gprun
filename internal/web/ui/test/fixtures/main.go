@@ -766,7 +766,7 @@ func (s *State) jobDetail(w http.ResponseWriter, j *Job, now time.Time, pos map[
 	attempts := []any{}
 	wk := row["worker"]
 	if j.Started != nil {
-		attempts = append(attempts, map[string]any{"attempt": 1, "worker": wk, "started_at": rfcp(j.Started), "ended_at": rfcp(j.Ended), "reason": j.Reason, "resumed_from_checkpoint": false, "exit_code": j.ExitCode})
+		attempts = append(attempts, map[string]any{"attempt": 1, "worker": wname(wk), "worker_id": wid(wk), "started_at": rfcp(j.Started), "ended_at": rfcp(j.Ended), "reason": j.Reason, "resumed_from_checkpoint": false, "exit_code": j.ExitCode})
 		if j.Checkpoints > 0 {
 			attempts[0].(map[string]any)["ended_at"] = rfc(j.Started.Add(time.Duration(j.Duration/2) * time.Second))
 			attempts[0].(map[string]any)["reason"] = "worker drained; migrated"
@@ -1136,7 +1136,7 @@ func main() {
 			lim.mu.Lock()
 			lim.fails = append(lim.fails, time.Now())
 			lim.mu.Unlock()
-			apiErr(w, 401, "unauthorized", "invalid token")
+			apiErr(w, 401, "unauthenticated", "invalid token")
 			return
 		}
 		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "ok-fixture-session", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 12 * 3600})
@@ -1146,9 +1146,13 @@ func main() {
 		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("/api/v1/session", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"authenticated":%v,"auth_required":%v,"role":"view","expires_at":null}`, authed(r), *needAuth)
+	})
 	mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(r) {
-			apiErr(w, 401, "unauthorized", "login required")
+			apiErr(w, 401, "unauthenticated", "login required")
 			return
 		}
 		if r.Method != http.MethodGet {
@@ -1158,14 +1162,15 @@ func main() {
 		st.handleAPI(w, r)
 	})
 	mux.HandleFunc("/preview/player.js", func(w http.ResponseWriter, r *http.Request) {
-		real := filepath.Join(*uiDir, "preview", "player.js")
-		if _, err := os.Stat(real); err == nil {
-			http.ServeFile(w, r, real)
-			return
-		}
+		// The fixture's jobs have no real packages: serve the stub player unless -stub-preview=false (then the real runtime,
+		// which only makes sense against a real server).
 		if *stub {
 			w.Header().Set("Content-Type", "text/javascript")
 			http.ServeFile(w, r, filepath.Join(*uiDir, "test", "stub-player.js"))
+			return
+		}
+		if real := filepath.Join(*uiDir, "preview", "player.js"); fileExists(real) {
+			http.ServeFile(w, r, real)
 			return
 		}
 		http.NotFound(w, r)
@@ -1186,3 +1191,19 @@ func main() {
 	log.Printf("fixture server on http://%s (ui=%s auth=%v token=%s)", *addr, *uiDir, *needAuth, fixtureToken)
 	log.Fatal(http.ListenAndServe(*addr, h))
 }
+
+// attempts[].worker is the worker name and worker_id its id (WEB.md, as built by the real server).
+func wname(wk any) any {
+	if m, ok := wk.(map[string]any); ok {
+		return m["name"]
+	}
+	return nil
+}
+func wid(wk any) any {
+	if m, ok := wk.(map[string]any); ok {
+		return m["id"]
+	}
+	return nil
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

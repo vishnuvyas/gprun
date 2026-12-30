@@ -396,3 +396,6 @@ button.link-like { min-height: 2.75rem; padding: 0.1rem 0.5rem; }
   .stack td a, .current-jobs a, .card .badges a { display: inline-flex; align-items: center; min-height: 2.75rem; }
   .current-jobs li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.5rem; }
 }
+.login-form .field { display: flex; flex-direction: column; gap: 0.25rem; }
+#preview-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.conn-banner { margin: 0; padding: 0.6rem 1rem; font-weight: 700; border-block: 4px double var(--fg-strong); background: var(--bg-raised, var(--bg)); color: var(--fg-strong); }

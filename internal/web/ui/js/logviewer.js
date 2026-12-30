@@ -287,7 +287,7 @@ export function createLogViewer(opts) {
     if (last < text.length) f.append(text.slice(last));
     return f;
   }
-  const fmtTs = (ts) => (ts || "").replace(/^\d{4}-\d\d-\d\dT/, "").replace("Z", "");
+  const fmtTs = (ts) => (ts || "").replace(/^\d{4}-\d\d-\d\dT/, "").replace("Z", "").replace(/(\.\d{3})\d+/, "$1"); // server times have up to microseconds: show milliseconds
 
   function buildRow(i) {
     const seq = seqAt(i), rec = S.cache.get(seq);

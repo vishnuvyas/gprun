@@ -3,7 +3,7 @@ import { initTheme, THEMES, getPref, setPref } from "./theme.js";
 import { live } from "./live.js";
 import { parseHash } from "./router.js";
 import { getTimeMode, setTimeMode, refreshTimes } from "./timeel.js";
-import { logout } from "./api.js";
+import { logout, getSession, sessionHooks } from "./api.js";
 import { announce } from "./announce.js";
 import { mountDashboard } from "./views/dashboard.js";
 import { mountWorker } from "./views/worker.js";
@@ -59,7 +59,14 @@ addEventListener("popstate", route);
 const pauseBtn = h("button", { type: "button", "aria-pressed": "false", id: "pause-live" }, "Pause live updates");
 const liveText = h("span", { class: "live-status", id: "live-status" }, "Live updates: connecting");
 pauseBtn.addEventListener("click", () => live.toggleManual());
-live.on("status", (e) => { pauseBtn.setAttribute("aria-pressed", String(e.detail.paused)); liveText.textContent = e.detail.text; });
+const banner = h("div", { id: "conn-banner", class: "conn-banner", role: "alert", hidden: true });
+live.on("status", (e) => {
+  pauseBtn.setAttribute("aria-pressed", String(e.detail.paused)); liveText.textContent = e.detail.text;
+  // A stale page must not look current: say loudly (in words and a heavy border, never colour alone) that the server is unreachable.
+  const down = e.detail.mode === "down";
+  banner.hidden = !down;
+  if (down) banner.textContent = "\u26A0 SERVER UNREACHABLE. The numbers on this page may be out of date. Retrying automatically.";
+});
 const themeSel = h("select", { id: "theme-sel" }, THEMES.map(([v, l]) => h("option", { value: v }, l)));
 themeSel.value = getPref();
 themeSel.addEventListener("change", () => { setPref(themeSel.value); announce(`Theme: ${themeSel.selectedOptions[0].text}`); });
@@ -67,7 +74,7 @@ const timeSel = h("select", { id: "time-sel" }, [["relative", "Relative"], ["abs
 timeSel.value = getTimeMode();
 timeSel.addEventListener("change", () => setTimeMode(timeSel.value));
 const helpBtn = h("button", { type: "button", id: "help-btn", "aria-haspopup": "dialog" }, "Shortcuts (?)");
-const logoutBtn = h("button", { type: "button", hidden: !sessionStorage.getItem("gpurun.loggedin") }, "Log out");
+const logoutBtn = h("button", { type: "button", hidden: true }, "Log out");
 logoutBtn.addEventListener("click", async () => { await logout(); try { sessionStorage.removeItem("gpurun.loggedin"); } catch { /* ignore */ } location.hash = "#/login"; location.reload(); });
 const controls = $("#header-controls");
 controls.append(
@@ -80,6 +87,7 @@ $("#nav-list").append(
   h("li", {}, h("a", { href: "#/", "data-match": "dashboard" }, "Dashboard")),
   h("li", {}, h("a", { href: "#/jobs", "data-match": "jobs" }, "Queue")));
 $("#header-controls").after(liveText);
+$(".site-header").after(banner);
 
 // ---- help dialog and shortcuts
 const dlg = h("dialog", { "aria-labelledby": "help-h", id: "help-dialog" });
@@ -101,6 +109,18 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "n" || e.key === "N") { const b = document.querySelector(e.key === "n" ? ".log-viewer .nav-btn:last-of-type" : ".log-viewer .nav-btn"); if (b && !b.disabled) b.click(); }
 });
 
+// Session first: no API calls (and no 401 noise) when a login is needed.
+let sess = null;
+try { sess = await getSession(); } catch { /* server unreachable: the views show their own error */ }
+const needLogin = Boolean(sess && sess.auth_required && !sess.authenticated);
+logoutBtn.hidden = !(sess && sess.auth_required && sess.authenticated);
+if (needLogin && parseHash().parts[0] !== "login") history.replaceState(null, "", "#/login");
+let lost = false;
+sessionHooks.onLost = () => {
+  if (lost) return; lost = true;
+  live.stop(); logoutBtn.hidden = true;
+  if (parseHash().parts[0] !== "login") location.hash = "#/login";
+};
 route();
-live.start();
+if (needLogin) live.stop(); else live.start();
 refreshTimes();

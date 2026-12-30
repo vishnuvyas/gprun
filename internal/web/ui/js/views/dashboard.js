@@ -72,7 +72,7 @@ export function mountDashboard(main, setup) {
     if (list.contains(active)) return; // never rebuild under the user's focus
     clear(list);
     for (const w of ws) list.append(workerCard(w));
-    wStatus.textContent = ws.length ? `Showing ${plural(ws.length, "worker")} of ${workers.size}.` : "No workers match.";
+    wStatus.textContent = ws.length ? `Showing ${plural(ws.length, "worker")} of ${workers.size}.` : workers.size === 0 ? "No workers have connected to this server yet. Start one with: gpurun client --server HOST:PORT --token-file FILE" : "No workers match these filters.";
   }
   const syncWState = () => { const p = parseHash().params; for (const [k, v, d] of [["wsort", wsort, "name"], ["wq", wfilter, ""], ["wstate", wstate, ""]]) { if (v === d) p.delete(k); else p.set(k, v); } replaceQuery(p); };
   q.addEventListener("input", () => { wfilter = q.value.trim(); syncWState(); renderWorkers(); });

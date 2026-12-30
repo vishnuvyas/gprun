@@ -255,11 +255,14 @@ shaders/*.wgsl       (any extra files are allowed; everything under the tar is e
   "entry": "main.wasm",
   "args": ["-n", "1024"],
   "limits": { "max_memory_pages": 16384, "timeout_seconds": 0, "heartbeat_timeout_seconds": 300, "max_checkpoint_bytes": 1073741824 },
-  "checkpoint": { "supported": false, "min_interval_seconds": 0 }
+  "checkpoint": { "supported": false, "min_interval_seconds": 0 },
+  "eta_hint": { "fixed_seconds": 5, "seconds_per_input_mib": 0.2 }
 }
 ```
 `limits` is optional (defaults: 16384 pages = 1 GiB, no overall time limit, 300 s heartbeat timeout, 1 GiB of `/ckpt`).
-`checkpoint` is optional (default: unsupported; see "Control, pause and checkpoints"). The tar's contents are mounted read-only
+`checkpoint` is optional (default: unsupported; see "Control, pause and checkpoints"). `eta_hint` is optional: the author's rough
+model of the ACTIVE run time (`fixed_seconds + seconds_per_input_mib * input MiB`), used by the server's runtime estimator only
+until it has measurements of the package (DIST.md section 15). The tar's contents are mounted read-only
 in the guest at `/pkg` via WASI preview1 (so the guest reads shaders with `os.ReadFile("/pkg/shaders/x.wgsl")`).
 The guest gets stdout/stderr passed through, args = `[manifest.name] + manifest.args + CLI extra args`,
 no network, no host filesystem. Run model: instantiate and run `_start` to completion.

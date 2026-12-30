@@ -120,6 +120,7 @@ Inputs are staged completely before the guest starts (no lazy fetch in v1).
 gpurun serve   --listen :7070 --data-dir DIR [--worker-token-file F] [--submit-token-file F | --token-file F]
                [--tls-cert F --tls-key F] [--keep-weeks 12] [--reconnect-grace 15m] [--max-attempts 3]
                [--store sqlite|files] [--db-path F] [--db-sync full|normal]        # §12
+               [--history-keep N] [--sjf-tiebreak]                                  # §15
 gpurun db-check (--data-dir DIR | --db FILE) [--quick] [--backup-to FILE]           # §12.7
 gpurun client  --server HOST:PORT [--token-file F | GPURUN_TOKEN] [--name N] [--work-dir DIR]
                [--cpu-slots N|auto] [--reserve-cores K] [--gpu-slots auto|none|0,1] [--list-gpus]
@@ -129,11 +130,12 @@ gpurun submit  --server HOST:PORT [--token-file F] PKG.tar [-- args...]
                [--input GUESTPATH=LOCALFILE]... [--input-dir DIR] [--param k=v]... [--name N] [--label k=v]...
                [--input-shared ROOT:REL[=GUESTPATH]]... [--share ROOT=/local]... [--verify P] [--input-shared-fallback]
                [--require-gpu] [--cpu-slots N] [--priority N] [--worker NAME] [--timeout S] [--heartbeat-timeout S] [--max-output SIZE]
-               [--checkpoint-every D] [--max-checkpoint SIZE] [--wait] [--follow] [--out DIR]
+               [--checkpoint-every D] [--max-checkpoint SIZE] [--expected-duration D] [--wait] [--follow] [--out DIR]
 gpurun jobs    --server ... list [--status S,..] | get ID | watch ID [--from SEQ] | cancel ID | fetch ID --out DIR
                              | priority ID <N|+N|-N|top|bottom>                                          # §13
                              | pause ID [--pause-timeout D] | resume ID | checkpoint ID [--wait D] | checkpoints ID   # §14
 gpurun workers --server ...
+gpurun eta-report --server ... [--package NAME] [--json]                             # §15
 gpurun run     PKG.tar [--in DIR] [--out DIR] [--param k=v]... [existing flags] [-- args]
 ```
 `--server` and the token default from `GPURUN_SERVER` / `GPURUN_TOKEN`. `submit --wait` streams the job's events
@@ -853,3 +855,170 @@ and `checkpoint_committed`.
 - A worker lost *between* local commit and upload loses that checkpoint (the previous one is used).
 - A pause is not persisted across attempts; a hard crash of the server loses nothing but an in-flight request.
 - Exactly-once side effects are not provided: work done after the last checkpoint is redone.
+
+## 15. Runtime estimates (ETA)
+
+A job's runtime is estimated three times over: a **prior** before it runs (from the history of earlier runs), a **live** estimate
+while it runs (from the guest's progress) and, while it is queued, a **queue estimate** of when it will start and finish. Every
+estimate carries its basis, sample count and confidence, and is **unknown** (`?`) rather than invented when an ingredient is
+missing. The code is `internal/eta` (pure functions, tested with synthetic histories); the server wiring is `internal/server/eta.go`.
+
+What is estimated is the **active runtime**: the time the guest ran, from the moment the module was compiled and started to its
+end, **without** queue time, staging, upload, module compilation (a warm compile cache makes it free) and **paused time** (the
+worker subtracts `ctl.PausedTotal()` from a monotonic clock; `JobResult.active_ms` vs `elapsed_ms`).
+
+### 15.1 Features (sent at submit, content-free)
+
+`gpurun submit` fills `JobSpec.eta` (`EtaFeatures`, field 100): package name/version; wasm size and sha256 (same digest = same
+code); a static summary of the wasm read from its sections and one linear scan of the code (function count, the names imported from
+the `gpu` module, memory limits, SIMD / bulk-memory / atomics, `internal/pkg/wasminfo.go`; nothing is compiled); the package's
+`*.wgsl` count, bytes and largest literal `@workgroup_size`; the input count and total bytes (blob sizes, with the lazy and
+shared parts and the number of inputs of unknown size); a hash of the guest args (identity only) and up to 8 numeric features
+(`--param k=3` as `p.k`, `--steps 100` / `--steps=100` as `a.steps`, a bare number as `a<position>`); the requested `cpu_slots` and
+GPU need; and an optional hint: `--expected-duration D` (the whole active runtime) or the manifest's
+`"eta_hint": {"fixed_seconds", "seconds_per_input_mib"}`. The server recomputes the input totals from the blob sizes it verified
+and drops out-of-range values (features never fail a submit). The worker adds node features when the run ends
+(`JobResult.node`: cpu cores, arch, os, and the name/type of the GPU of the job's GPU slot) from which the **worker class**
+(`gpu:Apple M4`, `cpu:arm64/10`) of the run is derived.
+
+**Privacy.** Only sizes, counts, hashes, the package name/version and the numbers above are sent. No file contents, no file
+names beyond what the job already carries, no argument text (a hash) and no parameter values except the numeric ones.
+
+### 15.2 History
+
+Table `run_history` (migration `0002_run_history.sql`, `store.HistoryStore`, sqlite store only): one row per **succeeded** attempt
+that started from scratch (a run resumed from a checkpoint only covers the rest of the work and is skipped): package name and digest,
+wasm sha256, worker class and name, the serialized features, input bytes, `active_ms`, outcome, timestamps, the prior that was
+made for the run (`prior_p50_ms/p80_ms/basis/n`) and the live predictions of the total runtime at 25/50/75 % progress. History
+outlives job retention (`--keep-weeks`); it is pruned to the newest **N per package** (`--history-keep N`, default 200) in the same
+transaction as every insert. The server keeps the history in memory (rebuilt at start) so the scheduler never reads the database.
+**With `--store files` there is no history**: the server logs it once and estimates from hints and the heuristic only (the prior's
+detail says "this server's store keeps no run history"); `eta-report` says there is nothing to report.
+
+### 15.3 The prior (`eta.Predict`)
+
+Methods, best evidence first; each returns `{p50, p80, basis, n_samples, confidence, detail}`:
+
+1. **`history-regression`** - at least 3 runs of the same package (and, when 3 or more share the wasm digest, only those; a
+   worker class with 6 or more runs is modelled alone, otherwise the classes are pooled and the detail says so). Ridge regression
+   (tiny penalty, pure Go) of `log(runtime)` on `log(1 + input bytes)` and on the numeric features present and varying in every
+   run, never more than `n - 3` columns. The fit is accepted only if R-squared >= 0.5 **and** its leave-one-out error is clearly
+   below the plain spread of the runtimes; otherwise it falls back to the **median of the 5 runs with the most similar input size**
+   (`history-same-package`, low/medium confidence, detail says why) or, if nothing varies, the plain median. Percentiles come from the
+   leave-one-out residuals (Student-t at the 80th percentile for n < 25, empirical above), widened by the query's leverage; the
+   error is never reported below 5 % (log scale), and a query outside the range of inputs seen (more than 2x) is marked
+   *extrapolating*, gets confidence low and a wider p80.
+2. **`hint`** - `--expected-duration` or the manifest hint. Its p80 is a flat +50 %, confidence low. **Deliberate deviation from
+   the order of the task description: the hint ranks above the heuristic**, and above one or two earlier runs, because it is an
+   explicit statement about this job while the heuristic is a guess about any job.
+3. **`history-same-package`** with only 1-2 runs: their median, **not scaled** for input size (two points do not make a trend),
+   p80 about 2.5-4x the median, confidence low.
+4. **`heuristic`** - a throughput prior by whether the guest imports the `gpu` module (built in: 20 MiB/s + 2 s for CPU guests,
+   100 MiB/s + 5 s for GPU guests, p80 4.2x), or, once 5 runs of *other* packages of the same kind exist, calibrated on them (median
+   seconds per MiB, p80 from their spread, never narrower than 3x). Always low confidence; the detail says it is an order of
+   magnitude at best.
+5. **`none`** - unknown, with the reason (no history, no hint, no input size to scale by).
+
+Confidence: **high** needs >= 20 runs and a predictive spread <= 25 %; **medium** >= 8 runs and <= 60 %; everything else low
+(extrapolation, 1-2 runs, hints and heuristics are always low).
+
+**Calibration** (`internal/eta/calibration_test.go`, synthetic histories with a known power law and log-normal noise, 2000
+predictions per row): median absolute log error of the p50 is 0.117 / 0.105 / 0.108 / 0.103 for n = 8 / 20 / 50 / 200 with noise
+sigma 0.15 (the irreducible median is 0.101), and the p80 covers **80.1 / 79.6 / 79.1 / 80.4 %** of new runs; with sigma 0.4 coverage is 79.4 % (n = 15) and
+78.4 % (n = 60); with two features (bytes and a numeric parameter) 79.6 %; with no relation between input and runtime the
+regression is rejected 100 % of the time and the nearest-neighbour fallback covers 81 %; stratifying by worker class beats pooling
+by more than 2x when classes differ 4x. The tests fail outside tolerance bands, so a regression of the estimator shows up in CI.
+
+### 15.4 Live ETA (worker)
+
+The worker feeds every guest `heartbeat(step, total)` into `eta.Live` (`runner.Config.OnProgress`; the event log still coalesces
+heartbeats to one per 10 s, this does not) and reports a `JobProgress` to the server every `--progress-interval` (15 s; the
+`client.Config.ProgressInterval`), once when the run starts and at once when the job is paused or resumed. A report has
+`elapsed_active_s`, `fraction` (when the guest reports a total), `remaining_p50_s/p80_s`, `basis`, step/total, `paused_s` and the
+predictions made at 25/50/75 %.
+
+* **Rate**: an EWMA (time constant 60 s of *active* time) of the recent fraction-per-second, so it follows a guest that slows down; a
+  guest that has not advanced for longer than its usual step is read as slowing down (the rate is capped at one step per elapsed
+  time), not as nearly done. The first heartbeat only sets the baseline (a resumed guest may start at 50 %).
+* **Blend** with the server's prior (`JobOffer.eta_prior`, computed for this worker's class): the live rate's weight is
+  `f / (f + 0.05)` (50 % at 5 % progress, 83 % at 25 %, 91 % at 50 %). `basis` is `prior` (no rate yet or no progress reporting:
+  the prior counts down with active time; once the run has outlived the prior's p50 it uses half of what is left of the p80 and
+  past the p80 it admits it does not know), `blend`, or `progress` (weight >= 0.9, or there is no prior). The p80 comes from
+  the variability of the observed rate and is never below the p50.
+* **Active time only**: the clock is monotonic time since the guest started minus the paused time, so a pause neither lowers the
+  measured rate nor shrinks the remaining time (tests: scripted heartbeats with a one-hour pause give exactly the answer of the
+  same run without it; a real pause in the client tests).
+* **Server side** (`onProgressLocked`): validated (finite, in range), stored in the job (`JobInfo.eta.live`, persisted with the
+  record) and an **`eta_revised` event** is emitted for the first usable estimate, when the basis changes, and when the predicted
+  total runtime moved by more than 25 % since the previous event (not on every report). On a requeue the live state is reset.
+* **Limits**: a guest that never calls `heartbeat` with a total (every CPU-only guest without checkpoint support, since only guests
+  holding the `gpu` module can call it) has no live ETA beyond the prior's countdown.
+
+### 15.5 Queue ETA (server)
+
+For QUEUED jobs the server simulates the queue (`eta.SimulateQueue`): running jobs release their slots after their remaining time
+(a fresh live report aged by its age; else the prior minus the elapsed time; paused jobs and jobs with no estimate are *unknown*),
+then the queued jobs are placed in scheduling order (priority, FIFO; §13) each on the eligible worker where it can start earliest
+without delaying the jobs ahead of it (slots per §11: its CPU slots and one GPU slot if it needs one; requirements, labels, pins
+and shares restrict the workers), twice: with median and with p80 durations. `eta_start = [p50, p80]`, `eta_finish = start +
+the job's own prior`. **A start is reported only if no unknown could change it**: a job waiting for slots held by a job of unknown
+length is unknown, and says so; a job with no estimate of its own gets a start but no finish. Confidence is the weakest of the
+estimates that gated the start. The result is `JobInfo.eta.queue` (`QueueEta`; computed on request, never stored).
+Not modelled: the scheduler's reservations for wide jobs, rejection cooldowns, retries, worker loss, and jobs submitted or finishing
+meanwhile (so a high-priority job arriving later pushes everyone back); that is why it is labelled an estimate and why its
+interval is only as good as the runtime estimates behind it.
+
+**`serve --sjf-tiebreak`** (default **off**): among queued jobs of *equal priority*, offer the one with the shorter prior p50 first;
+jobs with no estimate stay FIFO behind the known ones, and a job that has waited over an hour is not overtaken any more
+(starvation guard). Priority always wins; the queue positions, the reasons and the simulation follow the same order. Tested in
+`TestSJFTiebreakOffByDefaultAndWhenOn` and `TestSJFAgingPreventsStarvation`. Estimates are noisy: with the flag on, a badly
+underestimated long job can still delay short ones, so turn it on only if the `eta-report` below looks good.
+
+### 15.6 Accuracy: `gpurun eta-report`
+
+When a job succeeds, the server stores the prior it started with and the live predictions at 25/50/75 % next to the actual active
+time (`run_history`). `gpurun eta-report [--package NAME] [--json]` aggregates them **per package, stage and basis**:
+
+| column | meaning |
+|---|---|
+| `STAGE` | `prior` (the estimate at the start of the run) or `live25/50/75` (live prediction of the *total* runtime at that progress) |
+| `N` | runs scored |
+| `MAPE` | mean of `abs(predicted - actual) / actual` of the median estimate |
+| `BIAS` | mean of `(predicted - actual) / actual`: `+` = estimates too long, `-` = too short |
+| `P80 COVERAGE` | share of runs that finished within the predicted p80 (prior stage; it should be near 80 %) |
+
+Rows with fewer than 10 runs are flagged "few runs: not conclusive". Read it like this: a package whose `history-regression` prior has
+a MAPE of 15 % and coverage near 80 % can be trusted for scheduling; a `heuristic` row is expected to be bad (that is why its
+confidence is low) and tells you when a package needs a hint or more runs; a coverage far below 80 % means the intervals are too
+narrow for that package (an input the features do not capture), far above means they are too wide. The live stages show whether
+the guest's progress reporting is a good predictor of the end (an early `live25` is allowed to be worse than `live75`).
+
+### 15.7 Protocol additions (all additive; field numbers 100+)
+
+| message | fields |
+|---|---|
+| `JobSpec` | `eta: EtaFeatures` (100) |
+| `JobInfo` | `eta: EtaInfo{prior, live, queue, actual_active_s}` (100) |
+| `JobOffer` | `eta_prior: EtaEstimate` (100) |
+| `WorkerMessage` | `progress: JobProgress` (100, in the oneof) |
+| `JobResult` | `active_ms` (100), `node: EtaNode` (101), `marks: EtaMark[]` (102) |
+| `Jobs` | `EtaReport(package) -> rows` |
+
+Old peers ignore the new fields: an old submitter sends no features (the server derives input sizes and keys the history by package
+digest), an old worker sends no progress or `active_ms` (the prior still works; `elapsed_ms`, which includes paused time, is used as the
+active time).
+
+### 15.8 Honest limits
+
+* The prior is only as good as the features: it knows input *size* and a few numeric parameters, not what is in the data. A job whose
+  runtime depends on content (convergence, data-dependent branching) gets a correct median and a wide p80, and a mediocre fit says
+  so (low R-squared, nearest-neighbour fallback).
+* A new package, or one with fewer than 3 runs, gets a hint, 1-2 unscaled runs, or an order-of-magnitude heuristic: low confidence by
+  construction. There is no cross-package learning beyond the heuristic's throughput calibration.
+* History is per server; it is not shared, and a hardware change shows up only after enough runs of the new worker class.
+* The history can be poisoned by a submitter (features are submitter-provided, except the input sizes the server verifies): it
+  affects the estimates of that package only. Treat estimates as advice, never as a quota.
+* Live ETA needs a guest that reports progress with a total; CPU-only guests without checkpoint support cannot call `heartbeat`.
+* A queue estimate is a simulation of the documented rules, not a replay of the scheduler (see 15.5); it can be wrong by a lot when
+  the queue is busy, and is `?` when it cannot be computed.
+* `--store files` keeps no history (15.2).

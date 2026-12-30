@@ -61,6 +61,9 @@ type Config struct {
 	LogsPruned int
 	// SleepPrevented is recorded in run_start (the caller holds the power assertion).
 	SleepPrevented bool
+	// Slots, if set, is recorded in run_start as "slots": what the job holds on its worker
+	// (cpu slot ids, gpu adapter index; see DIST.md section 10).
+	Slots map[string]any
 	// Register overrides how the gpu module is registered (tests). Default DefaultRegister.
 	Register RegisterGPU
 	// FS, if set, adds guest filesystem mounts (e.g. /in, /out, /job, /node) to the module
@@ -145,6 +148,9 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 	}
 	if watchdog {
 		startEvent["guest_heartbeat_timeout_ms"] = hbTimeout.Milliseconds()
+	}
+	if cfg.Slots != nil {
+		startEvent["slots"] = cfg.Slots
 	}
 	rec.Emit("run_start", startEvent)
 

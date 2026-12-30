@@ -60,18 +60,32 @@ func (e *BusyError) Error() string {
 
 // Acquire reserves cpu CPU slots (at least 1) and, if gpu is set, one GPU slot. It either takes
 // everything or nothing. The lowest free slot ids are used.
-func (t *Table) Acquire(cpu int, gpu bool) (*Alloc, error) {
+func (t *Table) Acquire(cpu int, gpu bool) (*Alloc, error) { return t.AcquireFit(cpu, gpu, nil) }
+
+// AcquireFit is Acquire with a filter on the GPU slot: only slots whose adapter index satisfies
+// gpuOK (nil = any) can be given to the job (for example "at least this much buffer memory").
+func (t *Table) AcquireFit(cpu int, gpu bool, gpuOK func(adapter int) bool) (*Alloc, error) {
 	if cpu < 1 {
 		cpu = 1
 	}
+	ok := func(g gpuSlot) bool { return gpuOK == nil || gpuOK(g.adapter) }
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	freeCPU, freeGPU := t.freeLocked()
+	freeCPU, _ := t.freeLocked()
+	freeGPU, fitGPU := 0, 0 // free slots that satisfy the filter; slots that do at all
+	for _, g := range t.gpu {
+		if ok(g) {
+			fitGPU++
+			if g.owner == 0 {
+				freeGPU++
+			}
+		}
+	}
 	if cpu > freeCPU || (gpu && freeGPU == 0) {
 		return nil, &BusyError{
 			NeedCPU: cpu, FreeCPU: freeCPU, TotalCPU: len(t.cpu),
-			NeedGPU: gpu, FreeGPU: freeGPU, TotalGPU: len(t.gpu),
-			Never: cpu > len(t.cpu) || (gpu && len(t.gpu) == 0),
+			NeedGPU: gpu, FreeGPU: freeGPU, TotalGPU: fitGPU,
+			Never: cpu > len(t.cpu) || (gpu && fitGPU == 0),
 		}
 	}
 	t.next++
@@ -87,7 +101,7 @@ func (t *Table) Acquire(cpu int, gpu bool) (*Alloc, error) {
 	}
 	if gpu {
 		for i := range t.gpu {
-			if t.gpu[i].owner == 0 {
+			if t.gpu[i].owner == 0 && ok(t.gpu[i]) {
 				t.gpu[i].owner = a.id
 				a.gpuPos, a.GPUIndex = i, t.gpu[i].adapter
 				break

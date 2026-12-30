@@ -33,6 +33,8 @@ type JobDoc struct {
 
 // GPUDoc describes the GPU in NodeDoc.
 type GPUDoc struct {
+	// Index is the adapter index of the GPU slot this job holds (what `--gpu-slots` selects).
+	Index                      int    `json:"index"`
 	Name                       string `json:"name"`
 	Vendor                     string `json:"vendor"`
 	Backend                    string `json:"backend"`
@@ -45,13 +47,18 @@ type GPUDoc struct {
 
 // NodeDoc is the content of /node/info.json.
 type NodeDoc struct {
-	Name        string            `json:"name"`
-	Hostname    string            `json:"hostname"`
-	OS          string            `json:"os"`
-	Arch        string            `json:"arch"`
-	CPUCores    uint32            `json:"cpu_cores"`
+	Name     string `json:"name"`
+	Hostname string `json:"hostname"`
+	OS       string `json:"os"`
+	Arch     string `json:"arch"`
+	CPUCores uint32 `json:"cpu_cores"` // cores of the machine
+	// CPUSlots is how many CPU slots this job reserved on the worker (job requirements.cpu_slots,
+	// default 1); CPUSlotIDs are their ids in the worker's slot table. Accounting only: the guest
+	// is not pinned to those cores.
+	CPUSlots    uint32            `json:"cpu_slots"`
+	CPUSlotIDs  []int             `json:"cpu_slot_ids"`
 	MemoryBytes uint64            `json:"memory_bytes"`
-	GPU         *GPUDoc           `json:"gpu"` // null when CPU-only
+	GPU         *GPUDoc           `json:"gpu"` // null when the job holds no GPU slot
 	ABIVersion  uint32            `json:"abi_version"`
 	Version     string            `json:"version"`
 	Labels      map[string]string `json:"labels"`

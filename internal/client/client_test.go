@@ -260,9 +260,9 @@ func TestRejects(t *testing.T) {
 	if a := ss.waitAck(t, "ok1"); !a.Accepted {
 		t.Fatalf("valid job rejected: %+v", a)
 	}
-	// (A CPU-only worker cannot instantiate guests that import the gpu module: the job runs and
-	// fails as a guest trap, which is reported normally.)
-	if r := ss.waitResult(t, "ok1"); r.Reason != "guest_trap" || r.Error == "" {
+	// (A job without a GPU slot cannot run a guest that imports the gpu module: it fails with a
+	// message that says what to do.)
+	if r := ss.waitResult(t, "ok1"); r.Reason != "host_error" || !strings.Contains(r.Error, "GPU slot") {
 		t.Errorf("result: %+v", r)
 	}
 }
@@ -637,19 +637,22 @@ func TestEventBackpressure(t *testing.T) {
 func TestConcurrency(t *testing.T) {
 	t.Parallel()
 	f := newFakeServer(t)
-	startWorker(t, f, func(c *Config) { c.MaxJobs = 2 })
+	startWorker(t, f, func(c *Config) { c.MaxJobs = 2 }) // --max-jobs alias: two cpu slots (and the one gpu slot)
 	ss := f.waitSession(t)
-	ss.offer("a", 1, f.spec(t, []string{"sleep", "1500"}, nil, nil))
-	ss.offer("b", 1, f.spec(t, []string{"sleep", "1500"}, nil, nil))
+	if c := ss.hello.Caps; c.CpuSlots != 2 || len(c.GpuSlots) != 1 {
+		t.Fatalf("caps: %+v", c)
+	}
+	// Both cpu-only jobs run at the same time.
+	ss.offer("a", 1, f.slotSpec(t, false, 0, "sleep", "1500"))
+	ss.offer("b", 1, f.slotSpec(t, false, 0, "sleep", "1500"))
 	ss.waitPhase(t, "a", pb.JobPhase_PHASE_RUNNING)
 	ss.waitPhase(t, "b", pb.JobPhase_PHASE_RUNNING)
-	// Both are running at the same time: no result yet.
 	if len(ss.filter(func(m *pb.WorkerMessage) bool { return m.GetResult() != nil })) != 0 {
 		t.Error("a job finished before both were running")
 	}
-	ss.offer("c", 1, f.spec(t, []string{"exit", "0"}, nil, nil))
-	if a := ss.waitAck(t, "c"); a.Accepted {
-		t.Errorf("third job accepted with MaxJobs=2: %+v", a)
+	ss.offer("c", 1, f.slotSpec(t, false, 0, "exit", "0"))
+	if a := ss.waitAck(t, "c"); a.Accepted || !a.SlotsBusy {
+		t.Errorf("third job accepted with 2 cpu slots: %+v", a)
 	}
 	for _, id := range []string{"a", "b"} {
 		if r := ss.waitResult(t, id); r.Reason != "ok" {

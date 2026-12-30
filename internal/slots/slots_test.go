@@ -127,3 +127,27 @@ func TestConcurrentNoOversubscription(t *testing.T) {
 		t.Fatalf("slot leak: free %d/%d cpu %d/%d gpu, held %d", cpu, cpus, gpu, gpus, tb.Held())
 	}
 }
+
+func TestAcquireFitFilter(t *testing.T) {
+	tb := New(4, []int{0, 1}) // adapter 1 is the only "big" one
+	big := func(a int) bool { return a == 1 }
+	a, err := tb.AcquireFit(1, true, big)
+	if err != nil || a.GPUIndex != 1 || a.GPUSlot() != 1 {
+		t.Fatalf("got %+v %v", a, err)
+	}
+	// The small slot is free, but the filter excludes it: busy, not "never".
+	_, err = tb.AcquireFit(1, true, big)
+	var be *BusyError
+	if !errors.As(err, &be) || be.Never || be.FreeGPU != 0 || be.TotalGPU != 1 {
+		t.Fatalf("want busy, got %+v", err)
+	}
+	if _, err = tb.AcquireFit(1, true, func(int) bool { return false }); !errors.As(err, &be) || !be.Never {
+		t.Fatalf("no slot can ever fit: %+v", err)
+	}
+	b, err := tb.Acquire(1, true) // unfiltered takes the small one
+	if err != nil || b.GPUIndex != 0 {
+		t.Fatalf("got %+v %v", b, err)
+	}
+	a.Release()
+	b.Release()
+}

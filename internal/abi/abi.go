@@ -4,12 +4,14 @@ package abi
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/sys"
 
+	"gpurun/internal/ctl"
 	"gpurun/internal/gpu"
 )
 
@@ -23,6 +25,14 @@ const MaxBinds = 64
 // fail-fast mode (sysexits EX_SOFTWARE). A guest can also exit 70 on its own, so callers
 // must use the FatalError captured by InstantiateFailFast, not the code, to tell them apart.
 const ExitCodeGPUError = 70
+
+// Errno values added for the checkpoint imports (SPEC.md "Control and checkpoints"). They never
+// terminate the guest, not even under fail-fast: the guest decides what to do about a failed checkpoint.
+const (
+	ErrnoCkptDisabled = 6 // checkpointing is not enabled for this run
+	ErrnoCkptLimit    = 7 // /ckpt is larger than the checkpoint size limit
+	ErrnoCkptIO       = 8 // storing the checkpoint failed
+)
 
 const (
 	i32 = api.ValueTypeI32
@@ -57,6 +67,22 @@ type state struct {
 
 	obs   Observer // optional guest telemetry sink
 	stats counters
+	ctl   *ctl.Control // optional pause gate, control flags and checkpoint hook
+}
+
+// gated is the set of imports that block while the run is paused. control_poll and last_error
+// never block (a guest must be able to see PAUSE_REQUESTED, and read an error, while pausing).
+func gated(op string) bool { return op != "control_poll" && op != "last_error" }
+
+// stopForContext ends the guest because ctx is done (it was blocked in a pause): like proc_exit,
+// close the module with the exit code wazero would have used, then unwind with sys.ExitError.
+func stopForContext(ctx context.Context, m api.Module) {
+	code := uint32(sys.ExitCodeContextCanceled)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		code = sys.ExitCodeDeadlineExceeded
+	}
+	_ = m.CloseWithExitCode(ctx, code)
+	panic(sys.NewExitError(code))
 }
 
 // abort records the first failure and stops the guest. No-op outside fail-fast mode.
@@ -153,6 +179,12 @@ func instantiate(ctx context.Context, r wazero.Runtime, dev gpu.Device, failFast
 	fn := func(name string, params, results []api.ValueType, f func(ctx context.Context, m api.Module, st []uint64)) {
 		idx := opIndex(name)
 		wrapped := func(ctx context.Context, m api.Module, st []uint64) {
+			if s.ctl != nil && gated(name) {
+				// Pause: block here (not counted as "in call") until resumed or the run ends.
+				if err := s.ctl.Gate(ctx); err != nil {
+					stopForContext(ctx, m)
+				}
+			}
 			start := s.stats.enter(idx)
 			defer s.stats.leave(idx, start) // also runs when abort panics
 			f(ctx, m, st)
@@ -317,6 +349,55 @@ func instantiate(ctx context.Context, r wazero.Runtime, dev gpu.Device, failFast
 				s.obs.Heartbeat(step, total)
 			}
 			st[0] = 0
+		})
+
+	// control_poll() -> flags: host-to-guest signals (ctl.Flag*). Never blocks, never fails.
+	fn("control_poll", nil, []api.ValueType{i32},
+		func(ctx context.Context, m api.Module, st []uint64) {
+			var f uint32
+			if s.ctl != nil {
+				f = s.ctl.Flags()
+			}
+			st[0] = uint64(f)
+		})
+
+	// checkpoint_commit(step i64, meta_ptr i32, meta_len i32) -> errno. Snapshots /ckpt (see
+	// internal/ckpt). Failures return an errno and set last_error but never stop the guest.
+	fn("checkpoint_commit", []api.ValueType{i64, i32, i32}, []api.ValueType{i32},
+		func(ctx context.Context, m api.Module, st []uint64) {
+			step, mptr, mlen := st[0], api.DecodeU32(st[1]), api.DecodeU32(st[2])
+			var meta []byte
+			if mlen > 0 {
+				raw, ok := mem(m, mptr, mlen)
+				if !ok {
+					st[0] = s.bad(ctx, m, "checkpoint_commit", "checkpoint_commit: meta pointer/length out of range")
+					return
+				}
+				meta = append([]byte(nil), raw...) // never keep guest memory past the call
+			}
+			s.abiErr = ""
+			if s.ctl == nil {
+				s.abiErr = ctl.ErrDisabled.Error()
+				st[0] = ErrnoCkptDisabled
+				return
+			}
+			_, err := s.ctl.Commit(ctx, step, meta)
+			if err == nil {
+				st[0] = 0
+				return
+			}
+			s.stats.errors.Add(1)
+			s.abiErr = err.Error()
+			switch {
+			case errors.Is(err, ctl.ErrDisabled):
+				st[0] = ErrnoCkptDisabled
+			case errors.Is(err, ctl.ErrTooLarge):
+				st[0] = ErrnoCkptLimit
+			case errors.Is(err, ctl.ErrBadMeta):
+				st[0] = uint64(gpu.ErrValidation)
+			default:
+				st[0] = ErrnoCkptIO
+			}
 		})
 
 	if _, err := b.Instantiate(ctx); err != nil {

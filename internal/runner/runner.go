@@ -19,6 +19,7 @@ import (
 	"github.com/tetratelabs/wazero/sys"
 
 	"gpurun/internal/abi"
+	"gpurun/internal/ctl"
 	"gpurun/internal/events"
 	"gpurun/internal/gpu"
 	"gpurun/internal/pkg"
@@ -81,6 +82,12 @@ type Config struct {
 	// NoOutputCapture stops the guest's stdout/stderr from being recorded in the event log
 	// (it is still passed through to the terminal). Capture is on whenever Rec is set.
 	NoOutputCapture bool
+	// Control, if set, is the run's control plane (DIST.md section 12): pause/resume, the flags the guest polls
+	// with control_poll and the checkpoint hook. While the guest is blocked in a pause the
+	// timeout and watchdog clocks do not advance and the guest's monotonic clock stands still.
+	// A checkpoint-capable package (manifest checkpoint.supported) on a run without a GPU
+	// still gets the gpu module (with no device) so it can use these imports.
+	Control *ctl.Control
 	// CompilationCache, if set, persists wazero's compiled native code so repeat runs of the
 	// same wasm skip the (hundreds of ms) compile. Nil compiles every run. The caller owns it.
 	CompilationCache wazero.CompilationCache
@@ -137,6 +144,12 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 	}
 	// The guest can only heartbeat through the gpu module, so no module means no watchdog.
 	watchdog := dev != nil && reg != nil && hbTimeout > 0
+	// A checkpointable CPU-only guest still needs the gpu module for control_poll/checkpoint_commit.
+	regDev := dev
+	if regDev == nil && cfg.Control != nil && p.Manifest.Checkpoint.Supported {
+		regDev = gpu.NoDevice()
+	}
+	ctrl := cfg.Control
 
 	args := append([]string{p.Manifest.Name}, p.Manifest.Args...)
 	args = append(args, extraArgs...)
@@ -154,6 +167,9 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 		"pid":             os.Getpid(),
 		"go":              runtime.Version(),
 		"gpu_attached":    dev != nil,
+	}
+	if p.Manifest.Checkpoint.Supported {
+		startEvent["checkpoint_supported"] = true
 	}
 	if watchdog {
 		startEvent["guest_heartbeat_timeout_ms"] = hbTimeout.Milliseconds()
@@ -214,13 +230,23 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 
 	// timeout_seconds 0 = no overall wall-clock limit (the default: jobs may run for hours;
 	// the liveness watchdog is the guard against a stuck guest).
+	// The cap is enforced by timeoutLoop rather than context.WithTimeout so that time the guest
+	// spends paused does not count.
 	var cancel context.CancelFunc
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-	} else {
-		ctx, cancel = context.WithCancel(ctx)
-	}
+	ctx, cancel = context.WithCancel(ctx)
 	defer cancel()
+	var timedOut atomic.Bool
+	if timeout > 0 {
+		stopT, doneT := make(chan struct{}), make(chan struct{})
+		defer func() { close(stopT); <-doneT }()
+		go func() {
+			defer close(doneT)
+			timeoutLoop(ctx, ctrl, start, timeout, stopT, func() { timedOut.Store(true); cancel() })
+		}()
+	}
+	if ctrl != nil && rec != nil {
+		ctrl.Subscribe(func(e ctl.Event) { emitControlEvent(rec, e) })
+	}
 	if cfg.OnRunContext != nil {
 		cfg.OnRunContext(ctx)
 	}
@@ -257,7 +283,11 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 		if !ok {
 			return 0, false
 		}
-		return hbTimeout - now.Sub(ref), true
+		age := now.Sub(ref)
+		if ctrl != nil {
+			age -= ctrl.PausedSince(ref) // the clock stands still while the guest is paused
+		}
+		return hbTimeout - age, true
 	}
 	// gpuProgressAgeMs is how long ago the GPU last completed work (nil if it never has).
 	gpuProgressAgeMs := func(now time.Time) any {
@@ -291,6 +321,15 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 						"elapsed_ms":   float64(elapsed.Microseconds()) / 1e3,
 						"host_heap_mb": float64(ms.HeapAlloc) / (1 << 20),
 					}
+					if ctrl != nil {
+						if pt := ctrl.PausedTotal(); pt > 0 {
+							f["paused_ms"] = pt.Milliseconds()
+							elapsed -= pt
+						}
+						if st := ctrl.State(); st != ctl.Running {
+							f["pause_state"] = st.String()
+						}
+					}
 					if timeout > 0 {
 						f["timeout_remaining_ms"] = (timeout - elapsed).Milliseconds()
 					}
@@ -323,12 +362,15 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 		reason = "host_error"
 		return 1, fmt.Errorf("instantiating WASI: %w", err)
 	}
-	if dev != nil && reg != nil {
+	if regDev != nil && reg != nil {
 		var opts []abi.Option
 		if rec != nil {
 			opts = append(opts, abi.WithObserver(&guestObserver{rec: rec}))
 		}
-		h, err := reg(ctx, rt, dev, opts...)
+		if ctrl != nil {
+			opts = append(opts, abi.WithControl(ctrl))
+		}
+		h, err := reg(ctx, rt, regDev, opts...)
 		if err != nil {
 			reason = "host_error"
 			return 1, fmt.Errorf("registering gpu module: %w", err)
@@ -343,15 +385,22 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 	}
 	rec.Emit("guest_start", map[string]any{"compile_ms": float64(time.Since(start).Microseconds()) / 1e3})
 
+	if ctrl != nil {
+		// A paused guest blocks at its next write, too.
+		stdout, stderr = gatedWriter{ctx, ctrl, stdout}, gatedWriter{ctx, ctrl, stderr}
+	}
 	cfgMod := wazero.NewModuleConfig().
 		WithName(p.Manifest.Name).
 		WithStdin(strings.NewReader("")).
 		WithStdout(stdout).
 		WithStderr(stderr).
 		WithArgs(args...).
-		WithFSConfig(guestFS(p, cfg)).
-		WithSysNanotime().
-		WithSysWalltime()
+		WithFSConfig(guestFS(p, cfg))
+	if ctrl != nil {
+		cfgMod = withPauseClocks(cfgMod, ctx, ctrl)
+	} else {
+		cfgMod = cfgMod.WithSysNanotime().WithSysWalltime()
+	}
 
 	// Heartbeat watchdog. Stage 1: cancel the run context; wazero closes a guest that is
 	// executing wasm at its next safe point. Stage 2: a guest blocked inside a host call
@@ -447,7 +496,7 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 	var ee *sys.ExitError
 	if errors.As(err, &ee) {
 		switch {
-		case ee.ExitCode() == sys.ExitCodeDeadlineExceeded || errors.Is(ctx.Err(), context.DeadlineExceeded):
+		case timedOut.Load() || ee.ExitCode() == sys.ExitCodeDeadlineExceeded || errors.Is(ctx.Err(), context.DeadlineExceeded):
 			reason = "timeout"
 			return 124, fmt.Errorf("timed out after %s", timeout)
 		case ee.ExitCode() == sys.ExitCodeContextCanceled:
@@ -455,9 +504,12 @@ func Run(ctx context.Context, p *pkg.Package, dev gpu.Device, cfg Config, stdout
 			return 130, errors.New("interrupted")
 		}
 		reason = "guest_exit"
+		if ee.ExitCode() == ctl.ExitStopped && ctrl != nil && ctrl.Flags()&ctl.FlagStopRequested != 0 {
+			reason = "stopped" // the guest honored STOP_REQUESTED: exit 75 = stopped for migration/eviction
+		}
 		return int(ee.ExitCode()), nil
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if timedOut.Load() || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		reason = "timeout"
 		return 124, fmt.Errorf("timed out after %s", timeout)
 	}

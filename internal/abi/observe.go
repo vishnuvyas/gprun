@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"sync/atomic"
 	"time"
+
+	"gpurun/internal/ctl"
 )
 
 // Version is the guest ABI version this build implements (bump on any incompatible change to
@@ -65,6 +67,11 @@ type Option func(*state)
 // `log` and `heartbeat` imports exist but are no-ops (they still count in Stats).
 func WithObserver(o Observer) Option { return func(s *state) { s.obs = o } }
 
+// WithControl attaches the run's control plane: control_poll reports its flags, every import except
+// control_poll and last_error blocks while it is paused, and checkpoint_commit calls its committer.
+// Without it control_poll returns 0 and checkpoint_commit fails with ErrnoCkptDisabled.
+func WithControl(c *ctl.Control) Option { return func(s *state) { s.ctl = c } }
+
 // Host is the handle returned by InstantiateFailFast.
 type Host struct{ s *state }
 
@@ -98,7 +105,7 @@ func monoTime(n int64) time.Time { return epoch.Add(time.Duration(n - 1)) } // k
 var opNames = [...]string{
 	"buffer_create", "buffer_write", "buffer_read", "buffer_destroy",
 	"shader_create", "pipeline_create", "dispatch", "sync", "last_error",
-	"log", "heartbeat",
+	"log", "heartbeat", "control_poll", "checkpoint_commit",
 }
 
 func opIndex(name string) int {

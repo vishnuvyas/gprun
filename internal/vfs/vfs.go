@@ -29,12 +29,12 @@ const DefaultMaxFiles = 100000
 
 // Layout is a prepared guest filesystem.
 type Layout struct {
-	in, out, tmp string
-	jobJSON      []byte
-	nodeJSON     []byte
-	created      []string // paths removed by Close
-	closeOnce    sync.Once
-	closeErr     error
+	in, out, tmp, ckpt string
+	jobJSON            []byte
+	nodeJSON           []byte
+	created            []string // paths removed by Close
+	closeOnce          sync.Once
+	closeErr           error
 	// Staged describes how each remote-mode input was placed (same order as Spec.Inputs).
 	Staged []StagedInput
 	lazy   map[string]LazyFile
@@ -173,6 +173,13 @@ func Prepare(s Spec) (ret *Layout, err error) {
 	if err = mk(l.tmp); err != nil {
 		return
 	}
+	l.ckpt = filepath.Join(s.Dir, "ckpt")
+	if err = mk(l.ckpt); err != nil {
+		return
+	}
+	if err = populateCkpt(l.ckpt, s.CkptFiles, s.CkptStore); err != nil {
+		return nil, err
+	}
 	if local {
 		if s.LocalIn != "" {
 			if l.in, err = absDir(s.LocalIn); err != nil {
@@ -301,6 +308,7 @@ func (l *Layout) FS(fc wazero.FSConfig) wazero.FSConfig {
 		WithFSMount(l.inFS(), "/in").
 		WithDirMount(l.out, "/out").
 		WithDirMount(l.tmp, "/tmp").
+		WithDirMount(l.ckpt, "/ckpt").
 		WithFSMount(fstest.MapFS{"spec.json": {Data: l.jobJSON, Mode: 0o444}}, "/job").
 		WithFSMount(fstest.MapFS{"info.json": {Data: l.nodeJSON, Mode: 0o444}}, "/node")
 }
@@ -315,6 +323,52 @@ func (l *Layout) inFS() fs.FS {
 
 // OutDir is the host path of /out.
 func (l *Layout) OutDir() string { return l.out }
+
+// CkptDir is the host path of /ckpt.
+func (l *Layout) CkptDir() string { return l.ckpt }
+
+// populateCkpt copies the files of the checkpoint being resumed into dir. Real copies: the guest
+// is free to modify them, and the blobs in the store must stay intact.
+func populateCkpt(dir string, files []CkptFile, store blobs.Store) error {
+	if len(files) == 0 {
+		return nil
+	}
+	if store == nil {
+		return errors.New("vfs: CkptStore is required to restore /ckpt")
+	}
+	seen := map[string]bool{}
+	for _, f := range files {
+		if err := ValidatePath(f.Path); err != nil {
+			return fmt.Errorf("vfs: checkpoint file %q: %w", f.Path, err)
+		}
+		if seen[f.Path] {
+			return fmt.Errorf("vfs: duplicate checkpoint file %q", f.Path)
+		}
+		seen[f.Path] = true
+		dst := filepath.Join(dir, filepath.FromSlash(f.Path))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return fmt.Errorf("vfs: restoring /ckpt: %w", err)
+		}
+		r, err := store.Open(f.Digest)
+		if err != nil {
+			return fmt.Errorf("vfs: restoring /ckpt/%s: %w", f.Path, err)
+		}
+		w, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			r.Close()
+			return fmt.Errorf("vfs: restoring /ckpt/%s: %w", f.Path, err)
+		}
+		_, err = io.Copy(w, r)
+		r.Close()
+		if cerr := w.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return fmt.Errorf("vfs: restoring /ckpt/%s: %w", f.Path, err)
+		}
+	}
+	return nil
+}
 
 // Collect walks /out and returns its regular files, sorted by path.
 func (l *Layout) Collect(lim CollectLimits) ([]Output, error) {

@@ -4,6 +4,7 @@
 package vfs
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -29,6 +30,26 @@ type JobDoc struct {
 	Submitter string            `json:"submitter"`
 	Limits    Limits            `json:"limits"`
 	Inputs    []string          `json:"inputs"` // paths under /in, sorted
+	// Resume is set when this attempt starts from a checkpoint (DIST.md section 12): /ckpt then holds
+	// that checkpoint's files. Absent on a fresh start (and /ckpt is empty).
+	Resume *ResumeDoc `json:"resume,omitempty"`
+	// Checkpoint tells the guest what checkpointing it gets; absent when the package does not support it.
+	Checkpoint *CheckpointDoc `json:"checkpoint,omitempty"`
+}
+
+// ResumeDoc is /job/spec.json "resume".
+type ResumeDoc struct {
+	CheckpointID string          `json:"checkpoint_id"`
+	Seq          uint64          `json:"seq"`
+	Step         uint64          `json:"step"`
+	Meta         json.RawMessage `json:"meta,omitempty"`
+}
+
+// CheckpointDoc is /job/spec.json "checkpoint".
+type CheckpointDoc struct {
+	MaxBytes           uint64 `json:"max_bytes"`
+	MinIntervalSeconds uint32 `json:"min_interval_seconds"`
+	EverySeconds       uint32 `json:"every_seconds,omitempty"`
 }
 
 // GPUDoc describes the GPU in NodeDoc.
@@ -106,6 +127,17 @@ type Spec struct {
 	// and /out is created under Dir). Inputs must be empty in local mode.
 	LocalIn  string
 	LocalOut string
+
+	// CkptFiles pre-populate /ckpt (a resume): each is copied (never linked: the guest modifies its
+	// files) from CkptStore. /ckpt exists, empty, for every run otherwise.
+	CkptFiles []CkptFile
+	CkptStore blobs.Store
+}
+
+// CkptFile is one file of the checkpoint being resumed.
+type CkptFile struct {
+	Path   string // relative to /ckpt, validated like an input path
+	Digest string
 }
 
 // Output is one collected result file.

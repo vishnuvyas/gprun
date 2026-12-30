@@ -138,6 +138,19 @@ func testWorkerHistory(t *testing.T, s store.Store) {
 		t.Errorf("after update %+v", tot["wA"])
 	}
 
+	// BlobReferenced: package digest (shared by every Rec), an input and an output of a job.
+	ref := wrec("r1", "wR", 0, pb.JobStatus_SUCCEEDED, "refs", false)
+	ref.Spec.Inputs = []*pb.InputFile{{Path: "in", Blob: &pb.BlobRef{Digest: Digest(77), Size: 1}}}
+	ref.Info.Outputs = []*pb.OutputFile{{Path: "out", Blob: &pb.BlobRef{Digest: Digest(78), Size: 1}}}
+	must(t, s.PutJob(ref))
+	for d, want := range map[string]bool{Digest(1): true, Digest(77): true, Digest(78): true, Digest(79): false} {
+		got, err := s.BlobReferenced(d)
+		must(t, err)
+		if got != want {
+			t.Errorf("BlobReferenced(%s) = %v", d[:15], got)
+		}
+	}
+
 	// Concurrent writers and readers under -race.
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {

@@ -582,3 +582,16 @@ func (s *Store) WorkerTotals() (map[string]store.WorkerTotals, error) {
 	}
 	return out, nil
 }
+
+func (s *Store) BlobReferenced(digest string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.jobs {
+		for _, d := range e.digests {
+			if d == digest {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}

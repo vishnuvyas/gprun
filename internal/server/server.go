@@ -43,6 +43,10 @@ type Server struct {
 	blobSvc *blobs.Service
 	eta     *etaState // run history and runtime estimates (eta.go)
 
+	started time.Time // for the dashboard's uptime
+	hub     *hub      // change batches for the web dashboard's live stream (hub.go)
+	web     webState  // caches of the dashboard views (webview.go)
+
 	mu        sync.Mutex
 	jobs      map[string]*job
 	order     []*job // by created time ascending
@@ -76,6 +80,9 @@ func New(cfg Config) (*Server, error) {
 	if !cfg.AllowNoAuth && (cfg.WorkerToken == "" || cfg.SubmitToken == "") {
 		return nil, errors.New("server: WorkerToken and SubmitToken are required unless AllowNoAuth is set")
 	}
+	if cfg.ViewToken != "" && cfg.ViewToken == cfg.WorkerToken {
+		return nil, errors.New("server: ViewToken must differ from WorkerToken (a worker token may not view the dashboard)")
+	}
 	if cfg.StatusInterval <= 0 {
 		cfg.StatusInterval = 15 * time.Second
 	}
@@ -108,7 +115,9 @@ func New(cfg Config) (*Server, error) {
 		jobs: map[string]*job{}, workers: map[string]*worker{}, orphans: map[*job]struct{}{}, migrating: map[*job]struct{}{},
 		sessions: map[*session]struct{}{}, wakeCh: make(chan struct{}, 1), closingCh: make(chan struct{}),
 		blobUse: map[string]time.Time{}, blobDirty: map[string]struct{}{},
+		started: cfg.Now(), hub: newHub(),
 	}
+	s.web.init()
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -136,9 +145,10 @@ func New(cfg Config) (*Server, error) {
 		return fail(err)
 	}
 	s.retain() // startup retention pass
-	s.wg.Add(2)
+	s.wg.Add(3)
 	go s.schedLoop()
 	go s.maintainLoop()
+	go s.hubLoop()
 	s.wake()
 	return s, nil
 }

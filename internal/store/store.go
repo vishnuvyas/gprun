@@ -106,6 +106,9 @@ type Store interface {
 	// ReferencedDigests lists every blob digest referenced by a stored job (package, inputs,
 	// outputs), without duplicates: the blob GC keeps these.
 	ReferencedDigests() ([]string, error)
+	// BlobReferenced reports whether any stored job references the digest (package, input or output):
+	// the web dashboard serves only such blobs.
+	BlobReferenced(digest string) (bool, error)
 
 	// LoadBlobUse returns the recorded last-use time of every blob; TouchBlobs upserts some of
 	// them and ForgetBlobs removes entries.

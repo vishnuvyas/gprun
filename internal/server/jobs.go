@@ -258,6 +258,9 @@ func (s *Server) appendEventLocked(j *job, attempt uint32, js []byte) {
 	j.events = seq
 	close(j.notify)
 	j.notify = make(chan struct{})
+	if !bulkEvent(js) { // guest output and heartbeats do not change anything the dashboard tables show
+		s.hub.markJob(j.id)
+	}
 }
 
 func (s *Server) emitStateLocked(j *job, reason string, extra func(*stateEvent)) {
@@ -297,6 +300,10 @@ func (s *Server) setStatusLocked(j *job, st pb.JobStatus, reason string, extra f
 	}
 	s.emitStateLocked(j, reason, extra)
 	err := s.persistLocked(j)
+	s.hub.markAll(j.id)
+	if isTerminal(st) {
+		s.web.totDirty.Store(true) // after the persist above, so the next totals refresh sees this job
+	}
 	s.log.Info("job state", "job", j.id, "from", old.String(), "to", st.String(), "worker", j.workerName,
 		"attempt", j.attempt, "reason", reason)
 	s.wake()

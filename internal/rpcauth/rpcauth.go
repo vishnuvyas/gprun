@@ -16,6 +16,8 @@
 //	func ClientTLS(caFile, serverName string) (*tls.Config, error)  // caFile "" = system roots
 package rpcauth
 
+import "strings"
+
 const (
 	MetadataKey = "authorization"
 	Scheme      = "Bearer "
@@ -32,4 +34,27 @@ type Role uint8
 const (
 	RoleWorker Role = 1 << iota
 	RoleSubmit
+	// RoleView is read-only access to the web dashboard (internal/web). It grants nothing on the
+	// gRPC services. A submit token may also view (CanView); a worker token may not.
+	RoleView
 )
+
+// CanView reports whether the roles include read access to the dashboard: RoleView or RoleSubmit.
+func (r Role) CanView() bool { return r&(RoleView|RoleSubmit) != 0 }
+
+func (r Role) String() string {
+	var parts []string
+	if r&RoleWorker != 0 {
+		parts = append(parts, "worker")
+	}
+	if r&RoleSubmit != 0 {
+		parts = append(parts, "submit")
+	}
+	if r&RoleView != 0 {
+		parts = append(parts, "view")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "+")
+}

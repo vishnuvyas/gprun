@@ -274,6 +274,7 @@ func (s *Server) onProgressLocked(w *worker, p *pb.JobProgress) {
 	}
 	p.Reported = timestamppb.New(s.now())
 	j.live = p
+	s.hub.markJob(j.id)
 	if p.RemainingKnown {
 		total := p.ElapsedActiveS + p.RemainingP50S
 		first := j.liveEvBasis == ""

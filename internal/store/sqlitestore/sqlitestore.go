@@ -1126,3 +1126,12 @@ func (s *Store) WorkerTotals() (map[string]store.WorkerTotals, error) {
 	}
 	return out, s.wrapErr(rows.Err())
 }
+
+func (s *Store) BlobReferenced(digest string) (bool, error) {
+	var one int
+	err := s.rdb.QueryRow("SELECT 1 FROM job_blobs WHERE digest = ? LIMIT 1", digest).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, s.wrapErr(err)
+}

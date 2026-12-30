@@ -41,6 +41,7 @@ type Server struct {
 	store   blobs.Store
 	tstore  *trackStore
 	blobSvc *blobs.Service
+	eta     *etaState // run history and runtime estimates (eta.go)
 
 	mu       sync.Mutex
 	jobs     map[string]*job
@@ -115,6 +116,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s.db = db
+	s.initEta()
 	fail := func(err error) (*Server, error) {
 		db.Close()
 		return nil, err
@@ -311,6 +313,9 @@ func (s *Server) loadJobs() error {
 			exitCode: info.ExitCode, reason: info.Reason, errMsg: info.Error, outputs: info.Outputs,
 			cancelReq: rec.CancelReq, slots: info.Slots, ckpts: info.Checkpoints, priority: info.Priority, events: rec.Events,
 			notify: make(chan struct{})}
+		if e := info.Eta; e != nil {
+			j.prior, j.live, j.actualActive = e.Prior, e.Live, e.ActualActiveS
+		}
 		if j.status == pb.JobStatus_PAUSING || j.status == pb.JobStatus_PAUSED {
 			// Pause is not a lifecycle status (pause.go): the job is RUNNING and a pause is wanted.
 			j.pause = pauseState{wanted: true, workerPhase: pb.JobPhase_PHASE_PAUSING}

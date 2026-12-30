@@ -31,6 +31,11 @@ func (s *Server) routes() {
 	api("/api/v1/jobs/{id}/preview", s.handlePreview)
 	api("/api/v1/stream", s.handleStream)
 	api("/blobs/{digest}", s.handleBlob)
+	notFound := func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, "not_found", "no such blob")
+	}
+	m.HandleFunc("/blobs", notFound)
+	m.HandleFunc("/blobs/", notFound) // no listing, ever
 	m.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "no such API endpoint")
 	})

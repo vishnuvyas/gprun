@@ -294,16 +294,24 @@ func (l *loginLimiter) success(ip string) {
 	l.mu.Unlock()
 }
 
+// evictLocked drops the least recently seen address that is not locked out; if every one is, the
+// least recently seen of all (the table never grows past maxTracked).
 func (l *loginLimiter) evictLocked(now time.Time) {
-	var oldest string
-	var ot time.Time
+	var oldest, oldestLocked string
+	var ot, olt time.Time
 	for ip, st := range l.byIP {
 		if st.lockedUntil.After(now) {
+			if oldestLocked == "" || st.last.Before(olt) {
+				oldestLocked, olt = ip, st.last
+			}
 			continue
 		}
 		if oldest == "" || st.last.Before(ot) {
 			oldest, ot = ip, st.last
 		}
+	}
+	if oldest == "" {
+		oldest = oldestLocked
 	}
 	if oldest != "" {
 		delete(l.byIP, oldest)
@@ -371,6 +379,10 @@ func sameOrigin(r *http.Request) bool {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		s.ui.ServeHTTP(w, r) // the page itself: the UI's #/login view
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST a token to /login (form field `token` or JSON {\"token\": ...})")
@@ -473,3 +485,10 @@ func safeNext(next string) string {
 	}
 	return next
 }
+
+// decodePayloadForTest and encodeForTest let tests forge cookies without exporting the format.
+func (a *authenticator) decodePayloadForTest(b64 string) ([]byte, error) {
+	return base64.RawURLEncoding.DecodeString(b64)
+}
+
+func encodeForTest(p []byte) string { return base64.RawURLEncoding.EncodeToString(p) }

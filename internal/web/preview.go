@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"path"
 	"strings"
@@ -285,7 +286,7 @@ func (s *Server) handleBlob(w http.ResponseWriter, r *http.Request) {
 	}
 	rs, err := s.srv.OpenViewBlob(digest)
 	switch {
-	case errors.Is(err, server.ErrBlobNotServed), errors.Is(err, blobs.ErrNotFound):
+	case errors.Is(err, server.ErrBlobNotServed), errors.Is(err, blobs.ErrNotFound), errors.Is(err, fs.ErrNotExist):
 		writeErr(w, http.StatusNotFound, "not_found", "no such blob (it is not referenced by a job, or it was garbage-collected)")
 		return
 	case err != nil:

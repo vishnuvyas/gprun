@@ -249,7 +249,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	expired, stopExp := s.expiry(r)
 	defer stopExp()
-	hb := time.NewTicker(15 * time.Second)
+	hb := time.NewTicker(s.cfg.heartbeat())
 	defer hb.Stop()
 	for {
 		if c.dropped.Load() {

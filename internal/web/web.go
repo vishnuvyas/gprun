@@ -45,6 +45,8 @@ type Config struct {
 	LoginFailures   int // failed logins from one address before it is locked out (default 5)
 	LoginWindow     time.Duration
 	LoginLockout    time.Duration // first lockout; doubles per further failure up to 15 min (default 1 min)
+	// Heartbeat is the interval of SSE heartbeat comments (default 15 s).
+	Heartbeat time.Duration
 	// UIDir, when set, serves the UI from this directory instead of the embedded copy (development).
 	UIDir string
 }
@@ -179,4 +181,11 @@ func trimBrackets(h string) string {
 		return h[1 : len(h)-1]
 	}
 	return h
+}
+
+func (c *Config) heartbeat() time.Duration {
+	if c.Heartbeat > 0 {
+		return c.Heartbeat
+	}
+	return 15 * time.Second
 }

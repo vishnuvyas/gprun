@@ -617,4 +617,17 @@ func (s *Server) OpenViewBlob(digest string) (io.ReadSeekCloser, error) {
 
 // HasBlob reports whether the server's store holds the blob (a job's package may have been
 // garbage-collected or never uploaded).
-func (s *Server) HasBlob(digest string) bool { return s.store.Has(digest) }
+func (s *Server) HasBlob(digest string) bool {
+	if !s.store.Has(digest) {
+		return false
+	}
+	rs, err := s.store.Open(digest) // the index can outlive a file removed behind the server's back
+	if err != nil {
+		return false
+	}
+	rs.Close()
+	return true
+}
+
+// DataDir is the server's data directory.
+func (s *Server) DataDir() string { return s.cfg.DataDir }

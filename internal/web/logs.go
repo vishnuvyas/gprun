@@ -562,7 +562,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	expired, stopExp := s.expiry(r)
 	defer stopExp()
-	heartbeat := time.NewTicker(15 * time.Second)
+	heartbeat := time.NewTicker(s.cfg.heartbeat())
 	defer heartbeat.Stop()
 	cur := from
 	for {

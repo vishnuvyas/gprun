@@ -1,0 +1,181 @@
+#!/bin/bash
+# gpurun-install: install a gpurun .deb for the current user only (no root).
+#
+#   ./gpurun-install PATH.deb
+#
+# Extracts the package into ~/.local/share/gpurun/{bin,share}, creates ~/.local/bin symlinks,
+# renders the systemd --user unit, and leaves config/token/worker data untouched. On upgrade of an
+# existing configured install, stops the old service before replacing files and starts it again after.
+# GPURUN_SERVICE_DRYRUN=1 is understood by the invoked gpurun-service (tests).
+set -u
+
+me=${0##*/}
+die() { echo "$me: $*" >&2; exit 1; }
+say() { echo "$me: $*"; }
+
+usage() {
+  cat <<MSG
+usage: $me PATH.deb
+Install the gpurun Debian package for your user only under \$HOME (no root).
+
+  PATH.deb   package produced by 'make pkg-linux-deb' (dist/gpurun_<version>_<arch>.deb)
+
+Files go to ~/.local/share/gpurun/{bin,share}, symlinks to ~/.local/bin/{gpurun,gpurun-service},
+and the systemd user unit to ~/.config/systemd/user/org.gpurun.client.service. Existing
+client.conf, worker.token, logs and ~/.gpurun/worker are never overwritten or removed.
+MSG
+}
+
+case ${1:-} in
+  -h | --help) usage; exit 0 ;;
+esac
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+DEB=$1
+case $DEB in
+  /*) ;;
+  *) DEB="$PWD/$DEB" ;;
+esac
+[ -f "$DEB" ] || die "package not found: $DEB"
+[ -r "$DEB" ] || die "package not readable: $DEB"
+command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is required (install the dpkg package)"
+
+# HOME: trust $HOME when it is a directory we own, else ask the passwd database (same as gpurun-service).
+UID_NUM=$(id -u)
+resolve_home() {
+  local h
+  if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ "$(stat -c %u "$HOME" 2>/dev/null)" = "$UID_NUM" ]; then
+    h=$HOME
+  else
+    h=$(getent passwd "$UID_NUM" 2>/dev/null | cut -d: -f6)
+    [ -n "$h" ] && [ -d "$h" ] || die "cannot determine your home directory"
+  fi
+  while [ "$h" != / ] && [ "${h%/}" != "$h" ]; do h=${h%/}; done
+  printf '%s' "$h"
+}
+HOME_DIR=$(resolve_home)
+export HOME=$HOME_DIR
+
+# XDG base directories (absolute only; a relative or empty value falls back to the spec default).
+XDG_CONFIG_BASE=${XDG_CONFIG_HOME:-}
+case $XDG_CONFIG_BASE in
+  /*) ;;
+  *) XDG_CONFIG_BASE="$HOME_DIR/.config" ;;
+esac
+XDG_STATE_BASE=${XDG_STATE_HOME:-}
+case $XDG_STATE_BASE in
+  /*) ;;
+  *) XDG_STATE_BASE="$HOME_DIR/.local/state" ;;
+esac
+
+PREFIX="$HOME_DIR/.local/share/gpurun"
+BINDIR="$PREFIX/bin"
+SHAREDIR="$PREFIX/share"
+BIN_LINK_DIR="$HOME_DIR/.local/bin"
+CONFIG_DIR="$XDG_CONFIG_BASE/gpurun"
+CONF="$CONFIG_DIR/client.conf"
+
+pkg_name=$(dpkg-deb -f "$DEB" Package 2>/dev/null) || die "not a Debian package: $DEB"
+pkg_version=$(dpkg-deb -f "$DEB" Version 2>/dev/null || true)
+pkg_arch=$(dpkg-deb -f "$DEB" Architecture 2>/dev/null || true)
+[ "$pkg_name" = gpurun ] || die "not a gpurun package: Package is '$pkg_name'"
+host_arch=$(dpkg --print-architecture 2>/dev/null || true)
+if [ -n "$host_arch" ] && [ -n "$pkg_arch" ] && [ "$pkg_arch" != "$host_arch" ] && [ "$pkg_arch" != all ]; then
+  die "package architecture '$pkg_arch' does not match this host ($host_arch)"
+fi
+
+mkdir -p "$PREFIX" || die "cannot create $PREFIX"
+TMP=$(mktemp -d "$PREFIX/.install.XXXXXX") || die "cannot create a temporary directory under $PREFIX"
+cleanup() {
+  rm -rf "$TMP"
+  rmdir "$PREFIX" 2>/dev/null || true
+  return 0
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+dpkg-deb -x "$DEB" "$TMP/root" || die "could not extract $DEB"
+root=$TMP/root
+for f in \
+  usr/bin/gpurun \
+  usr/bin/gpurun-client-launcher \
+  usr/bin/gpurun-service \
+  usr/share/gpurun/client.conf.example \
+  usr/share/gpurun/README.txt \
+  usr/share/gpurun/org.gpurun.client.service.in; do
+  [ -f "$root/$f" ] || die "package payload is missing /$f"
+done
+
+# Detect an existing rootless install and whether it was configured (valid client.conf).
+# On upgrade, stop a configured service before replacing binaries; restart it after if still valid.
+existing=0
+configured=0
+if [ -x "$BINDIR/gpurun-service" ]; then
+  existing=1
+  old_state=$("$BINDIR/gpurun-service" _conf-state 2>/dev/null || true)
+  if [ "$old_state" = ok ]; then configured=1; fi
+fi
+if [ $existing = 1 ] && [ $configured = 1 ]; then
+  say "stopping the existing configured service for upgrade ..."
+  "$BINDIR/gpurun-service" stop || die "could not stop the existing service; no files were replaced"
+fi
+
+copy_atomic() { # SRC DST MODE
+  local src=$1 dst=$2 mode=$3 tmp
+  tmp="$(dirname "$dst")/.$(basename "$dst").new.$$"
+  cp "$src" "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod "$mode" "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+}
+
+mkdir -p "$BINDIR" "$SHAREDIR" || die "cannot create $BINDIR or $SHAREDIR"
+for f in gpurun gpurun-client-launcher gpurun-service; do
+  copy_atomic "$root/usr/bin/$f" "$BINDIR/$f" 755 || die "could not install $BINDIR/$f"
+done
+for f in client.conf.example README.txt org.gpurun.client.service.in; do
+  copy_atomic "$root/usr/share/gpurun/$f" "$SHAREDIR/$f" 644 || die "could not install $SHAREDIR/$f"
+done
+
+# Render the unit (and create the log/unit directories) before configuration so `configure` works
+# immediately, even on a fresh unconfigured install.
+"$BINDIR/gpurun-service" _install-unit || die "could not install the systemd user unit"
+
+# Convenience symlinks in ~/.local/bin (only create/replace links, never a real file).
+mkdir -p "$BIN_LINK_DIR" || die "cannot create $BIN_LINK_DIR"
+for l in gpurun gpurun-service; do
+  t="$BIN_LINK_DIR/$l"
+  if [ ! -e "$t" ] || [ -L "$t" ]; then
+    ln -sfn "$BINDIR/$l" "$t" || die "cannot create symlink $t"
+  else
+    say "warning: kept existing $t (not a symlink)"
+  fi
+done
+
+# Config skeleton: only if absent, never overwrite an existing config or token.
+if [ ! -e "$CONF" ] && [ ! -L "$CONF" ]; then
+  mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
+  tmpconf="$CONFIG_DIR/.client.conf.new.$$"
+  cp "$SHAREDIR/client.conf.example" "$tmpconf" || { rm -f "$tmpconf"; die "cannot create $CONF"; }
+  chmod 600 "$tmpconf" || { rm -f "$tmpconf"; die "cannot chmod $CONF"; }
+  mv -f "$tmpconf" "$CONF" || { rm -f "$tmpconf"; die "cannot write $CONF"; }
+  say "created $CONF"
+fi
+
+if [ $existing = 1 ] && [ $configured = 1 ]; then
+  if "$BINDIR/gpurun-service" start; then
+    say "restarted the configured service"
+  else
+    say "WARNING: installed, but could not restart the service; check: $BINDIR/gpurun-service status"
+  fi
+fi
+
+if [ $existing = 1 ]; then
+  say "upgraded gpurun ${pkg_version:-} to $PREFIX (config, token and ~/.gpurun/worker kept)"
+else
+  say "installed gpurun ${pkg_version:-} to $PREFIX"
+  say "not configured or started. Next:"
+  say "  export PATH=\"$BIN_LINK_DIR:\$PATH\""
+  say "  gpurun-service configure --server HOST:PORT --token-stdin"
+  say "  gpurun-service start"
+fi
+exit 0

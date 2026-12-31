@@ -1312,3 +1312,42 @@ field and type of WEB.md section 4 and that WEB.md and the code mention the same
 (threshold table), `internal/node` (sampler on the host OS), `internal/server` (hub, slow subscriber, health ingestion),
 `internal/store/*` (history queries, plans, concurrency), `internal/rpcauth`, and `cmd/gpurun/web_e2e_test.go` (real server and workers, real guests,
 real HTTP: workers, history, queue order, detail, logs, SSE, Range download).
+
+## 18. macOS service: pkg and launchd
+
+`make pkg-macos` (or `make pkg-macos-universal`) builds `dist/gpurun-<version>-<arch>.pkg`, a package that
+installs the client **for the current user only** (no root) and runs it as a launchd LaunchAgent in the
+`gui/<uid>` domain. Full details, variables, troubleshooting: `packaging/macos/README.md`.
+
+* **Install** (either works without an admin password): double-click, or
+  `installer -pkg dist/gpurun-X-arm64.pkg -target CurrentUserHomeDirectory`. `distribution.xml` allows only the
+  current-user-home domain; the component is `auth="none"`.
+* **Where** (all in the user's home): binary and helpers in `~/Library/Application Support/gpurun/bin/`
+  (`gpurun`, `gpurun-client-launcher`, `gpurun-service`; symlinks in `~/.local/bin`), settings in
+  `.../client.conf` (never overwritten), token `.../worker.token` (0600), plist
+  `~/Library/LaunchAgents/org.gpurun.client.plist` (absolute paths, rendered by postinstall), logs in
+  `~/Library/Logs/gpurun/`, and the worker's work dir stays the client default `~/.gpurun/worker` (section 6/11:
+  worker id, blob cache, spool; kept on upgrade and uninstall).
+* **Configure and run**: a new install is unconfigured and not loaded. `gpurun-service configure --server HOST:PORT
+  --token-stdin [--ca FILE]`, then `gpurun-service start`; also `status`, `stop`, `restart`, `logs [-f]`, `rotate`.
+  `client.conf` keys map to the client flags of section 4/11 (`SERVER`, `TOKEN_FILE`, `CA_FILE`, `INSECURE` for a
+  loopback server only, `NAME`, `CPU_SLOTS`, `RESERVE_CORES`, `GPU_SLOTS`, `WORK_DIR`, `EXTRA_ARGS`); it is parsed
+  without a shell and validated, and a bad file makes the launcher unload its job instead of crash-looping.
+* **Service semantics**: `RunAtLoad`, `KeepAlive{SuccessfulExit=false}`, `ThrottleInterval` 20, `ProcessType`
+  Interactive (no launchd throttling of a compute worker), `Nice` 0, `ExitTimeOut` 60. Section 16.3's drain on
+  SIGTERM (90 s for checkpoint-capable jobs) does not fit: **launchd caps `ExitTimeOut` at 60 s**, so a slower
+  stop is SIGKILLed and the job restarts from its last checkpoint; drain with `workers drain --migrate` before
+  `gpurun-service stop` for a clean hand-over. The client's caffeinate child dies with it (process group not
+  abandoned).
+* **Limits**: runs only while the user is logged in at the console (no login window, no SSH-only sessions, nothing
+  after logout or at boot before login). A root LaunchDaemon is out of scope.
+* **Upgrade**: install the new pkg; a loaded service is stopped before the files are replaced and restarted after
+  if `client.conf` is valid; config, token and `~/.gpurun/worker` are untouched.
+* **Uninstall**: no pkg uninstaller exists on macOS; use `gpurun-service uninstall` (keeps config, token, logs and
+  `~/.gpurun/worker`) or `uninstall --purge` (deletes them too, after confirmation). It also runs
+  `pkgutil --forget org.gpurun.client --volume ~` (user-domain receipts live under the volume `$HOME`, in
+  `~/Library/Receipts`, and are not listed by plain `pkgutil --pkgs`).
+* **Signing**: unsigned by default. `SIGN_IDENTITY_INSTALLER` (productsign), `CODESIGN_IDENTITY` (binary; ad-hoc by
+  default, which launchd accepts), `NOTARIZE=1 NOTARY_PROFILE=name` (notarytool + stapler) are wired and untested.
+  A downloaded unsigned pkg is quarantined: right-click Open, or `xattr -d com.apple.quarantine X.pkg`.
+* **Variables**: `VERSION`, `PKG_ID`, `LAUNCHD_LABEL` (both default `org.gpurun.client`), `MACOS_PKG_DIR`, `MACOS_BUILD_DIR`.

@@ -1,0 +1,27 @@
+# Rendered by `gpurun-service _install-server-unit` (gpurun-install --server): @BINDIR@,
+# @DATA_DIR@, @CONFIG_DIR@, @LOGDIR@, @HOME@ and @XDG_*@ are replaced with absolute paths. Edit
+# the template in /usr/share/gpurun (system install) or ~/.local/share/gpurun/share (rootless
+# install), not the rendered copy in ~/.config/systemd/user: the next package install or
+# `gpurun-service _install-server-unit` overwrites it.
+[Unit]
+Description=gpurun server (@DATA_DIR@)
+
+[Service]
+Type=simple
+ExecStart="@BINDIR@/gpurun" serve --data-dir "@DATA_DIR@" --listen :7070 --http-addr :8080 --allow-plaintext --worker-token-file "@CONFIG_DIR@/worker.token" --submit-token-file "@CONFIG_DIR@/submit.token" --view-token-file "@CONFIG_DIR@/view.token"
+WorkingDirectory=@HOME@
+Environment="HOME=@HOME@"
+Environment="XDG_CONFIG_HOME=@XDG_CONFIG_HOME@"
+Environment="XDG_STATE_HOME=@XDG_STATE_HOME@"
+Environment="PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# Restart after a crash, kill -9 or non-zero exit, but not after a clean exit 0.
+Restart=on-failure
+RestartSec=20
+
+# systemd opens these with O_APPEND, so copy-truncate rotation is safe.
+StandardOutput=append:@LOGDIR@/server.out.log
+StandardError=append:@LOGDIR@/server.err.log
+
+[Install]
+WantedBy=default.target

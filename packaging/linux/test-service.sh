@@ -27,7 +27,8 @@ install_tree() { # home
   mkdir -p "$h/.local/share/gpurun/bin" "$h/.local/share/gpurun/share" "$h/.local/bin"
   cp "$SRC/gpurun-client-launcher" "$SRC/gpurun-service" "$h/.local/share/gpurun/bin/"
   chmod 755 "$h/.local/share/gpurun/bin/gpurun-client-launcher" "$h/.local/share/gpurun/bin/gpurun-service"
-  cp "$SRC/client.conf.example" "$SRC/README.txt" "$SRC/org.gpurun.client.service.in" "$h/.local/share/gpurun/share/"
+  cp "$SRC/client.conf.example" "$SRC/README.txt" "$SRC/org.gpurun.client.service.in" \
+    "$SRC/org.gpurun.server.service.in" "$h/.local/share/gpurun/share/"
   cat >"$h/.local/share/gpurun/bin/gpurun" <<'EOF'
 #!/bin/bash
 echo "fake-gpurun $*"
@@ -200,12 +201,26 @@ assert_eq "$(sha "$TOKEN")" "$token_before" "token changed after control char co
 leftovers=$(find "$CONF_DIR" -maxdepth 1 -type f ! -name client.conf ! -name worker.token)
 [ -z "$leftovers" ] || fail "temp files left after failed set_key: $leftovers"
 
-# INSECURE=1 is only allowed for loopback servers
-expect_rc 1 "configure insecure non-loopback" \
+# Explicit plaintext (--insecure) is allowed for remote servers on trusted LAN/VPN networks.
+cp "$CONF" "$ROOT/loopback.conf"
+expect_rc 0 "configure insecure non-loopback" \
   "$SVC" configure --server gpu.example.com:7070 --insecure --no-start
-assert_contains "$RETURN_OUT" "only allowed for a loopback SERVER" "configure insecure message"
-assert_eq "$(sha "$CONF")" "$conf_before" "config changed after insecure remote configure"
+assert_contains "$RETURN_OUT" "wrote $CONF" "configure remote insecure output"
+grep -Fqx 'SERVER="gpu.example.com:7070"' "$CONF" || fail "remote configure missing SERVER"
+grep -Fqx 'INSECURE="1"' "$CONF" || fail "remote configure missing INSECURE"
 assert_eq "$(sha "$TOKEN")" "$token_before" "token changed after insecure remote configure"
+run_ok "conf-state remote insecure" "$SVC" _conf-state
+assert_eq "$RETURN_OUT" "ok" "conf-state remote insecure"
+run_ok "launcher check remote insecure" "$LAUNCHER" --check
+assert_contains "$RETURN_OUT" "client --server gpu.example.com:7070" "launcher remote insecure server"
+assert_contains "$RETURN_OUT" "--insecure" "launcher remote insecure flag"
+# INSECURE=1 still cannot be combined with a CA (TLS is mutually exclusive).
+expect_rc 1 "configure insecure with CA" \
+  "$SVC" configure --server gpu.example.com:7070 --insecure --ca "$ROOT/no-such-ca.pem" --no-start
+assert_contains "$RETURN_OUT" "CA_FILE and INSECURE=1 contradict" "configure insecure CA message"
+cp "$ROOT/loopback.conf" "$CONF"
+chmod 600 "$CONF"
+assert_eq "$(sha "$CONF")" "$conf_before" "restored loopback config hash"
 
 # invalid config reports invalid from _conf-state and status, without changing config mode
 cp "$CONF" "$ROOT/valid.conf"
@@ -331,7 +346,7 @@ assert_no_file "$H/.local/bin/gpurun-service"
 # ---- fallback paths when XDG_CONFIG_HOME / XDG_STATE_HOME are unset ------------------------------
 H2="$ROOT/home-fallback"
 install_tree "$H2"
-env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u GPURUN_CONF HOME="$H2" GPURUN_SERVICE_DRYRUN=1 \
+env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u GPURUN_CONF HOME="$H2" GPURUN_SERVICE_DRYRUN=1 \
   "$H2/.local/share/gpurun/bin/gpurun-service" _install-unit
 FALLBACK_UNIT="$H2/.config/systemd/user/org.gpurun.client.service"
 assert_file "$FALLBACK_UNIT"
@@ -339,6 +354,188 @@ grep -Fq "Environment=\"GPURUN_CONF=$H2/.config/gpurun/client.conf\"" "$FALLBACK
 grep -Fq "Environment=\"XDG_CONFIG_HOME=$H2/.config\"" "$FALLBACK_UNIT" || fail "fallback XDG_CONFIG_HOME in unit"
 grep -Fq "Environment=\"XDG_STATE_HOME=$H2/.local/state\"" "$FALLBACK_UNIT" || fail "fallback XDG_STATE_HOME in unit"
 grep -Fq "StandardOutput=append:$H2/.local/state/gpurun/client.out.log" "$FALLBACK_UNIT" || fail "fallback state path in unit"
+env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u GPURUN_CONF HOME="$H2" GPURUN_SERVICE_DRYRUN=1 \
+  "$H2/.local/share/gpurun/bin/gpurun-service" _install-server-unit
+FALLBACK_SERVER_UNIT="$H2/.config/systemd/user/org.gpurun.server.service"
+assert_file "$FALLBACK_SERVER_UNIT"
+grep -Fq "ExecStart=\"$H2/.local/share/gpurun/bin/gpurun\" serve --data-dir \"$H2/.local/share/gpurun/server\"" "$FALLBACK_SERVER_UNIT" ||
+  fail "fallback server data path in unit"
+grep -Fq "Environment=\"HOME=$H2\"" "$FALLBACK_SERVER_UNIT" || fail "fallback server HOME in unit"
+grep -Fq "StandardOutput=append:$H2/.local/state/gpurun/server.out.log" "$FALLBACK_SERVER_UNIT" ||
+  fail "fallback server state path in unit"
+
+# ---- rootless server unit, tokens, local worker config, info, uninstall --purge -------------------
+HS="$ROOT/home server~tilde"
+install_tree "$HS"
+export HOME="$HS"
+export XDG_CONFIG_HOME="$HS/xdg config"
+export XDG_STATE_HOME="$HS/xdg state"
+export XDG_DATA_HOME="$HS/xdg data"
+unset GPURUN_CONF GPURUN_PKG_VERSION
+S_BINDIR="$HS/.local/share/gpurun/bin"
+S_SVC="$S_BINDIR/gpurun-service"
+S_LAUNCHER="$S_BINDIR/gpurun-client-launcher"
+S_CONF_DIR="$XDG_CONFIG_HOME/gpurun"
+S_CONF="$S_CONF_DIR/client.conf"
+S_WORKER_TOKEN="$S_CONF_DIR/worker.token"
+S_SUBMIT_TOKEN="$S_CONF_DIR/submit.token"
+S_VIEW_TOKEN="$S_CONF_DIR/view.token"
+S_INFO="$S_CONF_DIR/server-info.txt"
+S_LOGDIR="$XDG_STATE_HOME/gpurun"
+S_UNIT_DIR="$XDG_CONFIG_HOME/systemd/user"
+S_SERVER_UNIT="$S_UNIT_DIR/org.gpurun.server.service"
+S_CLIENT_UNIT="$S_UNIT_DIR/org.gpurun.client.service"
+S_SERVER_DATA="$XDG_DATA_HOME/gpurun/server"
+
+run_ok "server _install-server-unit" "$S_SVC" _install-server-unit
+assert_file "$S_SERVER_UNIT"
+assert_file "$S_SERVER_DATA"
+for needle in \
+  "ExecStart=\"$S_BINDIR/gpurun\" serve --data-dir \"$S_SERVER_DATA\" --listen :7070 --http-addr :8080 --allow-plaintext --worker-token-file \"$S_CONF_DIR/worker.token\" --submit-token-file \"$S_CONF_DIR/submit.token\" --view-token-file \"$S_CONF_DIR/view.token\"" \
+  "WorkingDirectory=$HS" \
+  "Environment=\"HOME=$HS\"" \
+  "Environment=\"XDG_CONFIG_HOME=$XDG_CONFIG_HOME\"" \
+  "Environment=\"XDG_STATE_HOME=$XDG_STATE_HOME\"" \
+  "Restart=on-failure" \
+  "RestartSec=20" \
+  "StandardOutput=append:$S_LOGDIR/server.out.log" \
+  "StandardError=append:$S_LOGDIR/server.err.log" \
+  "WantedBy=default.target"; do
+  grep -Fq -- "$needle" "$S_SERVER_UNIT" || fail "server unit missing: $needle"
+done
+
+# Existing worker token value is preserved (and permissive mode repaired to 0600); missing
+# submit/view are generated, all mode 0600.
+mkdir -p "$S_CONF_DIR"
+printf 'preexisting-worker-token\n' >"$S_WORKER_TOKEN"
+chmod 644 "$S_WORKER_TOKEN"
+online=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+case $online in '' | *[!0-9]* | 0) online=1 ;; esac
+EXPECTED_CPU=$((online / 2))
+[ "$EXPECTED_CPU" -ge 1 ] || EXPECTED_CPU=1
+run_ok "server _server-setup" "$S_SVC" _server-setup
+setup_out=$RETURN_OUT
+assert_contains "$setup_out" "warn" "server setup token mode repair warning"
+assert_contains "$setup_out" "repaired token file mode" "server setup token mode repair message"
+assert_contains "$setup_out" "created $S_CONF (local CPU worker, CPU_SLOTS=$EXPECTED_CPU, GPU_SLOTS=none)" "server setup config message"
+assert_eq "$(cat "$S_WORKER_TOKEN")" "preexisting-worker-token" "server setup overwrote worker token"
+for f in "$S_WORKER_TOKEN" "$S_SUBMIT_TOKEN" "$S_VIEW_TOKEN"; do
+  assert_file "$f"
+  assert_eq "$(stat -c %a "$f")" "600" "server token mode $f"
+done
+assert_eq "$(stat -c %a "$S_CONF")" "600" "server config mode"
+grep -Fqx 'SERVER="127.0.0.1:7070"' "$S_CONF" || fail "server config SERVER"
+grep -Fqx 'INSECURE="1"' "$S_CONF" || fail "server config INSECURE"
+grep -Fqx 'NAME="local-cpu"' "$S_CONF" || fail "server config NAME"
+grep -Fqx "CPU_SLOTS=\"$EXPECTED_CPU\"" "$S_CONF" || fail "server config CPU_SLOTS"
+grep -Fqx 'GPU_SLOTS="none"' "$S_CONF" || fail "server config GPU_SLOTS"
+run_ok "server local config launcher check" "$S_LAUNCHER" --check
+assert_contains "$RETURN_OUT" "OK: " "server local launcher check"
+assert_file "$S_INFO"
+assert_eq "$(stat -c %a "$S_INFO")" "600" "server-info mode"
+submit_val=$(cat "$S_SUBMIT_TOKEN")
+view_val=$(cat "$S_VIEW_TOKEN")
+assert_contains "$(cat "$S_INFO")" "preexisting-worker-token" "server-info worker token"
+assert_contains "$(cat "$S_INFO")" "$submit_val" "server-info submit token"
+assert_contains "$(cat "$S_INFO")" "$view_val" "server-info view token"
+assert_contains "$(cat "$S_INFO")" ":7070" "server-info gRPC"
+assert_contains "$(cat "$S_INFO")" "http://" "server-info dashboard URL"
+assert_contains "$(cat "$S_INFO")" ":8080" "server-info dashboard"
+assert_contains "$(cat "$S_INFO")" "gpurun-service configure --server " "server-info configure"
+assert_contains "$(cat "$S_INFO")" ":7070 --insecure --token-stdin" "server-info insecure token stdin"
+while IFS= read -r info_line || [ -n "$info_line" ]; do
+  [ -z "$info_line" ] && continue
+  assert_contains "$setup_out" "$info_line" "server-info line printed by setup"
+done <"$S_INFO"
+
+# Re-running setup preserves tokens/config (only info is refreshed).
+printf '# user marker stays across server re-runs\n' >>"$S_CONF"
+s_conf_before=$(sha "$S_CONF")
+s_worker_before=$(sha "$S_WORKER_TOKEN")
+s_submit_before=$(sha "$S_SUBMIT_TOKEN")
+s_view_before=$(sha "$S_VIEW_TOKEN")
+run_ok "server setup rerun" "$S_SVC" _server-setup
+assert_not_contains "$RETURN_OUT" "created $S_CONF" "server setup rerun created config"
+assert_eq "$(sha "$S_CONF")" "$s_conf_before" "server setup rerun changed config"
+assert_eq "$(sha "$S_WORKER_TOKEN")" "$s_worker_before" "server setup rerun changed worker token"
+assert_eq "$(sha "$S_SUBMIT_TOKEN")" "$s_submit_before" "server setup rerun changed submit token"
+assert_eq "$(sha "$S_VIEW_TOKEN")" "$s_view_before" "server setup rerun changed view token"
+
+run_ok "server _start-server" "$S_SVC" _start-server
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user daemon-reload" "server start daemon-reload"
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user enable org.gpurun.server.service" "server start enable"
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.server.service" "server start start"
+run_ok "server _stop-server" "$S_SVC" _stop-server
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user stop org.gpurun.server.service" "server stop"
+
+# Existing invalid client.conf is preserved with a clear warning, not overwritten or started.
+HINV="$ROOT/home invalid server config~"
+install_tree "$HINV"
+mkdir -p "$HINV/xdg config/gpurun"
+INV_CONF="$HINV/xdg config/gpurun/client.conf"
+printf 'SERVER=not-a-host\n' >"$INV_CONF"
+chmod 600 "$INV_CONF"
+inv_conf_before=$(sha "$INV_CONF")
+run_ok "server setup keeps invalid config" env HOME="$HINV" XDG_CONFIG_HOME="$HINV/xdg config" \
+  XDG_STATE_HOME="$HINV/xdg state" XDG_DATA_HOME="$HINV/xdg data" GPURUN_SERVICE_DRYRUN=1 \
+  "$HINV/.local/share/gpurun/bin/gpurun-service" _server-setup
+assert_contains "$RETURN_OUT" "WARNING: kept existing invalid $INV_CONF" "invalid config warning"
+assert_contains "$RETURN_OUT" "local worker was not configured or started" "invalid config local worker warning"
+assert_eq "$(sha "$INV_CONF")" "$inv_conf_before" "server setup changed invalid config"
+assert_file "$HINV/xdg config/gpurun/worker.token"
+assert_file "$HINV/xdg config/gpurun/submit.token"
+assert_file "$HINV/xdg config/gpurun/view.token"
+assert_file "$HINV/xdg config/gpurun/server-info.txt"
+run_ok "server invalid config state" env HOME="$HINV" XDG_CONFIG_HOME="$HINV/xdg config" \
+  XDG_STATE_HOME="$HINV/xdg state" XDG_DATA_HOME="$HINV/xdg data" GPURUN_SERVICE_DRYRUN=1 \
+  "$HINV/.local/share/gpurun/bin/gpurun-service" _conf-state
+assert_eq "$RETURN_OUT" "invalid" "server invalid config remains invalid"
+
+# Missing server template must fail cleanly.
+HNT="$ROOT/home no server template"
+install_tree "$HNT"
+rm -f "$HNT/.local/share/gpurun/share/org.gpurun.server.service.in"
+expect_rc 1 "missing server template" env HOME="$HNT" XDG_CONFIG_HOME="$HNT/xdg config" \
+  XDG_STATE_HOME="$HNT/xdg state" XDG_DATA_HOME="$HNT/xdg data" GPURUN_SERVICE_DRYRUN=1 \
+  "$HNT/.local/share/gpurun/bin/gpurun-service" _install-server-unit
+assert_contains "$RETURN_OUT" "template org.gpurun.server.service.in is missing" "missing server template message"
+
+# Non-purge uninstall removes server unit too but keeps server tokens/info/data/logs.
+mkdir -p "$S_SERVER_DATA" "$S_LOGDIR"
+printf 'server-data\n' >"$S_SERVER_DATA/marker"
+printf 'server-out\n' >"$S_LOGDIR/server.out.log"
+printf 'server-err\n' >"$S_LOGDIR/server.err.log"
+# Restore server unit for the uninstall test (it is still there from _install-server-unit).
+assert_file "$S_SERVER_UNIT"
+run_ok "server uninstall" "$S_SVC" uninstall
+assert_contains "$RETURN_OUT" "uninstalled org.gpurun.server.service" "server uninstall message"
+assert_contains "$RETURN_OUT" "kept your data" "server uninstall keep message"
+assert_no_file "$S_SERVER_UNIT"
+assert_no_file "$S_CLIENT_UNIT"
+assert_no_file "$S_BINDIR"
+assert_file "$S_CONF"
+assert_file "$S_WORKER_TOKEN"
+assert_file "$S_SUBMIT_TOKEN"
+assert_file "$S_VIEW_TOKEN"
+assert_file "$S_INFO"
+assert_file "$S_SERVER_DATA/marker"
+assert_file "$S_LOGDIR/server.out.log"
+
+install_tree "$HS"
+run_ok "server uninstall --purge --yes" "$S_SVC" uninstall --purge --yes
+assert_contains "$RETURN_OUT" "purged configuration, token, logs and ~/.gpurun/worker" "server purge message"
+assert_no_file "$S_CONF"
+assert_no_file "$S_WORKER_TOKEN"
+assert_no_file "$S_SUBMIT_TOKEN"
+assert_no_file "$S_VIEW_TOKEN"
+assert_no_file "$S_INFO"
+assert_no_file "$S_CONF_DIR"
+assert_no_file "$S_LOGDIR"
+assert_no_file "$S_SERVER_DATA"
+assert_no_file "$XDG_DATA_HOME/gpurun"
+assert_no_file "$S_BINDIR"
+assert_no_file "$S_SERVER_UNIT"
+assert_no_file "$S_CLIENT_UNIT"
 
 # ---- system install mode (/usr/bin from a .deb) using a user-namespace overlay --------------------
 SYSTEM_T="$ROOT/system overlay"
@@ -362,7 +559,8 @@ echo "fake-gpurun $*"
 EOF
 chmod 755 /usr/bin/gpurun
 mkdir -p /usr/share/gpurun
-cp "$SRC/client.conf.example" "$SRC/README.txt" "$SRC/org.gpurun.client.service.in" /usr/share/gpurun/
+cp "$SRC/client.conf.example" "$SRC/README.txt" "$SRC/org.gpurun.client.service.in" \
+  "$SRC/org.gpurun.server.service.in" /usr/share/gpurun/
 
 H="$T/home system"
 mkdir -p "$H"

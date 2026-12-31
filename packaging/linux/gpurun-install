@@ -1,11 +1,13 @@
 #!/bin/bash
 # gpurun-install: install a gpurun .deb for the current user only (no root).
 #
-#   ./gpurun-install PATH.deb
+#   ./gpurun-install [--server] PATH.deb
 #
 # Extracts the package into ~/.local/share/gpurun/{bin,share}, creates ~/.local/bin symlinks,
-# renders the systemd --user unit, and leaves config/token/worker data untouched. On upgrade of an
-# existing configured install, stops the old service before replacing files and starts it again after.
+# renders the systemd --user unit(s), and preserves config/token/server data/worker data. On
+# upgrade of an existing active install, stops the old service(s) before replacing files and starts
+# them again after. With --server, also sets up the server + local CPU worker (tokens, client.conf,
+# server unit, info); an unset client.conf skeleton is replaced with the local worker config.
 # GPURUN_SERVICE_DRYRUN=1 is understood by the invoked gpurun-service (tests).
 set -u
 
@@ -15,22 +17,33 @@ say() { echo "$me: $*"; }
 
 usage() {
   cat <<MSG
-usage: $me PATH.deb
+usage: $me [--server] PATH.deb
 Install the gpurun Debian package for your user only under \$HOME (no root).
 
+  --server   also install/start the gpurun server on :7070/:8080 plus a local CPU worker
   PATH.deb   package produced by 'make pkg-linux-deb' (dist/gpurun_<version>_<arch>.deb)
 
 Files go to ~/.local/share/gpurun/{bin,share}, symlinks to ~/.local/bin/{gpurun,gpurun-service},
-and the systemd user unit to ~/.config/systemd/user/org.gpurun.client.service. Existing
-client.conf, worker.token, logs and ~/.gpurun/worker are never overwritten or removed.
+and systemd user unit(s) to ~/.config/systemd/user. Existing valid client.conf, worker/submit/view
+tokens, logs, server data and ~/.gpurun/worker are preserved. With --server, an unset client.conf
+skeleton is replaced with the local CPU worker config; an invalid client.conf is kept with a warning.
 MSG
 }
 
-case ${1:-} in
-  -h | --help) usage; exit 0 ;;
-esac
-[ $# -eq 1 ] || { usage >&2; exit 2; }
-DEB=$1
+SERVER_MODE=0
+DEB=""
+for arg in "$@"; do
+  case $arg in
+    --server) SERVER_MODE=1 ;;
+    -h | --help) usage; exit 0 ;;
+    -*) echo "$me: unknown option: $arg" >&2; usage >&2; exit 2 ;;
+    *)
+      [ -z "$DEB" ] || { usage >&2; exit 2; }
+      DEB=$arg
+      ;;
+  esac
+done
+[ -n "$DEB" ] || { usage >&2; exit 2; }
 case $DEB in
   /*) ;;
   *) DEB="$PWD/$DEB" ;;
@@ -74,6 +87,8 @@ SHAREDIR="$PREFIX/share"
 BIN_LINK_DIR="$HOME_DIR/.local/bin"
 CONFIG_DIR="$XDG_CONFIG_BASE/gpurun"
 CONF="$CONFIG_DIR/client.conf"
+UNIT_DIR="$XDG_CONFIG_BASE/systemd/user"
+SERVER_UNIT="$UNIT_DIR/org.gpurun.server.service"
 
 pkg_name=$(dpkg-deb -f "$DEB" Package 2>/dev/null) || die "not a Debian package: $DEB"
 pkg_version=$(dpkg-deb -f "$DEB" Version 2>/dev/null || true)
@@ -106,9 +121,13 @@ for f in \
   usr/share/gpurun/org.gpurun.client.service.in; do
   [ -f "$root/$f" ] || die "package payload is missing /$f"
 done
+if [ $SERVER_MODE = 1 ]; then
+  [ -f "$root/usr/share/gpurun/org.gpurun.server.service.in" ] || die "package payload is missing /usr/share/gpurun/org.gpurun.server.service.in"
+fi
 
 # Detect an existing rootless install and whether it was configured (valid client.conf).
-# On upgrade, stop a configured service before replacing binaries; restart it after if still valid.
+# Also detect an existing server unit so upgrades stop/restart the running server too.
+# On upgrade, stop a configured service (and active server) before replacing binaries; restart after.
 existing=0
 configured=0
 if [ -x "$BINDIR/gpurun-service" ]; then
@@ -116,9 +135,23 @@ if [ -x "$BINDIR/gpurun-service" ]; then
   old_state=$("$BINDIR/gpurun-service" _conf-state 2>/dev/null || true)
   if [ "$old_state" = ok ]; then configured=1; fi
 fi
+existing_server=0
+server_active_before=0
+if [ -e "$SERVER_UNIT" ]; then
+  existing_server=1
+  if [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then
+    server_active_before=1
+  elif [ -x "$BINDIR/gpurun-service" ] && "$BINDIR/gpurun-service" _server-active >/dev/null 2>&1; then
+    server_active_before=1
+  fi
+fi
 if [ $existing = 1 ] && [ $configured = 1 ]; then
   say "stopping the existing configured service for upgrade ..."
   "$BINDIR/gpurun-service" stop || die "could not stop the existing service; no files were replaced"
+fi
+if [ $server_active_before = 1 ]; then
+  say "stopping the existing server service for upgrade ..."
+  "$BINDIR/gpurun-service" _stop-server || die "could not stop the existing server service; no files were replaced"
 fi
 
 copy_atomic() { # SRC DST MODE
@@ -136,10 +169,17 @@ done
 for f in client.conf.example README.txt org.gpurun.client.service.in; do
   copy_atomic "$root/usr/share/gpurun/$f" "$SHAREDIR/$f" 644 || die "could not install $SHAREDIR/$f"
 done
+if [ -f "$root/usr/share/gpurun/org.gpurun.server.service.in" ]; then
+  copy_atomic "$root/usr/share/gpurun/org.gpurun.server.service.in" "$SHAREDIR/org.gpurun.server.service.in" 644 ||
+    die "could not install $SHAREDIR/org.gpurun.server.service.in"
+fi
 
 # Render the unit (and create the log/unit directories) before configuration so `configure` works
 # immediately, even on a fresh unconfigured install.
 "$BINDIR/gpurun-service" _install-unit || die "could not install the systemd user unit"
+if [ $SERVER_MODE = 1 ] || [ $existing_server = 1 ]; then
+  "$BINDIR/gpurun-service" _install-server-unit || die "could not install the server systemd user unit"
+fi
 
 # Convenience symlinks in ~/.local/bin (only create/replace links, never a real file).
 mkdir -p "$BIN_LINK_DIR" || die "cannot create $BIN_LINK_DIR"
@@ -152,25 +192,63 @@ for l in gpurun gpurun-service; do
   fi
 done
 
-# Config skeleton: only if absent, never overwrite an existing config or token.
-if [ ! -e "$CONF" ] && [ ! -L "$CONF" ]; then
-  mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
-  tmpconf="$CONFIG_DIR/.client.conf.new.$$"
-  cp "$SHAREDIR/client.conf.example" "$tmpconf" || { rm -f "$tmpconf"; die "cannot create $CONF"; }
-  chmod 600 "$tmpconf" || { rm -f "$tmpconf"; die "cannot chmod $CONF"; }
-  mv -f "$tmpconf" "$CONF" || { rm -f "$tmpconf"; die "cannot write $CONF"; }
-  say "created $CONF"
+# Server setup generates missing tokens and a local CPU worker client.conf, writes/prints
+# server-info.txt. Client-only installs keep the config skeleton behavior (only if absent).
+if [ $SERVER_MODE = 1 ]; then
+  "$BINDIR/gpurun-service" _server-setup || die "could not configure the rootless server"
+else
+  # Config skeleton: only if absent, never overwrite an existing config or token.
+  if [ ! -e "$CONF" ] && [ ! -L "$CONF" ]; then
+    mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
+    tmpconf="$CONFIG_DIR/.client.conf.new.$$"
+    cp "$SHAREDIR/client.conf.example" "$tmpconf" || { rm -f "$tmpconf"; die "cannot create $CONF"; }
+    chmod 600 "$tmpconf" || { rm -f "$tmpconf"; die "cannot chmod $CONF"; }
+    mv -f "$tmpconf" "$CONF" || { rm -f "$tmpconf"; die "cannot write $CONF"; }
+    say "created $CONF"
+  fi
 fi
 
-if [ $existing = 1 ] && [ $configured = 1 ]; then
+# Start a fresh server install; on upgrade restart the server only if it was active before.
+server_should_start=0
+if [ $server_active_before = 1 ]; then
+  server_should_start=1
+elif [ $SERVER_MODE = 1 ] && [ $existing_server = 0 ]; then
+  server_should_start=1
+fi
+client_should_start=0
+if [ $SERVER_MODE = 1 ]; then
+  state_after=$("$BINDIR/gpurun-service" _conf-state 2>/dev/null || true)
+  if [ "$state_after" = ok ]; then client_should_start=1; fi
+elif [ $existing = 1 ] && [ $configured = 1 ]; then
+  client_should_start=1
+fi
+
+if [ $server_should_start = 1 ]; then
+  if "$BINDIR/gpurun-service" _start-server; then
+    say "started the server service"
+  else
+    say "WARNING: installed, but could not start the server service; check: systemctl --user status org.gpurun.server.service"
+  fi
+fi
+if [ $client_should_start = 1 ]; then
   if "$BINDIR/gpurun-service" start; then
-    say "restarted the configured service"
+    if [ $SERVER_MODE = 1 ] && { [ $existing = 0 ] || [ $configured = 0 ]; }; then
+      say "started the local worker client service"
+    else
+      say "restarted the configured service"
+    fi
   else
     say "WARNING: installed, but could not restart the service; check: $BINDIR/gpurun-service status"
   fi
 fi
 
-if [ $existing = 1 ]; then
+if [ $SERVER_MODE = 1 ]; then
+  if [ $existing = 1 ] || [ $existing_server = 1 ]; then
+    say "upgraded gpurun ${pkg_version:-} to $PREFIX (server tokens, config and data kept)"
+  else
+    say "installed gpurun ${pkg_version:-} to $PREFIX (server + local CPU worker)"
+  fi
+elif [ $existing = 1 ]; then
   say "upgraded gpurun ${pkg_version:-} to $PREFIX (config, token and ~/.gpurun/worker kept)"
 else
   say "installed gpurun ${pkg_version:-} to $PREFIX"

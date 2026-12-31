@@ -52,6 +52,19 @@ is_loaded() {
   launchctl print "$TARGET" >/dev/null 2>&1
 }
 
+# `launchctl bootout` returns as soon as it has sent SIGTERM: the job stays visible to `launchctl print`
+# (state = SIGTERMed) until the client has exited, 0.2 s when idle, up to ExitTimeOut (60 s) while it drains a
+# running job. A `start` or `restart` in that window used to kickstart the dying job and then lose it
+# ("started" but not loaded). Wait (at most $1 seconds) until it is really gone.
+wait_unloaded() {
+  local n=$(( $1 * 5 ))
+  while is_loaded; do
+    n=$((n - 1)); [ "$n" -gt 0 ] || return 1
+    sleep 0.2
+  done
+  return 0
+}
+
 # sets CONF_STATE (ok | unset | invalid) and CONF_MSG (the launcher's last message); not run in a
 # subshell, so the variables survive
 CONF_STATE="" CONF_MSG=""
@@ -105,6 +118,8 @@ do_start() {
   need_configured
   [ -f "$PLIST" ] || install_agent
   if is_disabled; then lc enable "$TARGET" >/dev/null 2>&1; fi
+  # a job that is still being torn down (bootout sent SIGTERM, the client is draining) must finish first
+  if is_loaded && launchctl print "$TARGET" 2>/dev/null | grep -q '^	state = SIGTERMed'; then wait_unloaded 70 || die "$LABEL is still shutting down after 70 s"; fi
   if is_loaded; then
     lc kickstart "$TARGET" || die "kickstart failed"
   else
@@ -128,6 +143,7 @@ do_stop() {
   if is_loaded; then
     say "stopping $LABEL (launchd waits at most 60 s for the client to drain) ..."
     lc bootout "$TARGET" || die "bootout failed"
+    wait_unloaded 70 || say "warning: launchd still shows $LABEL after 70 s (the client may be stuck in its shutdown)"
     say "stopped"
   else
     say "$LABEL is not loaded"

@@ -11,6 +11,8 @@ ExecStart="@BINDIR@/gpurun-client-launcher"
 WorkingDirectory=@SUPPORT@
 Environment="HOME=@HOME@"
 Environment="GPURUN_CONF=@CONF@"
+Environment="XDG_CONFIG_HOME=@XDG_CONFIG_HOME@"
+Environment="XDG_STATE_HOME=@XDG_STATE_HOME@"
 Environment="PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 # Restart after a crash, kill -9 or non-zero exit, but not after a clean exit 0. Exit 78 (EX_CONFIG)

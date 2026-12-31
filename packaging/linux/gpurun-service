@@ -122,7 +122,7 @@ unit_escape() { # string -> for a double-quoted systemd unit value
 }
 
 install_unit() {
-  local tpl p tmp e_bindir e_support e_home e_logdir e_conf
+  local tpl p tmp e_bindir e_support e_home e_logdir e_conf e_xdg_config e_xdg_state
   find_support_file org.gpurun.client.service.in || die "template org.gpurun.client.service.in is missing (reinstall the package)"
   tpl=$REPLY
   mkdir -p "$UNIT_DIR" "$LOGDIR" || die "cannot create $UNIT_DIR or $LOGDIR"
@@ -132,13 +132,17 @@ install_unit() {
   e_home=$(unit_escape "$HOME_DIR")
   e_logdir=$(unit_escape "$LOGDIR")
   e_conf=$(unit_escape "$CONF")
+  e_xdg_config=$(unit_escape "$XDG_CONFIG_BASE")
+  e_xdg_state=$(unit_escape "$XDG_STATE_BASE")
   P_BINDIR=$e_bindir P_SUPPORT=$e_support P_HOME=$e_home P_LOGDIR=$e_logdir P_CONF=$e_conf \
+    P_XDG_CONFIG=$e_xdg_config P_XDG_STATE=$e_xdg_state \
     awk '
       function rep(s, k, v,   i, out) { out = ""; while ((i = index(s, k)) > 0) { out = out substr(s, 1, i - 1) v; s = substr(s, i + length(k)) } return out s }
       { l = $0
         l = rep(l, "@BINDIR@", ENVIRON["P_BINDIR"]); l = rep(l, "@SUPPORT@", ENVIRON["P_SUPPORT"])
         l = rep(l, "@HOME@", ENVIRON["P_HOME"]); l = rep(l, "@LOGDIR@", ENVIRON["P_LOGDIR"])
-        l = rep(l, "@CONF@", ENVIRON["P_CONF"]); print l }' "$tpl" >"$tmp" || { rm -f "$tmp"; die "rendering the systemd unit failed"; }
+        l = rep(l, "@CONF@", ENVIRON["P_CONF"]); l = rep(l, "@XDG_CONFIG_HOME@", ENVIRON["P_XDG_CONFIG"])
+        l = rep(l, "@XDG_STATE_HOME@", ENVIRON["P_XDG_STATE"]); print l }' "$tpl" >"$tmp" || { rm -f "$tmp"; die "rendering the systemd unit failed"; }
   chmod 644 "$tmp" && mv -f "$tmp" "$UNIT" || { rm -f "$tmp"; die "cannot install $UNIT"; }
 }
 
@@ -174,6 +178,7 @@ do_restart() {
   need_configured
   [ -f "$UNIT" ] || install_unit
   systemctl_user daemon-reload || die "systemctl daemon-reload failed"
+  systemctl_user enable "$UNIT_NAME" 2>/dev/null || die "systemctl enable failed"
   systemctl_user restart "$UNIT_NAME" || die "systemctl restart failed"
   say "restarted $UNIT_NAME"
 }
@@ -268,7 +273,17 @@ del_key() { # file key
   K=$2 awk '{ if (match($0, "^[ \t]*" ENVIRON["K"] "[ \t]*=")) next; print }' "$1" >"$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; die "cannot update $1"; }
 }
 
+# temp files created by configure; removed if it fails or exits early
+CONFIGURE_TMP=()
+cleanup_configure_tmp() {
+  local f
+  for f in "${CONFIGURE_TMP[@]}"; do [ -n "$f" ] && rm -f "$f"; done
+  CONFIGURE_TMP=()
+}
+
 do_configure() {
+  CONFIGURE_TMP=()
+  trap cleanup_configure_tmp EXIT
   local server="" token_file="" token_stdin=0 ca="" name="" cpu="" gpu="" reserve="" tlsname="" insecure="" notoken="" start=ask
   while [ $# -gt 0 ]; do
     case $1 in
@@ -310,12 +325,14 @@ do_configure() {
     [ -n "$t" ] || die "configure: --token-stdin got no token"
     case $t in *[[:cntrl:]]*) die "configure: the token has control characters" ;; esac
     ttmp=$(umask 077 && mktemp "$default_token.XXXXXX") || die "cannot write $default_token"
-    printf '%s\n' "$t" >"$ttmp" && chmod 600 "$ttmp" || { rm -f "$ttmp"; die "cannot write $default_token"; }
+    CONFIGURE_TMP+=("$ttmp")
+    printf '%s\n' "$t" >"$ttmp" && chmod 600 "$ttmp" || die "cannot write $default_token"
   fi
 
   local work vcheck
-  work=$(mktemp "$CONF.XXXXXX") || { [ -n "$ttmp" ] && rm -f "$ttmp"; die "cannot write next to $CONF"; }
-  cp "$CONF" "$work" || { rm -f "$work" "$ttmp"; die "cannot read $CONF"; }
+  work=$(mktemp "$CONF.XXXXXX") || die "cannot write next to $CONF"
+  CONFIGURE_TMP+=("$work")
+  cp "$CONF" "$work" || die "cannot read $CONF"
   [ -n "$server" ] && set_key "$work" SERVER "$server"
   if [ -n "$token_file" ]; then set_key "$work" TOKEN_FILE "$token_file"; del_key "$work" NO_TOKEN; fi
   if [ $token_stdin = 1 ]; then del_key "$work" TOKEN_FILE; del_key "$work" NO_TOKEN; fi
@@ -332,27 +349,36 @@ do_configure() {
   # the config points at its default path, so validate against the pending temp token instead.
   vcheck=$work
   if [ $token_stdin = 1 ]; then
-    vcheck=$(mktemp "$CONF.check.XXXXXX") || { rm -f "$work" "$ttmp"; die "cannot write next to $CONF"; }
-    cp "$work" "$vcheck" || { rm -f "$work" "$vcheck" "$ttmp"; die "cannot prepare configuration check"; }
+    vcheck=$(mktemp "$CONF.check.XXXXXX") || die "cannot write next to $CONF"
+    CONFIGURE_TMP+=("$vcheck")
+    cp "$work" "$vcheck" || die "cannot prepare configuration check"
     set_key "$vcheck" TOKEN_FILE "$ttmp"
   fi
   local msg
   if ! msg=$("$LAUNCHER" --check --conf "$vcheck" 2>&1); then
-    rm -f "$work" "$ttmp"
-    [ "$vcheck" != "$work" ] && rm -f "$vcheck"
     echo "$msg" >&2
     die "configure: the result is not a valid configuration; $CONF was not changed"
   fi
-  [ "$vcheck" != "$work" ] && rm -f "$vcheck"
-  chmod 600 "$work" || { rm -f "$work" "$ttmp"; die "cannot chmod $work"; }
-  mv -f "$work" "$CONF" || { rm -f "$work" "$ttmp"; die "cannot replace $CONF"; }
+  chmod 600 "$work" || die "cannot chmod $work"
+  mv -f "$work" "$CONF" || die "cannot replace $CONF"
   if [ $token_stdin = 1 ]; then
-    mv -f "$ttmp" "$default_token" || { rm -f "$ttmp"; die "cannot write $default_token"; }
+    mv -f "$ttmp" "$default_token" || die "cannot write $default_token"
     say "wrote $default_token (mode 600)"
   fi
   say "wrote $CONF"
-  echo "  ${msg#OK: }" | sed "s|$HOME_DIR|~|g"
-  [ -f "$UNIT" ] || install_unit
+  cleanup_configure_tmp
+  trap - EXIT
+  # Re-check the committed files so the printed command names the final token path, not the temp one.
+  if ! msg=$("$LAUNCHER" --check --conf "$CONF" 2>&1); then
+    echo "$msg" >&2
+    die "configure: committed configuration failed validation"
+  fi
+  local shown=${msg#OK: }
+  shown=${shown//"$HOME_DIR"/"~"}
+  echo "  $shown"
+  # Always refresh the unit: it embeds this configure environment's XDG paths, which must match the
+  # config/token/log directories chosen above even if a fresh-install unit exists from another env.
+  install_unit
   if [ $start = ask ]; then
     start=no
     if [ -t 0 ] && [ -t 1 ]; then
@@ -424,6 +450,7 @@ MSG
 
   if [ $purge = 1 ]; then
     rm -rf "$LOGDIR" "$HOME_DIR/.gpurun/worker" "$CONFIG_DIR"
+    [ "$INSTALL_MODE" = rootless ] && rmdir "$SUPPORT" 2>/dev/null
     rmdir "$HOME_DIR/.gpurun" "$XDG_CONFIG_BASE/gpurun" "$UNIT_DIR" "$XDG_CONFIG_BASE/systemd" 2>/dev/null
     say "purged configuration, token, logs and ~/.gpurun/worker"
   else

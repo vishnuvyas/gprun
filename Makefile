@@ -156,13 +156,20 @@ clean-pkg-macos:
 # at run time, e.g. libvulkan1 + mesa-vulkan-drivers). Standard FHS .deb for sudo apt install.
 # GO_IMAGE is shared with the Docker Vulkan targets above (make build-linux-vulkan); pkg-linux-deb
 # compiles natively on a Linux host with gcc and dpkg-deb.
-LINUX_ARCH ?= $(shell dpkg --print-architecture 2>/dev/null || echo amd64)
+LINUX_HOST_ARCH := $(shell dpkg --print-architecture 2>/dev/null || uname -m | sed -e 's/^x86_64$$/amd64/' -e 's/^aarch64$$/arm64/')
+LINUX_ARCH ?= $(LINUX_HOST_ARCH)
 LINUX_PKG_DIR ?= dist
 LINUX_BUILD_DIR ?= build/linux
 LINUX_LDFLAGS = -X main.version=$(VERSION)
 
 linux-check:
 	@[ "$$(uname -s)" = Linux ] || { echo "pkg-linux builds a Debian package: run it on Linux"; exit 1; }
+	@host="$$(dpkg --print-architecture 2>/dev/null || printf '%s' "$(LINUX_HOST_ARCH)")"; \
+	  if [ "$(LINUX_ARCH)" != "$$host" ]; then \
+	    echo "pkg-linux-deb: LINUX_ARCH=$(LINUX_ARCH) does not match host architecture $$host; this target builds a native binary only" >&2; \
+	    echo "  build on a $(LINUX_ARCH) host/container, or set LINUX_ARCH=$$host" >&2; \
+	    exit 1; \
+	  fi
 	@command -v gcc >/dev/null || { echo "pkg-linux-deb needs gcc (cgo): apt install build-essential"; exit 1; }
 	@command -v dpkg-deb >/dev/null || { echo "pkg-linux-deb needs dpkg-deb: apt install dpkg"; exit 1; }
 
@@ -170,7 +177,7 @@ pkg-linux: pkg-linux-deb
 
 pkg-linux-deb: linux-check generate
 	@mkdir -p $(LINUX_BUILD_DIR) $(LINUX_PKG_DIR)
-	CGO_ENABLED=1 go build -ldflags "$(LINUX_LDFLAGS)" -o $(LINUX_BUILD_DIR)/gpurun-$(LINUX_ARCH) ./cmd/gpurun
+	CGO_ENABLED=1 GOOS=linux GOARCH=$(LINUX_ARCH) go build -ldflags "$(LINUX_LDFLAGS)" -o $(LINUX_BUILD_DIR)/gpurun-$(LINUX_ARCH) ./cmd/gpurun
 	BIN=$(LINUX_BUILD_DIR)/gpurun-$(LINUX_ARCH) OUT=$(LINUX_PKG_DIR)/gpurun_$(VERSION)_$(LINUX_ARCH).deb \
 	  VERSION=$(VERSION) PKG_ID=$(PKG_ID) ARCH=$(LINUX_ARCH) WORK=$(LINUX_BUILD_DIR)/deb \
 	  bash packaging/linux/build-deb.sh

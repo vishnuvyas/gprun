@@ -13,6 +13,14 @@ umask 022
 
 die() { echo "build-deb: $*" >&2; exit 1; }
 
+# PKG_ID and VERSION are substituted into shell assignments in gpurun-service, so reject shell
+# metacharacters (and path separators in VERSION) before staging anything.
+case $PKG_ID in
+  '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) die "PKG_ID must match [A-Za-z0-9][A-Za-z0-9._-]*, got '$PKG_ID'" ;;
+esac
+case $VERSION in
+  '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._+~:-]*) die "VERSION must start with a letter or digit and contain only A-Za-z0-9 . _ + ~ : -, got '$VERSION'" ;;
+esac
 [ -f "$BIN" ] || die "BIN not found: $BIN"
 [ -x "$BIN" ] || die "BIN is not executable: $BIN"
 command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is required (apt install dpkg)"
@@ -62,7 +70,7 @@ cat >"$root/usr/share/doc/gpurun/copyright" <<'EOF'
 This package was built from the gpurun source tree.
 
 Copyright: gpurun authors
-License: see the gpurun source repository for the project license terms.
+License: no explicit license file is present in the gpurun source tree; see the project repository for license terms.
 EOF
 chmod 644 "$root/usr/share/doc/gpurun/copyright"
 

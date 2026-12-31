@@ -6,6 +6,7 @@
 set -eu
 
 SRC=$(cd "$(dirname "$0")" && pwd -P)
+REPO_ROOT=$(cd "$SRC/../.." && pwd -P)
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/gpurun-linux-install-test.XXXXXX")
 trap 'rm -rf "$ROOT"' EXIT
 
@@ -86,6 +87,24 @@ build_deb "$FAKE1" "$DEB1" 1.2.3-test "$ROOT/work1"
 assert_contains "$RETURN_OUT" "built $DEB1 (gpurun 1.2.3-test $HOST_ARCH" "build-deb output"
 build_deb "$FAKE2" "$DEB2" v1.2.4-test "$ROOT/work2"
 assert_contains "$RETURN_OUT" "built $DEB2 (gpurun 1.2.4-test $HOST_ARCH" "build-deb version sanitize"
+
+# ---- reject shell metacharacters in PKG_ID / VERSION before substituting scripts ----------------
+BAD_OUT="$ROOT/out/bad-inject.deb"
+expect_rc 1 "reject unsafe PKG_ID" env \
+  BIN="$FAKE1" OUT="$BAD_OUT" VERSION=1.0.0 PKG_ID='org.bad;touch /tmp/pwned' ARCH="$HOST_ARCH" WORK="$ROOT/workbadid" \
+  bash "$SRC/build-deb.sh"
+assert_contains "$RETURN_OUT" "PKG_ID must match" "unsafe PKG_ID message"
+assert_no_file "$BAD_OUT"
+expect_rc 1 "reject unsafe VERSION" env \
+  BIN="$FAKE1" OUT="$BAD_OUT" VERSION='1.0.0;touch /tmp/pwned' PKG_ID=org.gpurun.client ARCH="$HOST_ARCH" WORK="$ROOT/workbadver" \
+  bash "$SRC/build-deb.sh"
+assert_contains "$RETURN_OUT" "VERSION must start" "unsafe VERSION message"
+assert_no_file "$BAD_OUT"
+expect_rc 1 "reject leading-shell VERSION" env \
+  BIN="$FAKE1" OUT="$BAD_OUT" VERSION='$(touch /tmp/pwned)' PKG_ID=org.gpurun.client ARCH="$HOST_ARCH" WORK="$ROOT/workbadver2" \
+  bash "$SRC/build-deb.sh"
+assert_contains "$RETURN_OUT" "VERSION must start" "leading-shell VERSION message"
+assert_no_file "$BAD_OUT"
 
 # ---- dpkg-deb -I metadata and dpkg-deb -c FHS payload -------------------------------------------
 info=$(dpkg-deb -I "$DEB1")
@@ -183,7 +202,10 @@ export FAKE_GPURUN_PATH="$BINDIR/gpurun"
 unset GPURUN_SERVICE_DRYRUN GPURUN_CONF GPURUN_PKG_VERSION
 
 : >"$SLOG"
-run_ok "fresh install" "$SRC/gpurun-install" "$DEB1"
+OUTSIDE="$ROOT/outside-tmp"
+mkdir -p "$OUTSIDE"
+run_ok "fresh install" env TMPDIR="$OUTSIDE" "$SRC/gpurun-install" "$DEB1"
+assert_eq "$(find "$OUTSIDE" -mindepth 1 | wc -l | tr -d ' ')" "0" "fresh install wrote outside HOME/TMPDIR"
 assert_contains "$RETURN_OUT" "installed gpurun 1.2.3-test to $PREFIX" "fresh install message"
 assert_contains "$RETURN_OUT" "not configured or started" "fresh install unconfigured"
 assert_not_contains "$RETURN_OUT" "stopping the existing" "fresh install must not stop anything"
@@ -330,7 +352,7 @@ run_ok "dryrun upgrade" env HOME="$HD" XDG_CONFIG_HOME="$HD/.config" XDG_STATE_H
 assert_contains "$RETURN_OUT" "[dry-run] systemctl --user stop org.gpurun.client.service" "dryrun upgrade stop"
 assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.client.service" "dryrun upgrade start"
 
-# ---- error handling: not a deb, bad args --------------------------------------------------------
+# ---- error handling: not a deb, bad args, unresolvable HOME -------------------------------------
 expect_rc 2 "missing argument" "$SRC/gpurun-install"
 assert_contains "$RETURN_OUT" "usage:" "missing argument usage"
 printf 'not a deb\n' >"$ROOT/bad.deb"
@@ -344,5 +366,30 @@ if [ "$HOST_ARCH" != arm64 ]; then
   expect_rc 1 "wrong architecture" "$SRC/gpurun-install" "$DEBBAD"
   assert_contains "$RETURN_OUT" "does not match this host" "wrong architecture message"
 fi
+
+# ---- failed HOME resolution must abort, not continue with empty HOME_DIR ------------------------
+NOGETENT="$ROOT/nogetent"
+mkdir -p "$NOGETENT"
+cat >"$NOGETENT/getent" <<'EOS'
+#!/bin/bash
+exit 1
+EOS
+chmod 755 "$NOGETENT/getent"
+expect_rc 1 "gpurun-service HOME failure" \
+  env -u HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME PATH="$NOGETENT:$PATH" "$SRC/gpurun-service" version
+assert_contains "$RETURN_OUT" "cannot determine your home directory" "service HOME failure message"
+expect_rc 1 "gpurun-install HOME failure" \
+  env -u HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME PATH="$NOGETENT:$PATH" "$SRC/gpurun-install" "$DEB1"
+assert_contains "$RETURN_OUT" "cannot determine your home directory" "installer HOME failure message"
+
+# ---- Makefile LINUX_ARCH guard and GOARCH wiring ------------------------------------------------
+run_ok "make linux-check host arch" make -s -C "$REPO_ROOT" linux-check LINUX_ARCH="$HOST_ARCH"
+WRONG_ARCH=arm64
+[ "$HOST_ARCH" = arm64 ] && WRONG_ARCH=amd64
+expect_rc 2 "make pkg-linux-deb wrong arch" make -s -C "$REPO_ROOT" pkg-linux-deb LINUX_ARCH="$WRONG_ARCH"
+assert_contains "$RETURN_OUT" "does not match host architecture" "Makefile wrong-arch message"
+assert_no_file "$REPO_ROOT/dist/gpurun_$(git -C "$REPO_ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)_${WRONG_ARCH}.deb"
+run_ok "make dry-run GOARCH" make -s -n -C "$REPO_ROOT" pkg-linux-deb LINUX_ARCH="$HOST_ARCH"
+assert_contains "$RETURN_OUT" "GOARCH=$HOST_ARCH go build" "Makefile GOARCH wiring"
 
 echo "PASS: linux deb build and rootless install tests"

@@ -1364,8 +1364,10 @@ details, variables and troubleshooting: `packaging/linux/README.md`.
   `packaging/linux/build-deb.sh` stages the FHS root and runs `dpkg-deb --build --root-owner-group`,
   verifying the result with `dpkg-deb -I`/`-c`. Variables: `VERSION`, `PKG_ID` (embedded identifier,
   default `org.gpurun.client`; Debian `Package:` is always `gpurun`), `LINUX_ARCH` (default
-  `dpkg --print-architecture`), `LINUX_PKG_DIR` (`dist`), `LINUX_BUILD_DIR` (`build/linux`), and
-  `GO_IMAGE` for the Docker Vulkan targets. `make clean-pkg-linux` removes the Linux build/outputs.
+  `dpkg --print-architecture`; must match the host architecture because the target builds a native
+  binary and `linux-check` fails clearly otherwise), `LINUX_PKG_DIR` (`dist`),
+  `LINUX_BUILD_DIR` (`build/linux`), and `GO_IMAGE` for the Docker Vulkan targets.
+  `make clean-pkg-linux` removes the Linux build/outputs.
   The control file's `Version` is sanitised for Debian (leading `v` before a digit dropped, otherwise
   a valid `0~...` form); the file name keeps `VERSION` verbatim.
 * **Payload (FHS)**: `/usr/bin/{gpurun,gpurun-client-launcher,gpurun-service}`,

@@ -26,7 +26,8 @@ resolve_home() {
   while [ "$h" != / ] && [ "${h%/}" != "$h" ]; do h=${h%/}; done
   printf '%s' "$h"
 }
-HOME_DIR=$(resolve_home)
+HOME_DIR=$(resolve_home) || exit 1
+[ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ] || die "cannot determine your home directory"
 export HOME=$HOME_DIR
 
 # Resolve symlinks so invoking gpurun-service through ~/.local/bin still finds the real install dir.

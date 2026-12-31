@@ -30,14 +30,16 @@ show the package version. `make generate` runs first; generated protobuf code is
 |---|---|---|
 | `VERSION` | `git describe --tags --always --dirty` | file name, `gpurun` binary version, `gpurun-service version` |
 | `PKG_ID` | `org.gpurun.client` | application identifier embedded in `gpurun-service` / unit description (the Debian `Package:` field is always `gpurun`) |
-| `LINUX_ARCH` | `dpkg --print-architecture` | Debian architecture in the control file and `.deb` file name (`amd64`, `arm64`, ...) |
+| `LINUX_ARCH` | `dpkg --print-architecture` | Debian architecture in the control file and `.deb` file name (`amd64`, `arm64`, ...); `pkg-linux-deb` builds natively and fails clearly if it differs from the host architecture |
 | `LINUX_PKG_DIR` | `dist` | output directory for the `.deb` and `gpurun-install` |
 | `LINUX_BUILD_DIR` | `build/linux` | scratch directory for the built binary and package root |
 | `GO_IMAGE` | `golang:1.27-bookworm` | container image for the Docker Vulkan targets (`make build-linux-vulkan`); not used by the native `pkg-linux-deb` build |
 
 `packaging/linux/build-deb.sh` can also be run by hand:
 `BIN=path/to/gpurun OUT=out.deb VERSION=1.2.3 PKG_ID=org.gpurun.client ARCH=amd64 bash packaging/linux/build-deb.sh`
-(optional `WORK`, `MAINTAINER`). It stages the FHS payload, computes `Installed-Size`, writes
+(optional `WORK`, `MAINTAINER`). `PKG_ID` must match `[A-Za-z0-9][A-Za-z0-9._-]*` and `VERSION` must start with a
+letter or digit and contain only `A-Za-z0-9 . _ + ~ : -`; other values are rejected before staging because they are
+substituted into shell assignments in `gpurun-service`. It stages the FHS payload, computes `Installed-Size`, writes
 `DEBIAN/control` (with `Depends: libc6 (>= ...), libgcc-s1`, the libc6 floor derived from the
 binary's newest `GLIBC_x.y` symbol, and `libvulkan1`/`mesa-vulkan-drivers` in `Recommends`), builds with
 `dpkg-deb --build --root-owner-group`, and verifies the result with `dpkg-deb -I` and
@@ -80,9 +82,9 @@ System installs are system-wide files, but the service is still **per user**:
 `gpurun-service configure` (or `gpurun-service _install-unit`) renders
 `~/.config/systemd/user/org.gpurun.client.service` for the invoking user. Per-user config,
 token, logs, unit and `~/.gpurun/worker` live under the same home paths as a rootless install
-(see below). `gpurun-service uninstall` under a system install removes only the user unit and
-user data and tells you to remove the package with `sudo apt remove gpurun`; it never deletes
-`/usr`.
+(see below). Under a system install, `gpurun-service uninstall` removes only the user unit (and
+`--purge` also removes per-user config/token/logs/worker data) and tells you to remove the
+package with `sudo apt remove gpurun`; it never deletes `/usr`.
 
 ## Rootless install (no root)
 
@@ -204,10 +206,12 @@ sudo apt remove gpurun                   # system install: remove package files 
 ```
 
 For a system install, run `gpurun-service uninstall` first (removes the user unit; `--purge`
-also removes per-user data), then `sudo apt remove gpurun` (or `sudo apt purge gpurun`; apt purge
-does not touch per-user data under `$HOME`). A rootless install is removed entirely by
-`gpurun-service uninstall` (or `--purge --yes`), apart from the `.deb`/`gpurun-install` files
-you downloaded.
+also removes per-user config/token/logs/worker data), then `sudo apt remove gpurun` (or
+`sudo apt purge gpurun`; apt purge does not touch per-user data under `$HOME`). For a rootless
+install, `gpurun-service uninstall` removes the user unit, symlinks and program files under
+`~/.local/share/gpurun` while keeping config, token, logs and `~/.gpurun/worker`; use
+`gpurun-service uninstall --purge --yes` to remove those user data too. Neither mode removes
+the downloaded `.deb` or `gpurun-install` files.
 
 ## Tests
 

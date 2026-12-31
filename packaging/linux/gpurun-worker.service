@@ -1,0 +1,27 @@
+[Unit]
+Description=gpurun local CPU worker
+After=gpurun-server.service network-online.target
+Wants=gpurun-server.service
+
+[Service]
+Type=simple
+User=gpurun
+Group=gpurun
+WorkingDirectory=/var/lib/gpurun
+Environment=HOME=/var/lib/gpurun
+Environment=GPURUN_CONF=/etc/gpurun/client.conf
+Environment=XDG_CONFIG_HOME=/var/lib/gpurun/.config
+Environment=XDG_STATE_HOME=/var/lib/gpurun/.local/state
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/gpurun-client-launcher
+Restart=on-failure
+RestartSec=20
+# Exit 78 (EX_CONFIG) means the configuration is invalid: stop instead of crash-looping.
+RestartPreventExitStatus=78
+# Match the client's drain grace for checkpoint-capable jobs on SIGTERM.
+TimeoutStopSec=90
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

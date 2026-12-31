@@ -1,0 +1,22 @@
+[Unit]
+Description=gpurun server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gpurun
+Group=gpurun
+StateDirectory=gpurun
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/gpurun
+Environment=HOME=/var/lib/gpurun
+ExecStart=/usr/bin/gpurun serve --data-dir /var/lib/gpurun/server --listen :7070 --http-addr :8080 --allow-plaintext --worker-token-file /etc/gpurun/worker.token --submit-token-file /etc/gpurun/submit.token --view-token-file /etc/gpurun/view.token
+Restart=on-failure
+RestartSec=20
+# Restart after a crash, kill -9 or non-zero exit, but not after a clean exit 0.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -122,6 +122,10 @@ case $depends in
   *libgcc-s1*) ;;
   *) fail "Depends must include libgcc-s1, got: $depends" ;;
 esac
+case ", $depends," in
+  *", passwd,"*) ;;
+  *) fail "Depends must include passwd, got: $depends" ;;
+esac
 case $depends in
   *libvulkan1*) fail "libvulkan1 must be a recommendation, not a hard dependency: $depends" ;;
 esac
@@ -133,6 +137,8 @@ for p in \
   ./usr/bin/gpurun \
   ./usr/bin/gpurun-client-launcher \
   ./usr/bin/gpurun-service \
+  ./usr/lib/systemd/system/gpurun-server.service \
+  ./usr/lib/systemd/system/gpurun-worker.service \
   ./usr/share/gpurun/client.conf.example \
   ./usr/share/gpurun/README.txt \
   ./usr/share/gpurun/org.gpurun.client.service.in \
@@ -143,6 +149,11 @@ for p in \
 done
 for p in usr/bin/gpurun usr/bin/gpurun-client-launcher usr/bin/gpurun-service; do
   printf '%s\n' "$listing" | grep -Eq "^-rwxr-xr-x[[:space:]].*[[:space:]]\./$p$" || fail "$p is not executable in the package"
+done
+CTRL_DEB1="$ROOT/control1"
+dpkg-deb -e "$DEB1" "$CTRL_DEB1"
+for s in postinst prerm postrm; do
+  [ -x "$CTRL_DEB1/$s" ] || fail "maintainer script $s is missing or not executable in the package"
 done
 # Metadata placeholders are substituted in the packaged service script.
 dpkg-deb -x "$DEB1" "$ROOT/extract1"

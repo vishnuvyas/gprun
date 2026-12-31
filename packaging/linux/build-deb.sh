@@ -50,7 +50,8 @@ subst() { # FILE -> stdout
 
 rm -rf "$WORK"
 root=$WORK/root
-mkdir -p "$root/usr/bin" "$root/usr/share/gpurun" "$root/usr/share/doc/gpurun" "$root/DEBIAN" "$(dirname "$OUT")"
+mkdir -p "$root/usr/bin" "$root/usr/lib/systemd/system" "$root/usr/share/gpurun" \
+  "$root/usr/share/doc/gpurun" "$root/DEBIAN" "$(dirname "$OUT")"
 
 cp "$BIN" "$root/usr/bin/gpurun"
 chmod 755 "$root/usr/bin/gpurun"
@@ -63,6 +64,14 @@ for f in client.conf.example org.gpurun.client.service.in org.gpurun.server.serv
 done
 subst "$src/README.txt" >"$root/usr/share/gpurun/README.txt"
 chmod 644 "$root/usr/share/gpurun/"*
+for f in gpurun-server.service gpurun-worker.service; do
+  cp "$src/$f" "$root/usr/lib/systemd/system/$f"
+  chmod 644 "$root/usr/lib/systemd/system/$f"
+done
+for f in postinst prerm postrm; do
+  cp "$src/$f" "$root/DEBIAN/$f"
+  chmod 755 "$root/DEBIAN/$f"
+done
 
 cp "$src/README.md" "$root/usr/share/doc/gpurun/README.md"
 chmod 644 "$root/usr/share/doc/gpurun/README.md"
@@ -79,6 +88,9 @@ bash -n "$root/usr/bin/gpurun-service"
 if grep -q '@PKG_ID@\|@VERSION@' "$root/usr/bin/gpurun-service"; then
   die "substitution left package metadata placeholders in gpurun-service"
 fi
+for f in postinst prerm postrm; do
+  sh -n "$root/DEBIAN/$f" || die "maintainer script $f has shell syntax errors"
+done
 
 # The cgo/Vulkan binary is dynamically linked against glibc. Record the newest GLIBC_x.y symbol it
 # needs so Debian/Ubuntu dependency resolution matches the binary that was actually built.
@@ -97,7 +109,7 @@ Version: $PKGVERSION
 Architecture: $ARCH
 Maintainer: $MAINTAINER
 Installed-Size: $installed_size
-Depends: libc6 (>= $libc_min), libgcc-s1
+Depends: libc6 (>= $libc_min), libgcc-s1, passwd
 Recommends: libvulkan1, mesa-vulkan-drivers, ca-certificates
 Section: utils
 Priority: optional
@@ -121,11 +133,18 @@ arch=$(dpkg-deb -f "$OUT" Architecture)
 [ "$ver" = "$PKGVERSION" ] || die "built package has unexpected Version '$ver'"
 [ "$arch" = "$ARCH" ] || die "built package has unexpected Architecture '$arch'"
 dpkg-deb -I "$OUT" >/dev/null || die "dpkg-deb -I failed on $OUT"
+depends=$(dpkg-deb -f "$OUT" Depends)
+case ", $depends," in
+  *", passwd,"*) ;;
+  *) die "built package Depends is missing passwd: '$depends'" ;;
+esac
 listing=$(dpkg-deb -c "$OUT") || die "dpkg-deb -c failed on $OUT"
 for p in \
   usr/bin/gpurun \
   usr/bin/gpurun-client-launcher \
   usr/bin/gpurun-service \
+  usr/lib/systemd/system/gpurun-server.service \
+  usr/lib/systemd/system/gpurun-worker.service \
   usr/share/gpurun/client.conf.example \
   usr/share/gpurun/README.txt \
   usr/share/gpurun/org.gpurun.client.service.in \
@@ -136,5 +155,15 @@ for p in \
 done
 for p in usr/bin/gpurun usr/bin/gpurun-client-launcher usr/bin/gpurun-service; do
   printf '%s\n' "$listing" | grep -Eq "^-rwxr-xr-x[[:space:]].*[[:space:]]\./$p$" || die "package payload ./$p is not executable"
+done
+for p in usr/lib/systemd/system/gpurun-server.service usr/lib/systemd/system/gpurun-worker.service; do
+  printf '%s\n' "$listing" | grep -Eq "^-rw-r--r--[[:space:]].*[[:space:]]\./$p$" || die "package payload ./$p is not mode 644"
+done
+ctrl_check=$WORK/control-check
+rm -rf "$ctrl_check"
+dpkg-deb -e "$OUT" "$ctrl_check" || die "dpkg-deb -e failed on $OUT"
+for s in postinst prerm postrm; do
+  [ -f "$ctrl_check/$s" ] || die "package control archive is missing $s"
+  [ -x "$ctrl_check/$s" ] || die "package maintainer script $s is not executable"
 done
 echo "built $OUT ($pkg $ver $arch, $installed_size KiB, libc6 >= $libc_min)"

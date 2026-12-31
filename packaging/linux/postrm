@@ -1,0 +1,59 @@
+#!/bin/sh
+# gpurun postrm: reload systemd and, on purge only, remove /etc/gpurun, /var/lib/gpurun and the
+# gpurun system user/group. Plain remove keeps config, tokens and data.
+#
+# GPURUN_MAINTAINER_ROOT (absolute path) prefixes all filesystem paths and systemd detection; it is
+# only used by packaging/linux/test-system.sh and is unset in a normal apt/dpkg run.
+set -u
+
+ROOT=${GPURUN_MAINTAINER_ROOT:-}
+case $ROOT in
+  '') ;;
+  /*) ;;
+  *)
+    echo "gpurun postrm: GPURUN_MAINTAINER_ROOT must be an absolute path" >&2
+    exit 1
+    ;;
+esac
+ROOT=${ROOT%/}
+p() { printf '%s%s' "$ROOT" "$1"; }
+
+ETC_REAL=/etc/gpurun
+VAR_REAL=/var/lib/gpurun
+ETC=$(p "$ETC_REAL")
+VAR=$(p "$VAR_REAL")
+
+say() { echo "gpurun: $*"; }
+warn() { echo "gpurun postrm: WARNING: $*" >&2; }
+
+systemd_available() {
+  if [ -n "$ROOT" ]; then sd="$ROOT/run/systemd/system"; else sd=/run/systemd/system; fi
+  [ -d "$sd" ] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  return 0
+}
+
+if systemd_available; then
+  if systemctl daemon-reload >/dev/null 2>&1; then :; else warn "could not run systemctl daemon-reload"; fi
+fi
+
+if [ "${1:-}" = purge ]; then
+  rm -rf "$ETC" || warn "could not remove $ETC_REAL"
+  rm -rf "$VAR" || warn "could not remove $VAR_REAL"
+  if getent passwd gpurun >/dev/null 2>&1; then
+    if command -v userdel >/dev/null 2>&1; then
+      userdel gpurun >/dev/null 2>&1 || warn "could not remove user gpurun"
+    else
+      warn "userdel is not available; could not remove user gpurun"
+    fi
+  fi
+  if getent group gpurun >/dev/null 2>&1; then
+    if command -v groupdel >/dev/null 2>&1; then
+      groupdel gpurun >/dev/null 2>&1 || warn "could not remove group gpurun"
+    else
+      warn "groupdel is not available; could not remove group gpurun"
+    fi
+  fi
+  say "purged $ETC_REAL, $VAR_REAL and the gpurun user/group (if present)"
+fi
+exit 0

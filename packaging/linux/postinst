@@ -1,0 +1,227 @@
+#!/bin/sh
+# gpurun postinst: create the gpurun system user, data/config directories, server tokens and a
+# local CPU-only worker config, then enable/start the system units. Re-running on upgrade preserves
+# existing tokens, client.conf and server/worker data, and refreshes server-info.txt.
+#
+# GPURUN_MAINTAINER_ROOT (absolute path) prefixes all filesystem paths and systemd detection; it
+# is only used by packaging/linux/test-system.sh and is unset in a normal apt/dpkg run.
+set -u
+
+ROOT=${GPURUN_MAINTAINER_ROOT:-}
+case $ROOT in
+  '') ;;
+  /*) ;;
+  *)
+    echo "gpurun postinst: GPURUN_MAINTAINER_ROOT must be an absolute path" >&2
+    exit 1
+    ;;
+esac
+ROOT=${ROOT%/}
+p() { printf '%s%s' "$ROOT" "$1"; }
+
+ETC_REAL=/etc/gpurun
+VAR_REAL=/var/lib/gpurun
+ETC=$(p "$ETC_REAL")
+VAR=$(p "$VAR_REAL")
+
+die() { echo "gpurun postinst: $*" >&2; exit 1; }
+warn() { echo "gpurun postinst: WARNING: $*" >&2; }
+say() { echo "gpurun: $*"; }
+
+case ${1:-} in
+  configure) ;;
+  abort-upgrade | abort-remove | abort-deconfigure)
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+
+# ---- system user and group ------------------------------------------------------------------------
+if ! getent group gpurun >/dev/null 2>&1; then
+  command -v groupadd >/dev/null 2>&1 || die "groupadd is required to create the gpurun group (install passwd)"
+  groupadd --system gpurun || die "could not create system group gpurun"
+fi
+if ! getent passwd gpurun >/dev/null 2>&1; then
+  command -v useradd >/dev/null 2>&1 || die "useradd is required to create the gpurun user (install passwd)"
+  useradd --system --gid gpurun --home-dir /var/lib/gpurun --no-create-home \
+    --shell /usr/sbin/nologin --comment "gpurun service user" gpurun ||
+    die "could not create system user gpurun"
+fi
+
+# ---- directories ----------------------------------------------------------------------------------
+mkdir -p "$ETC" "$VAR/server" "$VAR/worker" "$VAR/.config" "$VAR/.local/state" ||
+  die "could not create $ETC_REAL or $VAR_REAL"
+chmod 0750 "$ETC" "$VAR" "$VAR/server" "$VAR/worker" "$VAR/.config" "$VAR/.local/state" ||
+  die "could not set directory permissions under $ETC_REAL or $VAR_REAL"
+chown gpurun:gpurun "$ETC" "$VAR" "$VAR/server" "$VAR/worker" "$VAR/.config" "$VAR/.local/state" ||
+  die "could not chown directories to gpurun:gpurun"
+
+# ---- tokens (generated only if missing; existing values are preserved) ----------------------------
+generate_token() {
+  tok=""
+  if [ -r /dev/urandom ]; then
+    tok=$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -d '\r\n') || tok=""
+  fi
+  if [ -z "$tok" ] && command -v openssl >/dev/null 2>&1; then
+    tok=$(openssl rand -base64 32 2>/dev/null | tr -d '\r\n') || tok=""
+  fi
+  [ -n "$tok" ] || return 1
+  printf '%s' "$tok"
+}
+
+ensure_token() { # REAL_PATH ROOT_PATH
+  real=$1
+  path=$2
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    mode=$(stat -c %a "$path" 2>/dev/null || true)
+    if [ "$mode" != 600 ]; then
+      if chmod 600 "$path" 2>/dev/null; then
+        warn "repaired token file mode of $real (was ${mode:-unknown}, now 0600)"
+      else
+        warn "token file $real has mode ${mode:-unknown}; it must be 0600"
+      fi
+    fi
+    if ! chown gpurun:gpurun "$path" 2>/dev/null; then
+      warn "could not chown $real to gpurun:gpurun"
+    fi
+    return 0
+  fi
+  if ! tok=$(generate_token); then
+    die "cannot generate a token for $real (need /dev/urandom or openssl)"
+  fi
+  tmp=$(umask 077 && mktemp "$path.XXXXXX") || die "cannot write $real"
+  printf '%s\n' "$tok" >"$tmp" || { rm -f "$tmp"; die "cannot write $real"; }
+  chmod 600 "$tmp" || { rm -f "$tmp"; die "cannot chmod $real"; }
+  chown gpurun:gpurun "$tmp" || { rm -f "$tmp"; die "cannot chown $real"; }
+  mv -f "$tmp" "$path" || { rm -f "$tmp"; die "cannot install $real"; }
+  say "generated $real"
+}
+
+ensure_token "$ETC_REAL/worker.token" "$ETC/worker.token"
+ensure_token "$ETC_REAL/submit.token" "$ETC/submit.token"
+ensure_token "$ETC_REAL/view.token" "$ETC/view.token"
+
+# ---- local CPU worker config (written only if absent; existing config is preserved) --------------
+detect_cores() {
+  c=""
+  if command -v nproc >/dev/null 2>&1; then
+    c=$(nproc 2>/dev/null || true)
+  fi
+  case $c in '' | *[!0-9]* | 0) c="" ;; esac
+  if [ -z "$c" ] && command -v getconf >/dev/null 2>&1; then
+    c=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+  fi
+  case $c in '' | *[!0-9]* | 0) c=1 ;; esac
+  printf '%s' "$c"
+}
+
+if [ ! -e "$ETC/client.conf" ] && [ ! -L "$ETC/client.conf" ]; then
+  cores=$(detect_cores)
+  slots=$((cores / 2))
+  [ "$slots" -ge 1 ] || slots=1
+  tmp=$(umask 077 && mktemp "$ETC/.client.conf.XXXXXX") || die "cannot write $ETC_REAL/client.conf"
+  {
+    printf '# gpurun local CPU worker for the system server\n'
+    printf 'SERVER=127.0.0.1:7070\n'
+    printf 'TOKEN_FILE=/etc/gpurun/worker.token\n'
+    printf 'INSECURE=1\n'
+    printf 'NAME=local-cpu\n'
+    printf 'CPU_SLOTS=%s\n' "$slots"
+    printf 'GPU_SLOTS=none\n'
+    printf 'WORK_DIR=/var/lib/gpurun/worker\n'
+    printf 'LOG_LEVEL=info\n'
+  } >"$tmp" || { rm -f "$tmp"; die "cannot write $ETC_REAL/client.conf"; }
+  chmod 600 "$tmp" || { rm -f "$tmp"; die "cannot chmod $ETC_REAL/client.conf"; }
+  chown gpurun:gpurun "$tmp" || { rm -f "$tmp"; die "cannot chown $ETC_REAL/client.conf"; }
+  mv -f "$tmp" "$ETC/client.conf" || { rm -f "$tmp"; die "cannot install $ETC_REAL/client.conf"; }
+  say "created $ETC_REAL/client.conf (local CPU worker, CPU_SLOTS=$slots, GPU_SLOTS=none)"
+else
+  say "kept existing $ETC_REAL/client.conf"
+fi
+
+# ---- connection info (reprinted and saved to /etc/gpurun/server-info.txt mode 0600) --------------
+collect_addresses() {
+  out=""
+  if command -v hostname >/dev/null 2>&1; then
+    out=$(hostname -I 2>/dev/null || true)
+  fi
+  if [ -z "$out" ] && command -v ip >/dev/null 2>&1; then
+    out=$(ip -o -4 addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ' || true)
+  fi
+  found=0
+  for a in $out; do
+    a=${a%%/*}
+    case $a in '' | 127.* | ::1 | '[::1]') continue ;; esac
+    printf '%s\n' "$a"
+    found=1
+  done
+  if [ "$found" = 0 ]; then printf '%s\n' HOST; fi
+}
+
+write_server_info() {
+  wt=$(tr -d '\r\n' <"$ETC/worker.token" 2>/dev/null || true)
+  st=$(tr -d '\r\n' <"$ETC/submit.token" 2>/dev/null || true)
+  vt=$(tr -d '\r\n' <"$ETC/view.token" 2>/dev/null || true)
+  addrs=$(collect_addresses)
+  tmp=$(umask 077 && mktemp "$ETC/.server-info.txt.XXXXXX") || die "cannot write $ETC_REAL/server-info.txt"
+  {
+    printf '%s\n' "gpurun server connection info"
+    printf '  worker token:     %s\n' "$wt"
+    printf '  submit token:     %s\n' "$st"
+    printf '  view token:       %s\n' "$vt"
+    printf '%s\n' "  listen:           :7070 (gRPC, all interfaces), :8080 (dashboard, all interfaces)"
+    oldIFS=$IFS
+    IFS='
+'
+    for addr in $addrs; do
+      case $addr in
+        *:*) hostport="[$addr]:7070"; urlhost="[$addr]" ;;
+        *) hostport="$addr:7070"; urlhost="$addr" ;;
+      esac
+      printf '  server:           %s\n' "$hostport"
+      printf '  dashboard:        http://%s:8080\n' "$urlhost"
+      printf '  remote configure: gpurun-service configure --server %s --insecure --token-stdin\n' "$hostport"
+    done
+    IFS=$oldIFS
+  } >"$tmp" || { rm -f "$tmp"; die "cannot write $ETC_REAL/server-info.txt"; }
+  chmod 600 "$tmp" || { rm -f "$tmp"; die "cannot chmod $ETC_REAL/server-info.txt"; }
+  mv -f "$tmp" "$ETC/server-info.txt" || { rm -f "$tmp"; die "cannot install $ETC_REAL/server-info.txt"; }
+  cat "$ETC/server-info.txt"
+}
+
+# ---- enable/start systemd services when systemd is actually running ------------------------------
+systemd_available() {
+  if [ -n "$ROOT" ]; then sd="$ROOT/run/systemd/system"; else sd=/run/systemd/system; fi
+  [ -d "$sd" ] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  return 0
+}
+
+if systemd_available; then
+  if systemctl daemon-reload >/dev/null 2>&1; then
+    for unit in gpurun-server.service gpurun-worker.service; do
+      if ! systemctl enable "$unit" >/dev/null 2>&1; then
+        warn "could not enable $unit"
+      fi
+    done
+    for unit in gpurun-server.service gpurun-worker.service; do
+      if systemctl restart "$unit" >/dev/null 2>&1; then
+        if systemctl is-active --quiet "$unit" >/dev/null 2>&1; then
+          say "$unit is active"
+        else
+          warn "$unit is not active; check: systemctl status $unit (journalctl -u $unit)"
+        fi
+      else
+        warn "could not restart $unit; check: systemctl status $unit (journalctl -u $unit)"
+      fi
+    done
+  else
+    warn "systemctl daemon-reload failed; services were not enabled or started. Run: systemctl enable --now gpurun-server.service gpurun-worker.service"
+  fi
+else
+  say "systemd is not running here; skipped enabling/starting gpurun-server.service and gpurun-worker.service"
+  say "enable later with: systemctl enable --now gpurun-server.service gpurun-worker.service"
+fi
+
+write_server_info
+exit 0

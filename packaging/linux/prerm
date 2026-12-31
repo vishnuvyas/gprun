@@ -1,0 +1,42 @@
+#!/bin/sh
+# gpurun prerm: stop and disable the system units on remove/deconfigure. Upgrades leave the units
+# alone so postinst can restart them; remove keeps /etc/gpurun and /var/lib/gpurun data.
+#
+# GPURUN_MAINTAINER_ROOT (absolute path) prefixes systemd detection; test hook only.
+set -u
+
+ROOT=${GPURUN_MAINTAINER_ROOT:-}
+case $ROOT in
+  '') ;;
+  /*) ;;
+  *)
+    echo "gpurun prerm: GPURUN_MAINTAINER_ROOT must be an absolute path" >&2
+    exit 1
+    ;;
+esac
+ROOT=${ROOT%/}
+
+say() { echo "gpurun: $*"; }
+warn() { echo "gpurun prerm: WARNING: $*" >&2; }
+
+case ${1:-} in
+  remove | deconfigure) ;;
+  *) exit 0 ;;
+esac
+
+systemd_available() {
+  if [ -n "$ROOT" ]; then sd="$ROOT/run/systemd/system"; else sd=/run/systemd/system; fi
+  [ -d "$sd" ] || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  return 0
+}
+
+if systemd_available; then
+  for unit in gpurun-worker.service gpurun-server.service; do
+    if systemctl stop "$unit" >/dev/null 2>&1; then :; else warn "could not stop $unit"; fi
+    if systemctl disable "$unit" >/dev/null 2>&1; then :; else warn "could not disable $unit"; fi
+  done
+else
+  say "systemd is not running here; skipped stopping/disabling gpurun services"
+fi
+exit 0

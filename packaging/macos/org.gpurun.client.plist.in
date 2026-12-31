@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Rendered by `gpurun-service _install-agent` (postinstall): @TOKENS@ are replaced with absolute paths,
+     because launchd expands neither ~ nor $HOME. Edit the rendered copy in ~/Library/LaunchAgents only for
+     experiments: the next package install or `gpurun-service _install-agent` overwrites it. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>@LABEL@</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>@BINDIR@/gpurun-client-launcher</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>@SUPPORT@</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>@HOME@</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+
+	<!-- Start when the user logs in (and when the service is bootstrapped). -->
+	<key>RunAtLoad</key>
+	<true/>
+
+	<!-- Restart after any non-zero exit or signal (crash, kill -9), not after a clean exit 0 (client stopped
+	     by SIGTERM/`gpurun-service stop` never reaches this: bootout unloads the job first). -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>20</integer>
+
+	<!-- Interactive: launchd applies no CPU/IO/GPU-priority throttling. Background and Adaptive can
+	     throttle a compute worker (Adaptive demotes it when the user is idle or on battery policies);
+	     the client's own caffeinate assertion only prevents idle sleep, not scheduler throttling. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>Nice</key>
+	<integer>0</integer>
+
+	<!-- On SIGTERM the client drains: checkpoint-capable jobs get 3/4 of its 2 minute shutdown grace (90 s) to
+	     stop, the rest is cancelled. launchd's default ExitTimeOut is 20 s and it silently caps any value at 60 s
+	     (measured on macOS 26: 100 -> 60), so 60 is the most this plist can ask for: a job that needs longer to
+	     stop is SIGKILLed with the client and the server re-queues it from its last checkpoint. For a clean
+	     hand-over drain first: gpurun workers drain NAME --migrate (DIST.md 16.3), then gpurun-service stop. -->
+	<key>ExitTimeOut</key>
+	<integer>60</integer>
+
+	<!-- Default (false): when the client exits launchd also kills the rest of its process group, which
+	     takes care of a stray `caffeinate` (it has -w <pid> and exits by itself anyway). -->
+	<key>AbandonProcessGroup</key>
+	<false/>
+
+	<!-- gui/<uid> only; a Metal worker needs the user's GUI session. -->
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+
+	<key>StandardOutPath</key>
+	<string>@LOGDIR@/client.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>@LOGDIR@/client.err.log</string>
+</dict>
+</plist>

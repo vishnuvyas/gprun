@@ -1351,3 +1351,67 @@ installs the client **for the current user only** (no root) and runs it as a lau
   default, which launchd accepts), `NOTARIZE=1 NOTARY_PROFILE=name` (notarytool + stapler) are wired and untested.
   A downloaded unsigned pkg is quarantined: right-click Open, or `xattr -d com.apple.quarantine X.pkg`.
 * **Variables**: `VERSION`, `PKG_ID`, `LAUNCHD_LABEL` (both default `org.gpurun.client`), `MACOS_PKG_DIR`, `MACOS_BUILD_DIR`.
+
+## 19. Linux service: .deb, rootless installer and systemd user service
+
+`make pkg-linux` (alias `pkg-linux-deb`) builds an unsigned Debian package for the host architecture,
+`dist/gpurun_$(VERSION)_$(LINUX_ARCH).deb`, copies the rootless installer `dist/gpurun-install`, and
+uses the same per-user `client.conf` / `gpurun-service` command surface as macOS (section 18). Full
+details, variables and troubleshooting: `packaging/linux/README.md`.
+
+* **Build**: native Linux build with Go + gcc (cgo) + `dpkg-deb`: `CGO_ENABLED=1 go build -ldflags
+  "-X main.version=$(VERSION)"` for the GPU-capable Vulkan binary (section 8.1), then
+  `packaging/linux/build-deb.sh` stages the FHS root and runs `dpkg-deb --build --root-owner-group`,
+  verifying the result with `dpkg-deb -I`/`-c`. Variables: `VERSION`, `PKG_ID` (embedded identifier,
+  default `org.gpurun.client`; Debian `Package:` is always `gpurun`), `LINUX_ARCH` (default
+  `dpkg --print-architecture`; must match the host architecture because the target builds a native
+  binary and `linux-check` fails clearly otherwise), `LINUX_PKG_DIR` (`dist`),
+  `LINUX_BUILD_DIR` (`build/linux`), and `GO_IMAGE` for the Docker Vulkan targets.
+  `make clean-pkg-linux` removes the Linux build/outputs.
+  The control file's `Version` is sanitised for Debian (leading `v` before a digit dropped, otherwise
+  a valid `0~...` form); the file name keeps `VERSION` verbatim.
+* **Payload (FHS)**: `/usr/bin/{gpurun,gpurun-client-launcher,gpurun-service}`,
+  `/usr/share/gpurun/{client.conf.example,README.txt,org.gpurun.client.service.in}`,
+  `/usr/share/doc/gpurun/{copyright,README.md}`, valid `DEBIAN/control` (`Depends: libc6 (>= ...),
+  libgcc-s1`, the libc floor derived from the binary's newest `GLIBC_x.y` symbol; `Recommends:
+  libvulkan1, mesa-vulkan-drivers, ca-certificates`). Standard system install: `sudo apt install ./dist/gpurun_<ver>_<arch>.deb`
+  (resolves dependencies/recommends; `sudo apt remove gpurun` later).
+* **Rootless install**: `./dist/gpurun-install PATH.deb` needs `dpkg-deb` and no root, writes only
+  under `$HOME` (temp extraction under `~/.local/share/gpurun`), copies to
+  `~/.local/share/gpurun/{bin,share}`, creates `~/.local/bin/{gpurun,gpurun-service}` symlinks,
+  renders the systemd user unit via the extracted `gpurun-service _install-unit`, and creates
+  `client.conf` from the example only if absent. On upgrade of an existing configured install it
+  stops the service before replacing binaries and starts it again after; unconfigured/invalid
+  configuration is left stopped. `client.conf`, `worker.token`, logs and `~/.gpurun/worker` are
+  never overwritten or removed by the installer.
+* **Per-user paths** (both modes): config `~/.config/gpurun/client.conf` (mode 0600), token
+  `~/.config/gpurun/worker.token` (0600), logs `~/.local/state/gpurun/` (or `$XDG_STATE_HOME/gpurun`),
+  unit `~/.config/systemd/user/org.gpurun.client.service`, worker data `~/.gpurun/worker`.
+  `gpurun-service` detects system (`/usr/bin` + `/usr/share/gpurun`) vs rootless
+  (`~/.local/share/gpurun/bin` + `~/.local/share/gpurun/share`) installs.
+* **Service semantics**: `systemd --user` unit rendered with absolute paths
+  (`ExecStart=".../gpurun-client-launcher"`), `Restart=on-failure`, `RestartSec=20`,
+  `RestartPreventExitStatus=78` (invalid config exits 78 and does not crash-loop),
+  `TimeoutStopSec=90` (client drain grace), logs appended via `StandardOutput`/`StandardError`,
+  `WantedBy=default.target` (starts at login). A new install is unconfigured and not started;
+  `gpurun-service configure --server HOST:PORT --token-stdin` validates with the launcher's
+  `--check`, writes config/token, renders the unit and optionally starts. `status`, `start`,
+  `stop [--disable]`, `restart`, `logs [-f] [-n N]`, `rotate` (3-generation copy-truncate) and
+  `version` match macOS; `GPURUN_SERVICE_DRYRUN=1` prints `systemctl --user` commands instead of
+  running them.
+* **GPU/Vulkan runtime**: cgo wgpu-native over Vulkan, dynamically linked glibc; `libvulkan.so.1`
+  and an ICD (`libvulkan1` + `mesa-vulkan-drivers`, including llvmpipe fallback) are recommended at
+  run time, not hard dependencies. `GPU_SLOTS=auto` skips software adapters; use `GPU_SLOTS=0` for an
+  explicit llvmpipe/software GPU slot. Real GPUs need device-node access (video/render groups).
+* **Limits**: the user service runs only while the user is logged in (no boot-before-login; linger
+  needs root and is not configured). No rootless `dpkg --force-not-root`, no RPM/AppImage/Flatpak,
+  no signing (unsigned `.deb`).
+* **Uninstall**: `gpurun-service uninstall` stops/removes the unit, symlinks and rootless program
+  tree while keeping config/token/logs/`~/.gpurun/worker`; `uninstall --purge [--yes]` removes those
+  user data too. Under a system install it never touches `/usr` and tells you to run
+  `sudo apt remove gpurun`; under rootless it removes `~/.local/share/gpurun`. `apt purge` never
+  touches per-user data under `$HOME`.
+* **Tests**: `packaging/linux/test-service.sh` (launcher/service, rootless + system-overlay when
+  available) and `packaging/linux/test-install.sh` (synthetic `.deb` build, `dpkg-deb -I/-c`,
+  rootless fresh/upgrade ordering with fake `systemctl`, preservation, invalid config, uninstall,
+  reinstall, purge, dry-run, errors).

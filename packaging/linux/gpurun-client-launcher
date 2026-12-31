@@ -1,0 +1,220 @@
+#!/bin/bash
+# gpurun-client-launcher: what the systemd user service runs. Reads client.conf (KEY=VALUE, never
+# evaluated by the shell), validates it, and execs `gpurun client`.
+#
+#   gpurun-client-launcher            run (what systemd does)
+#   gpurun-client-launcher --check    validate the configuration, print the command, run nothing
+#   --conf FILE                       use FILE instead of $XDG_CONFIG_HOME/gpurun/client.conf
+#                                     (fallback: ~/.config/gpurun/client.conf)
+#
+# Exit status: 0 ok (--check), 78 configuration error (EX_CONFIG), 64 usage. The systemd unit sets
+# RestartPreventExitStatus=78, so a bad configuration stops the service instead of crash-looping.
+set -u
+umask 077
+
+[ -n "${HOME:-}" ] && [ -d "$HOME" ] || { echo "gpurun-client-launcher: HOME is not set" >&2; exit 78; }
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+
+# XDG base directories (must be absolute; a relative or empty value falls back to the spec default).
+XDG_CONFIG_BASE=${XDG_CONFIG_HOME:-}
+case $XDG_CONFIG_BASE in
+  /*) ;;
+  *) XDG_CONFIG_BASE="$HOME/.config" ;;
+esac
+XDG_STATE_BASE=${XDG_STATE_HOME:-}
+case $XDG_STATE_BASE in
+  /*) ;;
+  *) XDG_STATE_BASE="$HOME/.local/state" ;;
+esac
+CONFIG_DIR="$XDG_CONFIG_BASE/gpurun"
+LOGDIR="$XDG_STATE_BASE/gpurun"
+CONF="${GPURUN_CONF:-$CONFIG_DIR/client.conf}"
+
+CHECK=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --check) CHECK=1 ;;
+    --conf) [ $# -ge 2 ] || { echo "gpurun-client-launcher: --conf needs a file" >&2; exit 64; }; CONF=$2; shift ;;
+    *) echo "gpurun-client-launcher: unknown argument '$1'" >&2; exit 64 ;;
+  esac
+  shift
+done
+
+log() { printf '%s gpurun-client-launcher: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
+
+# Configuration error: say how to fix it and exit 78 (EX_CONFIG). The unit's RestartPreventExitStatus=78
+# makes systemd leave the service stopped instead of retrying every RestartSec seconds forever.
+conf_error() {
+  log "ERROR: $*"
+  if [ "$CHECK" = 0 ]; then
+    log "not starting. Fix $CONF (gpurun-service configure --server HOST:PORT ...), then: gpurun-service start"
+  fi
+  exit 78
+}
+
+# expand a leading ~/ and require an absolute path
+abspath() { # key value
+  local v=$2
+  case $v in
+    "~") v=$HOME ;;
+    "~/"*) v=$HOME/${v#"~/"} ;;
+  esac
+  case $v in
+    /*) ;;
+    *) conf_error "$1: '$2' is not an absolute path (use /abs/path or ~/path)" ;;
+  esac
+  REPLY=$v
+}
+
+C_SERVER= C_TOKEN_FILE= C_NO_TOKEN= C_CA_FILE= C_TLS_SERVER_NAME= C_INSECURE= C_NAME=
+C_CPU_SLOTS= C_RESERVE_CORES= C_GPU_SLOTS= C_WORK_DIR= C_LOG_LEVEL= C_ALLOW_SLEEP= C_EXTRA_ARGS=
+
+parse_conf() {
+  local file=$1 line key val n=0
+  [ -f "$file" ] || conf_error "no configuration file $file (SERVER is not set)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    case $line in '' | '#'*) continue ;; esac
+    case $line in *=*) ;; *) conf_error "$file line $n: expected KEY=VALUE" ;; esac
+    key=${line%%=*}
+    val=${line#*=}
+    key=${key%"${key##*[![:space:]]}"}
+    val=${val#"${val%%[![:space:]]*}"}
+    val=${val%"${val##*[![:space:]]}"}
+    case $val in
+      \"*\") [ ${#val} -ge 2 ] && val=${val:1:${#val}-2} ;;
+      \'*\') [ ${#val} -ge 2 ] && val=${val:1:${#val}-2} ;;
+    esac
+    case $val in *[[:cntrl:]]*) conf_error "$file line $n: $key has a control character" ;; esac
+    case $key in
+      SERVER | TOKEN_FILE | NO_TOKEN | CA_FILE | TLS_SERVER_NAME | INSECURE | NAME | CPU_SLOTS | RESERVE_CORES | \
+        GPU_SLOTS | WORK_DIR | LOG_LEVEL | ALLOW_SLEEP | EXTRA_ARGS)
+        printf -v "C_$key" '%s' "$val" ;;
+      *) conf_error "$file line $n: unknown key '$key'" ;;
+    esac
+  done <"$file"
+}
+
+is_loopback() { # host
+  case $1 in
+    localhost | 127.* | "[::1]") return 0 ;;
+  esac
+  return 1
+}
+
+bool01() { # key value
+  case $2 in '' | 0 | 1) ;; *) conf_error "$1 must be 0 or 1, got '$2'" ;; esac
+}
+
+validate_and_build() {
+  local host port
+  [ -n "$C_SERVER" ] || conf_error "SERVER is not set in $CONF"
+  local re_host='^([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})$'
+  [[ $C_SERVER =~ $re_host ]] || conf_error "SERVER must be HOST:PORT, got '$C_SERVER'"
+  port=${BASH_REMATCH[3]}
+  host=${C_SERVER%":$port"}
+  [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ] || conf_error "SERVER port out of range: $port"
+
+  bool01 NO_TOKEN "$C_NO_TOKEN"; bool01 INSECURE "$C_INSECURE"; bool01 ALLOW_SLEEP "$C_ALLOW_SLEEP"
+
+  ARGS=(client --server "$C_SERVER")
+  if [ "$C_INSECURE" = 1 ]; then
+    is_loopback "$host" || conf_error "INSECURE=1 (plaintext) is only allowed for a loopback SERVER, not '$host'; use TLS (CA_FILE=...)"
+    ARGS+=(--insecure)
+  fi
+  if [ -n "$C_CA_FILE" ]; then
+    [ "$C_INSECURE" = 1 ] && conf_error "CA_FILE and INSECURE=1 contradict each other"
+    abspath CA_FILE "$C_CA_FILE"; local ca=$REPLY
+    [ -f "$ca" ] && [ -r "$ca" ] || conf_error "CA_FILE $ca is not a readable file"
+    ARGS+=(--tls-ca "$ca")
+  fi
+  if [ -n "$C_TLS_SERVER_NAME" ]; then
+    [[ $C_TLS_SERVER_NAME =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || conf_error "TLS_SERVER_NAME is not a host name: '$C_TLS_SERVER_NAME'"
+    ARGS+=(--tls-server-name "$C_TLS_SERVER_NAME")
+  fi
+
+  # token
+  if [ "$C_NO_TOKEN" = 1 ]; then
+    [ -z "$C_TOKEN_FILE" ] || conf_error "NO_TOKEN=1 and TOKEN_FILE are both set"
+  else
+    local tf=${C_TOKEN_FILE:-$CONFIG_DIR/worker.token}
+    abspath TOKEN_FILE "$tf"; tf=$REPLY
+    [ -f "$tf" ] || conf_error "token file $tf does not exist (gpurun-service configure --token-stdin, or NO_TOKEN=1 for a server without auth)"
+    local mode owner
+    mode=$(stat -c %a "$tf" 2>/dev/null) || conf_error "cannot stat $tf"
+    owner=$(stat -c %u "$tf")
+    [ "$owner" = "$(id -u)" ] || conf_error "token file $tf is not owned by you"
+    [ $((8#$mode & 8#077)) -eq 0 ] || conf_error "token file $tf has mode $mode: it must not be readable by group/others (chmod 600 '$tf')"
+    [ -s "$tf" ] || conf_error "token file $tf is empty"
+    ARGS+=(--token-file "$tf")
+  fi
+
+  if [ -n "$C_NAME" ]; then
+    [[ $C_NAME =~ ^[A-Za-z0-9][A-Za-z0-9._@\ -]{0,63}$ ]] || conf_error "NAME: 1-64 chars of letters, digits and . _ @ - space, got '$C_NAME'"
+    ARGS+=(--name "$C_NAME")
+  fi
+  if [ -n "$C_CPU_SLOTS" ]; then
+    [[ $C_CPU_SLOTS =~ ^(auto|[1-9][0-9]{0,3})$ ]] || conf_error "CPU_SLOTS must be auto or a number 1..1024, got '$C_CPU_SLOTS'"
+    [ "$C_CPU_SLOTS" = auto ] || [ "$C_CPU_SLOTS" -le 1024 ] || conf_error "CPU_SLOTS must be at most 1024"
+    ARGS+=(--cpu-slots "$C_CPU_SLOTS")
+  fi
+  if [ -n "$C_RESERVE_CORES" ]; then
+    [[ $C_RESERVE_CORES =~ ^[0-9]{1,3}$ ]] || conf_error "RESERVE_CORES must be a number, got '$C_RESERVE_CORES'"
+    ARGS+=(--reserve-cores "$C_RESERVE_CORES")
+  fi
+  if [ -n "$C_GPU_SLOTS" ]; then
+    [[ $C_GPU_SLOTS =~ ^(auto|none|[0-9]+(,[0-9]+)*)$ ]] || conf_error "GPU_SLOTS must be auto, none or adapter indices like 0,1, got '$C_GPU_SLOTS'"
+    ARGS+=(--gpu-slots "$C_GPU_SLOTS")
+  fi
+  if [ -n "$C_WORK_DIR" ]; then
+    abspath WORK_DIR "$C_WORK_DIR"
+    ARGS+=(--work-dir "$REPLY")
+  fi
+  if [ -n "$C_LOG_LEVEL" ]; then
+    case $C_LOG_LEVEL in debug | info | warn | error) ;; *) conf_error "LOG_LEVEL must be debug, info, warn or error" ;; esac
+    ARGS+=(--log-level "$C_LOG_LEVEL")
+  fi
+  [ "$C_ALLOW_SLEEP" = 1 ] && ARGS+=(--allow-sleep)
+  if [ -n "$C_EXTRA_ARGS" ]; then
+    local w
+    set -f # split on whitespace only: no globbing, and the words are never evaluated
+    for w in $C_EXTRA_ARGS; do
+      [[ $w =~ ^[-A-Za-z0-9_.=:/,@+%]+$ ]] || { set +f; conf_error "EXTRA_ARGS word '$w' has characters outside A-Za-z0-9 _ . = : / , @ + % -"; }
+      ARGS+=("$w")
+    done
+    set +f
+  fi
+}
+
+# Keep each log at most ~10 MiB at start: copy-truncate (systemd opens the files with O_APPEND),
+# three generations. A long-running client does not rotate itself: see `gpurun-service rotate`.
+rotate_logs() {
+  local f g
+  for f in "$LOGDIR/client.out.log" "$LOGDIR/client.err.log"; do
+    [ -f "$f" ] || continue
+    [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -gt 10485760 ] || continue
+    [ -e "$f.2" ] && mv -f "$f.2" "$f.3"
+    [ -e "$f.1" ] && mv -f "$f.1" "$f.2"
+    cp "$f" "$f.1" && : >"$f"
+  done
+  g=$LOGDIR/install.log
+  [ -f "$g" ] && [ "$(stat -c %s "$g" 2>/dev/null || echo 0)" -gt 1048576 ] && { mv -f "$g" "$g.1"; }
+  return 0
+}
+
+unset GPURUN_TOKEN GPURUN_SERVER
+parse_conf "$CONF"
+validate_and_build
+BIN="$HERE/gpurun"
+[ -x "$BIN" ] || conf_error "$BIN is missing or not executable (reinstall the package)"
+
+if [ "$CHECK" = 1 ]; then
+  printf 'OK: %s' "$BIN"; printf ' %q' "${ARGS[@]}"; printf '\n'
+  exit 0
+fi
+mkdir -p "$LOGDIR"
+rotate_logs
+log "starting: $BIN ${ARGS[*]}"
+exec "$BIN" "${ARGS[@]}"

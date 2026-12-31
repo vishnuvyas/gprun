@@ -1,0 +1,32 @@
+# Rendered by `gpurun-service _install-unit` (package postinstall or gpurun-install): @TOKENS@ are
+# replaced with absolute paths. Edit the template in /usr/share/gpurun (system install) or
+# ~/.local/share/gpurun/share (rootless install), not the rendered copy in ~/.config/systemd/user:
+# the next package install or `gpurun-service _install-unit` overwrites it.
+[Unit]
+Description=gpurun client worker (@CONF@)
+
+[Service]
+Type=simple
+ExecStart="@BINDIR@/gpurun-client-launcher"
+WorkingDirectory=@SUPPORT@
+Environment="HOME=@HOME@"
+Environment="GPURUN_CONF=@CONF@"
+Environment="XDG_CONFIG_HOME=@XDG_CONFIG_HOME@"
+Environment="XDG_STATE_HOME=@XDG_STATE_HOME@"
+Environment="PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# Restart after a crash, kill -9 or non-zero exit, but not after a clean exit 0. Exit 78 (EX_CONFIG)
+# from the launcher means the configuration is invalid: leave the service stopped instead of looping.
+Restart=on-failure
+RestartSec=20
+RestartPreventExitStatus=78
+
+# On SIGTERM the client drains: checkpoint-capable jobs get 3/4 of its 2 minute shutdown grace (90 s).
+TimeoutStopSec=90
+
+# systemd opens these with O_APPEND, so copy-truncate rotation by the launcher/gpurun-service is safe.
+StandardOutput=append:@LOGDIR@/client.out.log
+StandardError=append:@LOGDIR@/client.err.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,45 @@
+# gpurun client configuration (read by gpurun-client-launcher).
+#
+# KEY=VALUE lines. Blank lines and lines starting with # are ignored. Values are taken literally:
+# no shell expansion, no escapes; one pair of surrounding "..." or '...' is stripped. A leading ~/ in a
+# path means your home directory. Unknown keys and invalid values stop the service with a message in
+# ~/.local/state/gpurun/client.err.log (check them with: gpurun-service status).
+#
+# Easiest way to fill this in:  gpurun-service configure --server HOST:PORT --token-stdin
+
+# REQUIRED. The gpurun server, HOST:PORT (or [::1]:PORT for IPv6). Nothing runs until this is set.
+#SERVER=gpu-server.example.com:7070
+
+# File holding the worker token (one line). Must be owned by you with mode 0600.
+# Default: ~/.config/gpurun/worker.token
+#TOKEN_FILE=~/.config/gpurun/worker.token
+# NO_TOKEN=1 starts without a token (only for a server started with --insecure-no-auth).
+#NO_TOKEN=0
+
+# TLS is on by default (system root certificates). To trust a private CA, give its PEM file:
+#CA_FILE=~/.config/gpurun/ca.pem
+#TLS_SERVER_NAME=gpu-server.example.com
+# INSECURE=1 means plaintext gRPC. Only accepted when SERVER is loopback (127.x, localhost, [::1]).
+#INSECURE=0
+
+# Name shown in `gpurun workers` (default: the client picks one from the host name).
+#NAME=my-linux-box
+
+# Capacity (DIST.md section 11). CPU_SLOTS: auto or 1..1024. RESERVE_CORES: cores left out of the
+# automatic count. GPU_SLOTS: auto, none, or adapter indices such as 0.
+#CPU_SLOTS=auto
+#RESERVE_CORES=2
+#GPU_SLOTS=auto
+
+# Staging area (worker id, blob cache, jobs). Default: ~/.gpurun/worker (kept on upgrade and uninstall).
+#WORK_DIR=~/.gpurun/worker
+
+# debug | info | warn | error (default info)
+#LOG_LEVEL=info
+
+# ALLOW_SLEEP=1 stops the client from holding a sleep-inhibitor lock (the machine may then idle-sleep).
+#ALLOW_SLEEP=0
+
+# Extra `gpurun client` flags, split on spaces only (no quoting, no globbing, so no value may contain
+# a space). Example: --label rack=desk --cache-size 10GiB
+#EXTRA_ARGS=

@@ -1,0 +1,475 @@
+#!/bin/bash
+# gpurun-service: manage the per-user gpurun client systemd --user service.
+# Package @PKG_ID@ @VERSION@.
+set -u
+
+PKG_ID=@PKG_ID@
+PKG_VERSION=${GPURUN_PKG_VERSION:-@VERSION@}
+case $PKG_ID in @*@) PKG_ID=org.gpurun.client ;; esac
+case $PKG_VERSION in @*@ | '') PKG_VERSION=unknown ;; esac
+
+me=${0##*/}
+die() { echo "$me: $*" >&2; exit 1; }
+say() { echo "$me: $*"; }
+
+# HOME: trust $HOME when it is a directory we own (installer runs may carry a wrong one), else ask
+# the passwd database.
+UID_NUM=$(id -u)
+resolve_home() {
+  local h
+  if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ "$(stat -c %u "$HOME" 2>/dev/null)" = "$UID_NUM" ]; then
+    h=$HOME
+  else
+    h=$(getent passwd "$UID_NUM" 2>/dev/null | cut -d: -f6)
+    [ -n "$h" ] && [ -d "$h" ] || die "cannot determine your home directory"
+  fi
+  while [ "$h" != / ] && [ "${h%/}" != "$h" ]; do h=${h%/}; done
+  printf '%s' "$h"
+}
+HOME_DIR=$(resolve_home)
+export HOME=$HOME_DIR
+
+# Resolve symlinks so invoking gpurun-service through ~/.local/bin still finds the real install dir.
+SELF=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+HERE=$(cd "$(dirname "$SELF")" && pwd -P)
+ROOTLESS_SUPPORT="$HOME_DIR/.local/share/gpurun"
+if [ "$HERE" = /usr/bin ]; then
+  INSTALL_MODE=system
+  SUPPORT=/usr/share/gpurun
+  BINDIR=/usr/bin
+elif [ -d "$ROOTLESS_SUPPORT/bin" ] && [ "$HERE" = "$(cd "$ROOTLESS_SUPPORT/bin" && pwd -P)" ]; then
+  INSTALL_MODE=rootless
+  SUPPORT=$ROOTLESS_SUPPORT
+  BINDIR="$SUPPORT/bin"
+else
+  die "unrecognized install location $HERE (expected /usr/bin or ~/.local/share/gpurun/bin)"
+fi
+
+# XDG base directories (absolute only; a relative or empty value falls back to the spec default).
+XDG_CONFIG_BASE=${XDG_CONFIG_HOME:-}
+case $XDG_CONFIG_BASE in
+  /*) ;;
+  *) XDG_CONFIG_BASE="$HOME_DIR/.config" ;;
+esac
+XDG_STATE_BASE=${XDG_STATE_HOME:-}
+case $XDG_STATE_BASE in
+  /*) ;;
+  *) XDG_STATE_BASE="$HOME_DIR/.local/state" ;;
+esac
+
+CONFIG_DIR="$XDG_CONFIG_BASE/gpurun"
+LOGDIR="$XDG_STATE_BASE/gpurun"
+CONF="$CONFIG_DIR/client.conf"
+WORKER_TOKEN="$CONFIG_DIR/worker.token"
+UNIT_NAME=org.gpurun.client.service
+UNIT_DIR="$XDG_CONFIG_BASE/systemd/user"
+UNIT="$UNIT_DIR/$UNIT_NAME"
+LAUNCHER="$BINDIR/gpurun-client-launcher"
+
+# GPURUN_SERVICE_DRYRUN=1: print systemctl commands instead of running them (tests).
+systemctl_user() {
+  if [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then echo "[dry-run] systemctl --user $*"; return 0; fi
+  systemctl --user "$@"
+}
+
+is_active() {
+  [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ] && return 1
+  systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null
+}
+
+# find a file shipped in the support directory: rootless payloads use share/, the .deb uses /usr/share/gpurun directly
+find_support_file() { # basename -> REPLY
+  local p
+  for p in "$SUPPORT/share/$1" "$SUPPORT/$1"; do
+    if [ -f "$p" ]; then REPLY=$p; return 0; fi
+  done
+  return 1
+}
+
+# sets CONF_STATE (ok | unset | invalid) and CONF_MSG (the launcher's last message); not run in a
+# subshell, so the variables survive
+CONF_STATE="" CONF_MSG=""
+conf_check() {
+  local out
+  CONF_MSG=""
+  if out=$("$LAUNCHER" --check --conf "$CONF" 2>&1 >/dev/null); then
+    CONF_STATE=ok
+    return 0
+  fi
+  CONF_MSG=$(printf '%s' "$out" | tail -n 1 | sed -e 's/^[0-9-]* [0-9:]* gpurun-client-launcher: //' -e 's/^ERROR: //')
+  case $out in
+    *"SERVER is not set"* | *"no configuration file"*) CONF_STATE=unset ;;
+    *) CONF_STATE=invalid ;;
+  esac
+  return 1
+}
+
+need_configured() {
+  conf_check && return 0
+  case $CONF_STATE in
+    unset) die "not configured: SERVER is not set. Run: $me configure --server HOST:PORT --token-stdin" ;;
+    *) die "configuration is invalid: $CONF_MSG" ;;
+  esac
+}
+
+# ---- _install-unit: render the systemd user unit with absolute paths ------------------------------
+unit_escape() { # string -> for a double-quoted systemd unit value
+  local s=$1
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//%/%%}
+  printf '%s' "$s"
+}
+
+install_unit() {
+  local tpl p tmp e_bindir e_support e_home e_logdir e_conf
+  find_support_file org.gpurun.client.service.in || die "template org.gpurun.client.service.in is missing (reinstall the package)"
+  tpl=$REPLY
+  mkdir -p "$UNIT_DIR" "$LOGDIR" || die "cannot create $UNIT_DIR or $LOGDIR"
+  tmp=$(mktemp "$UNIT_DIR/.$UNIT_NAME.XXXXXX") || die "cannot write to $UNIT_DIR"
+  e_bindir=$(unit_escape "$BINDIR")
+  e_support=$(unit_escape "$SUPPORT")
+  e_home=$(unit_escape "$HOME_DIR")
+  e_logdir=$(unit_escape "$LOGDIR")
+  e_conf=$(unit_escape "$CONF")
+  P_BINDIR=$e_bindir P_SUPPORT=$e_support P_HOME=$e_home P_LOGDIR=$e_logdir P_CONF=$e_conf \
+    awk '
+      function rep(s, k, v,   i, out) { out = ""; while ((i = index(s, k)) > 0) { out = out substr(s, 1, i - 1) v; s = substr(s, i + length(k)) } return out s }
+      { l = $0
+        l = rep(l, "@BINDIR@", ENVIRON["P_BINDIR"]); l = rep(l, "@SUPPORT@", ENVIRON["P_SUPPORT"])
+        l = rep(l, "@HOME@", ENVIRON["P_HOME"]); l = rep(l, "@LOGDIR@", ENVIRON["P_LOGDIR"])
+        l = rep(l, "@CONF@", ENVIRON["P_CONF"]); print l }' "$tpl" >"$tmp" || { rm -f "$tmp"; die "rendering the systemd unit failed"; }
+  chmod 644 "$tmp" && mv -f "$tmp" "$UNIT" || { rm -f "$tmp"; die "cannot install $UNIT"; }
+}
+
+# ---- start / stop / restart ------------------------------------------------------------------------
+do_start() {
+  need_configured
+  [ -f "$UNIT" ] || install_unit
+  systemctl_user daemon-reload || die "systemctl daemon-reload failed"
+  systemctl_user enable "$UNIT_NAME" 2>/dev/null || die "systemctl enable failed"
+  systemctl_user start "$UNIT_NAME" || die "systemctl start failed"
+  say "started $UNIT_NAME (logs: $me logs -f)"
+}
+
+do_stop() {
+  local disable=0
+  [ "${1:-}" = "--disable" ] && disable=1
+  if is_active || [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then
+    say "stopping $UNIT_NAME (systemd waits at most 90 s for the client to drain) ..."
+    systemctl_user stop "$UNIT_NAME" || die "systemctl stop failed"
+    say "stopped"
+  else
+    say "$UNIT_NAME is not active"
+  fi
+  if [ $disable = 1 ]; then
+    systemctl_user disable "$UNIT_NAME" 2>/dev/null || die "systemctl disable failed"
+    say "disabled: it will not start at login until '$me start'"
+  else
+    say "it starts again at your next login (stop --disable prevents that)"
+  fi
+}
+
+do_restart() {
+  need_configured
+  [ -f "$UNIT" ] || install_unit
+  systemctl_user daemon-reload || die "systemctl daemon-reload failed"
+  systemctl_user restart "$UNIT_NAME" || die "systemctl restart failed"
+  say "restarted $UNIT_NAME"
+}
+
+# ---- status / logs ---------------------------------------------------------------------------------
+do_status() {
+  local f sz
+  echo "gpurun client service  ($PKG_ID $PKG_VERSION)"
+  echo "  install:      $INSTALL_MODE"
+  echo "  service:      $UNIT_NAME"
+  if [ -x "$BINDIR/gpurun" ]; then echo "  binary:       $BINDIR/gpurun"; else echo "  binary:       $BINDIR/gpurun  (MISSING)"; fi
+  echo "  config:       $CONF"
+  conf_check
+  case $CONF_STATE in
+    ok) echo "  configured:   yes" ;;
+    unset) echo "  configured:   NO (SERVER is not set): $me configure --server HOST:PORT --token-stdin" ;;
+    *) echo "  configured:   INVALID: $CONF_MSG" ;;
+  esac
+  if [ -f "$UNIT" ]; then echo "  unit:         $UNIT"; else echo "  unit:         $UNIT  (MISSING)"; fi
+  if [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then
+    echo "  systemd:      dry-run (systemctl --user not called)"
+  elif is_active; then
+    echo "  systemd:      active"
+    systemctl --user show "$UNIT_NAME" -p MainPID -p SubState -p Result 2>/dev/null | sed 's/^/    /'
+  else
+    echo "  systemd:      not active  ($me start)"
+  fi
+  for f in "$LOGDIR/client.err.log" "$LOGDIR/client.out.log"; do
+    [ -f "$f" ] || continue
+    sz=$(stat -c %s "$f")
+    if [ "$sz" -gt 52428800 ]; then echo "  log:          $f ($sz bytes) LARGE: run '$me rotate'"; else echo "  log:          $f ($sz bytes)"; fi
+  done
+  for f in "$LOGDIR/client.err.log" "$LOGDIR/client.out.log"; do
+    [ -s "$f" ] || continue
+    echo "--- last lines of ${f##*/}"
+    tail -n 8 "$f"
+  done
+}
+
+do_logs() {
+  local follow=0 n=50
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -f) follow=1 ;;
+      -n) n=${2:?-n needs a number}; shift ;;
+      *) die "logs: unknown option $1" ;;
+    esac
+    shift
+  done
+  local files=()
+  [ -f "$LOGDIR/client.err.log" ] && files+=("$LOGDIR/client.err.log")
+  [ -f "$LOGDIR/client.out.log" ] && files+=("$LOGDIR/client.out.log")
+  [ ${#files[@]} -gt 0 ] || die "no logs yet in $LOGDIR"
+  if [ $follow = 1 ]; then exec tail -n "$n" -F "${files[@]}"; fi
+  tail -n "$n" "${files[@]}"
+}
+
+# copy-truncate (systemd opens the files with O_APPEND), 3 generations
+do_rotate() {
+  local f
+  for f in "$LOGDIR/client.out.log" "$LOGDIR/client.err.log"; do
+    [ -f "$f" ] || continue
+    [ -e "$f.2" ] && mv -f "$f.2" "$f.3"
+    [ -e "$f.1" ] && mv -f "$f.1" "$f.2"
+    cp "$f" "$f.1" && : >"$f" && say "rotated $f"
+  done
+}
+
+# ---- configure -------------------------------------------------------------------------------------
+quote_val() { # value -> right-hand side
+  case $1 in
+    *\"*)
+      case $1 in *\'*) return 1 ;; esac
+      printf "'%s'" "$1" ;;
+    *) printf '"%s"' "$1" ;;
+  esac
+}
+# set_key FILE KEY VALUE: replace the first active KEY= line or append one
+set_key() {
+  local file=$1 key=$2 val=$3 q tmp
+  case $val in *[[:cntrl:]]*) die "$key: control characters are not allowed" ;; esac
+  q=$(quote_val "$val") || die "$key: a value with both ' and \" is not supported"
+  tmp=$(mktemp "$file.XXXXXX") || die "cannot write next to $file"
+  K=$key V=$q awk '
+    BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
+    { if (!done && match($0, "^[ \t]*" k "[ \t]*=")) { print k "=" v; done = 1; next } print }
+    END { if (!done) print k "=" v }' "$file" >"$tmp" && mv -f "$tmp" "$file" || { rm -f "$tmp"; die "cannot update $file"; }
+}
+del_key() { # file key
+  local tmp
+  tmp=$(mktemp "$1.XXXXXX") || die "cannot write next to $1"
+  K=$2 awk '{ if (match($0, "^[ \t]*" ENVIRON["K"] "[ \t]*=")) next; print }' "$1" >"$tmp" && mv -f "$tmp" "$1" || { rm -f "$tmp"; die "cannot update $1"; }
+}
+
+do_configure() {
+  local server="" token_file="" token_stdin=0 ca="" name="" cpu="" gpu="" reserve="" tlsname="" insecure="" notoken="" start=ask
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --server) server=${2:?--server needs HOST:PORT}; shift ;;
+      --token-file) token_file=${2:?--token-file needs a path}; shift ;;
+      --token-stdin) token_stdin=1 ;;
+      --no-token) notoken=1 ;;
+      --ca) ca=${2:?--ca needs a file}; shift ;;
+      --tls-server-name) tlsname=${2:?--tls-server-name needs a name}; shift ;;
+      --insecure) insecure=1 ;;
+      --name) name=${2:?--name needs a value}; shift ;;
+      --cpu-slots) cpu=${2:?--cpu-slots needs a value}; shift ;;
+      --gpu-slots) gpu=${2:?--gpu-slots needs a value}; shift ;;
+      --reserve-cores) reserve=${2:?--reserve-cores needs a value}; shift ;;
+      --start) start=yes ;;
+      --no-start) start=no ;;
+      -h | --help) usage; return 0 ;;
+      *) die "configure: unknown option $1" ;;
+    esac
+    shift
+  done
+  if [ -z "$server" ] && ! grep -q '^[[:space:]]*SERVER[[:space:]]*=' "$CONF" 2>/dev/null; then
+    die "configure: --server HOST:PORT is required the first time"
+  fi
+  if [ $token_stdin = 1 ] && [ -n "$token_file" ]; then die "configure: --token-stdin and --token-file are exclusive"; fi
+  mkdir -p "$CONFIG_DIR" "$LOGDIR" || die "cannot create $CONFIG_DIR or $LOGDIR"
+  if [ ! -f "$CONF" ]; then
+    if find_support_file client.conf.example; then cp "$REPLY" "$CONF"; else : >"$CONF"; fi
+    chmod 600 "$CONF" || die "cannot chmod $CONF"
+  fi
+
+  # the token goes to a 0600 file (umask), never onto a command line
+  local default_token="$WORKER_TOKEN" t="" ttmp=""
+  if [ $token_stdin = 1 ]; then
+    IFS= read -r t || true
+    t=${t%$'\r'}
+    t=${t#"${t%%[![:space:]]*}"}
+    t=${t%"${t##*[![:space:]]}"}
+    [ -n "$t" ] || die "configure: --token-stdin got no token"
+    case $t in *[[:cntrl:]]*) die "configure: the token has control characters" ;; esac
+    ttmp=$(umask 077 && mktemp "$default_token.XXXXXX") || die "cannot write $default_token"
+    printf '%s\n' "$t" >"$ttmp" && chmod 600 "$ttmp" || { rm -f "$ttmp"; die "cannot write $default_token"; }
+  fi
+
+  local work vcheck
+  work=$(mktemp "$CONF.XXXXXX") || { [ -n "$ttmp" ] && rm -f "$ttmp"; die "cannot write next to $CONF"; }
+  cp "$CONF" "$work" || { rm -f "$work" "$ttmp"; die "cannot read $CONF"; }
+  [ -n "$server" ] && set_key "$work" SERVER "$server"
+  if [ -n "$token_file" ]; then set_key "$work" TOKEN_FILE "$token_file"; del_key "$work" NO_TOKEN; fi
+  if [ $token_stdin = 1 ]; then del_key "$work" TOKEN_FILE; del_key "$work" NO_TOKEN; fi
+  if [ -n "$notoken" ]; then set_key "$work" NO_TOKEN 1; del_key "$work" TOKEN_FILE; fi
+  [ -n "$ca" ] && set_key "$work" CA_FILE "$ca"
+  [ -n "$tlsname" ] && set_key "$work" TLS_SERVER_NAME "$tlsname"
+  [ -n "$insecure" ] && set_key "$work" INSECURE 1
+  [ -n "$name" ] && set_key "$work" NAME "$name"
+  [ -n "$cpu" ] && set_key "$work" CPU_SLOTS "$cpu"
+  [ -n "$gpu" ] && set_key "$work" GPU_SLOTS "$gpu"
+  [ -n "$reserve" ] && set_key "$work" RESERVE_CORES "$reserve"
+
+  # Validate the final result before touching client.conf or the token. When a new token is on stdin
+  # the config points at its default path, so validate against the pending temp token instead.
+  vcheck=$work
+  if [ $token_stdin = 1 ]; then
+    vcheck=$(mktemp "$CONF.check.XXXXXX") || { rm -f "$work" "$ttmp"; die "cannot write next to $CONF"; }
+    cp "$work" "$vcheck" || { rm -f "$work" "$vcheck" "$ttmp"; die "cannot prepare configuration check"; }
+    set_key "$vcheck" TOKEN_FILE "$ttmp"
+  fi
+  local msg
+  if ! msg=$("$LAUNCHER" --check --conf "$vcheck" 2>&1); then
+    rm -f "$work" "$ttmp"
+    [ "$vcheck" != "$work" ] && rm -f "$vcheck"
+    echo "$msg" >&2
+    die "configure: the result is not a valid configuration; $CONF was not changed"
+  fi
+  [ "$vcheck" != "$work" ] && rm -f "$vcheck"
+  chmod 600 "$work" || { rm -f "$work" "$ttmp"; die "cannot chmod $work"; }
+  mv -f "$work" "$CONF" || { rm -f "$work" "$ttmp"; die "cannot replace $CONF"; }
+  if [ $token_stdin = 1 ]; then
+    mv -f "$ttmp" "$default_token" || { rm -f "$ttmp"; die "cannot write $default_token"; }
+    say "wrote $default_token (mode 600)"
+  fi
+  say "wrote $CONF"
+  echo "  ${msg#OK: }" | sed "s|$HOME_DIR|~|g"
+  [ -f "$UNIT" ] || install_unit
+  if [ $start = ask ]; then
+    start=no
+    if [ -t 0 ] && [ -t 1 ]; then
+      local a
+      printf 'Start (or restart) the service now? [y/N] '
+      read -r a
+      case $a in y | Y | yes) start=yes ;; esac
+    fi
+  fi
+  if [ $start = yes ]; then
+    if is_active; then do_stop >/dev/null; fi
+    do_start
+  else
+    say "not started. To start: $me start"
+  fi
+}
+
+# ---- uninstall -------------------------------------------------------------------------------------
+do_uninstall() {
+  local purge=0 yes=0 a l
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --purge) purge=1 ;;
+      --yes | -y) yes=1 ;;
+      *) die "uninstall: unknown option $1" ;;
+    esac
+    shift
+  done
+  if [ $purge = 1 ] && [ $yes = 0 ]; then
+    cat <<MSG
+--purge will DELETE:
+  $CONF
+  $WORKER_TOKEN
+  $LOGDIR
+  $HOME_DIR/.gpurun/worker   (worker id, blob cache, job staging and spool)
+MSG
+    if [ "$INSTALL_MODE" = system ]; then
+      echo "in addition to the user service unit. The program files under /usr stay until: sudo apt remove gpurun"
+    else
+      echo "in addition to the program files and the user service unit."
+    fi
+    [ -t 0 ] || die "uninstall --purge needs a terminal to confirm (or pass --yes)"
+    printf "Type 'yes' to delete all of it: "
+    read -r a
+    [ "$a" = yes ] || die "aborted, nothing removed"
+  fi
+
+  if is_active || [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then
+    say "stopping the service (systemd waits at most 90 s) ..."
+    systemctl_user stop "$UNIT_NAME" 2>/dev/null || true
+  fi
+  systemctl_user disable "$UNIT_NAME" 2>/dev/null || true
+  rm -f "$UNIT"
+  systemctl_user daemon-reload 2>/dev/null || true
+
+  if [ "$INSTALL_MODE" = system ]; then
+    # Never remove /usr: the package is owned by dpkg/apt.
+    say "system install: program files under /usr were not removed; remove the package with: sudo apt remove gpurun"
+  else
+    # PATH symlinks, only if they are ours
+    for l in gpurun gpurun-service; do
+      if [ -L "$HOME_DIR/.local/bin/$l" ]; then
+        case $(readlink "$HOME_DIR/.local/bin/$l") in "$BINDIR/"*) rm -f "$HOME_DIR/.local/bin/$l" ;; esac
+      fi
+    done
+    rmdir "$HOME_DIR/.local/bin" "$HOME_DIR/.local" 2>/dev/null
+    rm -rf "$BINDIR" "$SUPPORT/share" "$SUPPORT/README.txt" "$SUPPORT/.restart-after-upgrade"
+  fi
+
+  if [ $purge = 1 ]; then
+    rm -rf "$LOGDIR" "$HOME_DIR/.gpurun/worker" "$CONFIG_DIR"
+    rmdir "$HOME_DIR/.gpurun" "$XDG_CONFIG_BASE/gpurun" "$UNIT_DIR" "$XDG_CONFIG_BASE/systemd" 2>/dev/null
+    say "purged configuration, token, logs and ~/.gpurun/worker"
+  else
+    [ "$INSTALL_MODE" = rootless ] && rmdir "$SUPPORT" 2>/dev/null
+    say "kept your data: $CONF, worker.token, $LOGDIR, ~/.gpurun/worker (uninstall --purge removes them)"
+  fi
+  if [ "$INSTALL_MODE" = system ]; then
+    say "removed the user service unit for $PKG_ID"
+  else
+    say "uninstalled $UNIT_NAME"
+  fi
+}
+
+usage() {
+  cat <<MSG
+usage: $me <command>
+  status                         active? configured? last log lines
+  start | stop [--disable] | restart
+  logs [-f] [-n N]               client.err.log and client.out.log
+  rotate                         copy-truncate the logs now (3 generations)
+  configure --server HOST:PORT [--token-file F | --token-stdin | --no-token] [--ca FILE]
+            [--tls-server-name N] [--insecure] [--name N] [--cpu-slots N] [--gpu-slots S]
+            [--reserve-cores N] [--start | --no-start]
+  uninstall [--purge] [--yes]    remove the service and program; --purge also config, token, logs, ~/.gpurun/worker
+  version
+MSG
+}
+
+main() {
+  local cmd=${1:-}
+  [ $# -gt 0 ] && shift
+  case $cmd in
+    status) do_status ;;
+    start) do_start ;;
+    stop) do_stop "$@" ;;
+    restart) do_restart ;;
+    logs) do_logs "$@" ;;
+    rotate) do_rotate ;;
+    configure) do_configure "$@" ;;
+    uninstall) do_uninstall "$@" ;;
+    version | --version) echo "$PKG_ID $PKG_VERSION"; echo "service $UNIT_NAME"; echo "unit $UNIT"; echo "binary $BINDIR/gpurun" ;;
+    _install-unit) install_unit ;;
+    _conf-state) conf_check; echo "$CONF_STATE" ;;
+    "" | help | -h | --help) usage ;;
+    *) usage >&2; exit 64 ;;
+  esac
+}
+main "$@"
+exit $?

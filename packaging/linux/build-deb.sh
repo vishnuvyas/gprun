@@ -58,7 +58,7 @@ for f in gpurun-client-launcher gpurun-service; do
   subst "$src/$f" >"$root/usr/bin/$f"
   chmod 755 "$root/usr/bin/$f"
 done
-for f in client.conf.example org.gpurun.client.service.in; do
+for f in client.conf.example org.gpurun.client.service.in org.gpurun.server.service.in; do
   cp "$src/$f" "$root/usr/share/gpurun/$f"
 done
 subst "$src/README.txt" >"$root/usr/share/gpurun/README.txt"
@@ -129,6 +129,7 @@ for p in \
   usr/share/gpurun/client.conf.example \
   usr/share/gpurun/README.txt \
   usr/share/gpurun/org.gpurun.client.service.in \
+  usr/share/gpurun/org.gpurun.server.service.in \
   usr/share/doc/gpurun/copyright \
   usr/share/doc/gpurun/README.md; do
   printf '%s\n' "$listing" | grep -Eq "[[:space:]]\./$p$" || die "package payload is missing ./$p"

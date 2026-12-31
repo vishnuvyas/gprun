@@ -8,6 +8,9 @@ supports two installation modes:
   paths under `/usr`, tracked by dpkg/apt).
 * **Rootless install** with `./dist/gpurun-install dist/gpurun_<version>_<arch>.deb` (no root;
   everything is written under your `$HOME`, with a per-user `systemd --user` service).
+* **Rootless server install** with `./dist/gpurun-install --server dist/gpurun_<version>_<arch>.deb`:
+  the same rootless client plus a `systemd --user` server on all interfaces (`:7070` gRPC,
+  `:8080` dashboard) and a local CPU worker using half the detected online cores.
 
 Both modes use the same `gpurun-service` commands as the macOS package: `configure`, `start`,
 `stop [--disable]`, `restart`, `status`, `logs [-f] [-n N]`, `rotate`, `uninstall [--purge]
@@ -72,7 +75,7 @@ installs it.
 | `/usr/bin/gpurun` | client and CLI |
 | `/usr/bin/gpurun-client-launcher` | validates `client.conf` and `exec`s `gpurun client` |
 | `/usr/bin/gpurun-service` | `configure`, `start`, `stop`, `restart`, `status`, `logs`, `rotate`, `uninstall`, `version` |
-| `/usr/share/gpurun/` | `client.conf.example`, `README.txt`, systemd unit template `org.gpurun.client.service.in` |
+| `/usr/share/gpurun/` | `client.conf.example`, `README.txt`, systemd user unit templates `org.gpurun.client.service.in` and `org.gpurun.server.service.in` |
 | `/usr/share/doc/gpurun/` | `copyright`, `README.md` |
 
 The cgo binary's dynamic dependencies are recorded as `Depends: libc6 (>= ...), libgcc-s1`;
@@ -116,17 +119,53 @@ extraction temp directory is under `~/.local/share/gpurun` and is removed on exi
 `GPURUN_SERVICE_DRYRUN=1` makes the invoked `gpurun-service` print its `systemctl --user`
 commands instead of running them (used by tests).
 
+### Rootless server install (`--server`)
+
+```sh
+./dist/gpurun-install --server dist/gpurun_<version>_<arch>.deb
+# or: ./dist/gpurun-install dist/gpurun_<version>_<arch>.deb --server
+```
+
+`--server` adds a server and a local CPU worker to the rootless client install, with no root:
+
+* Generates missing token files under `$XDG_CONFIG_HOME/gpurun` (default `~/.config/gpurun`),
+  mode 0600: `worker.token` (also the local client token), `submit.token` and `view.token`.
+  Existing tokens are preserved on upgrade; generated tokens are 32 random bytes, base64.
+* If `client.conf` is absent, writes a local CPU-only worker config: `SERVER=127.0.0.1:7070`,
+  `INSECURE=1`, `NAME=local-cpu`, `CPU_SLOTS=<half of detected online cores, minimum 1>`,
+  `GPU_SLOTS=none` (mode 0600). Existing `client.conf` is never overwritten.
+* Renders `~/.config/systemd/user/org.gpurun.server.service` from
+  `org.gpurun.server.service.in`: `gpurun serve --data-dir
+  "$XDG_DATA_HOME/gpurun/server" --listen :7070 --http-addr :8080 --allow-plaintext` with the
+  three token files, server logs in `$XDG_STATE_HOME/gpurun/server.{out,err}.log`,
+  `Restart=on-failure`, `RestartSec=20`.
+* Runs `systemctl --user daemon-reload`, then enables/starts `org.gpurun.server.service` before
+  `org.gpurun.client.service`. On upgrade it stops the running client/server units before replacing
+  binaries and restarts them (server first) afterwards, keeping tokens, config and data.
+* Prints the worker/submit/view tokens, detected non-loopback host address(es), server/dashboard
+  URLs and a ready-to-copy `gpurun-service configure --server HOST:7070 --token-stdin` command for
+  another machine. The same summary is saved to `$XDG_CONFIG_HOME/gpurun/server-info.txt` (0600).
+
+The server listens on all interfaces with plaintext gRPC/dashboard and token authentication; use
+it on a trusted LAN or Tailscale network (no TLS or firewall setup is done). Inspect the server with
+`systemctl --user status org.gpurun.server.service` and
+`journalctl --user -u org.gpurun.server.service` (or `gpurun-service logs` for client logs).
+
 Per-user paths (both modes):
 
 | path | what |
 |---|---|
 | `~/.local/share/gpurun/bin/{gpurun,gpurun-client-launcher,gpurun-service}` | rootless program files |
-| `~/.local/share/gpurun/share/` | rootless copy of `client.conf.example`, `README.txt`, unit template |
+| `~/.local/share/gpurun/share/` | rootless copy of `client.conf.example`, `README.txt`, client and server unit templates |
 | `~/.local/bin/gpurun`, `~/.local/bin/gpurun-service` | convenience symlinks (rootless) |
 | `~/.config/gpurun/client.conf` | settings, mode 0600 (or `$XDG_CONFIG_HOME/gpurun/client.conf`) |
-| `~/.config/gpurun/worker.token` | default worker token, mode 0600 (written by `configure --token-stdin`) |
-| `~/.config/systemd/user/org.gpurun.client.service` | rendered user unit with absolute paths |
-| `~/.local/state/gpurun/` | `client.out.log`, `client.err.log` (+ `.1 .2 .3`), or `$XDG_STATE_HOME/gpurun` |
+| `~/.config/gpurun/worker.token` | default worker token, mode 0600 (written by `configure --token-stdin` or `--server`) |
+| `~/.config/gpurun/submit.token`, `view.token` | rootless server submit/view tokens, mode 0600 (`--server`) |
+| `~/.config/gpurun/server-info.txt` | rootless server tokens/addresses/URLs/configure command, mode 0600 (`--server`) |
+| `~/.config/systemd/user/org.gpurun.client.service` | rendered client user unit with absolute paths |
+| `~/.config/systemd/user/org.gpurun.server.service` | rendered server user unit with absolute paths (`--server`) |
+| `~/.local/state/gpurun/` | `client.{out,err}.log` and `server.{out,err}.log` (+ rotations), or `$XDG_STATE_HOME/gpurun` |
+| `~/.local/share/gpurun/server` | rootless server data dir (or `$XDG_DATA_HOME/gpurun/server`) |
 | `~/.gpurun/worker` | worker id, blob cache, job staging; kept on upgrade and non-purge uninstall |
 
 ## Configuration and day-to-day use
@@ -184,10 +223,12 @@ CPU-only machines as well as with a real GPU. It is dynamically linked against g
 
 ## Upgrade and uninstall
 
-**Rootless upgrade:** run `./dist/gpurun-install` with the new `.deb` again. A configured service
-is stopped before files are replaced and restarted after; existing `client.conf`,
-`worker.token`, logs and `~/.gpurun/worker` are preserved (verified by
-`packaging/linux/test-install.sh`). An unconfigured/invalid config is not started.
+**Rootless upgrade:** run `./dist/gpurun-install` (or `--server`) with the new `.deb` again. A
+configured service (and active server unit) is stopped before files are replaced and restarted
+after (server first, then client); existing `client.conf`, `worker.token`, `submit.token`,
+`view.token`, logs, server data and `~/.gpurun/worker` are preserved (verified by
+`packaging/linux/test-install.sh`). An unconfigured/invalid config is not started. `--server`
+also refreshes `server-info.txt`.
 
 **System upgrade:** `sudo apt install ./dist/gpurun_<newversion>_<arch>.deb`, then re-render the
 unit with `gpurun-service _install-unit` (or `gpurun-service configure`), or simply run
@@ -198,31 +239,35 @@ apt.
 **Uninstall:**
 
 ```sh
-gpurun-service uninstall                 # remove unit, symlinks and rootless program files;
-                                         # keeps client.conf, worker.token, logs, ~/.gpurun/worker
-gpurun-service uninstall --purge         # also delete config, token, logs, ~/.gpurun/worker
+gpurun-service uninstall                 # remove client and server units, symlinks and rootless
+                                         # program files; keeps config, tokens, logs and data
+gpurun-service uninstall --purge         # also delete config, worker/submit/view tokens,
+                                         # server-info.txt, logs, server data, ~/.gpurun/worker
                                          # (prompts; --yes skips the prompt)
 sudo apt remove gpurun                   # system install: remove package files from /usr
 ```
 
-For a system install, run `gpurun-service uninstall` first (removes the user unit; `--purge`
+For a system install, run `gpurun-service uninstall` first (removes the user units; `--purge`
 also removes per-user config/token/logs/worker data), then `sudo apt remove gpurun` (or
 `sudo apt purge gpurun`; apt purge does not touch per-user data under `$HOME`). For a rootless
-install, `gpurun-service uninstall` removes the user unit, symlinks and program files under
-`~/.local/share/gpurun` while keeping config, token, logs and `~/.gpurun/worker`; use
-`gpurun-service uninstall --purge --yes` to remove those user data too. Neither mode removes
-the downloaded `.deb` or `gpurun-install` files.
+install (client or `--server`), `gpurun-service uninstall` stops/removes the client and server
+user units, symlinks and program files under `~/.local/share/gpurun` while keeping config,
+tokens, `server-info.txt`, logs, server data and `~/.gpurun/worker`; use
+`gpurun-service uninstall --purge --yes` to remove those user data and server tokens/data/logs
+too. Neither mode removes the downloaded `.deb` or `gpurun-install` files.
 
 ## Tests
 
 * `packaging/linux/test-service.sh` — launcher/service behavior in temp HOME(s) with
-  `GPURUN_SERVICE_DRYRUN=1` (including a system-install overlay test when unprivileged user
-  namespaces/overlayfs are available).
+  `GPURUN_SERVICE_DRYRUN=1`, including server unit rendering, token/config/info generation,
+  server token preservation, uninstall/`--purge` cleanup, XDG data fallback, and a
+  system-install overlay test when unprivileged user namespaces/overlayfs are available.
 * `packaging/linux/test-install.sh` — builds synthetic `.deb`s with `build-deb.sh`, verifies
-  `dpkg-deb -I` metadata and `dpkg-deb -c` FHS payload, then tests rootless install, configured
-  upgrade ordering (fake `systemctl` records the binary hash at stop/start), config/token/worker
-  preservation, invalid-config upgrade, non-purge uninstall, reinstall, `--purge`, dry-run and
-  error handling in a temp HOME containing spaces and a literal `~`.
+  `dpkg-deb -I` metadata and `dpkg-deb -c` FHS payload, then tests rootless client install,
+  configured upgrade ordering (fake `systemctl` records the binary hash at stop/start), config/token/worker
+  preservation, invalid-config upgrade, non-purge uninstall, reinstall, `--purge`, dry-run,
+  rootless `--server` install/upgrade/uninstall/`--purge`/dry-run, argument parsing and error
+  handling in temp HOMEs containing spaces and a literal `~`.
 
 ## Troubleshooting
 
@@ -232,6 +277,10 @@ the downloaded `.deb` or `gpurun-install` files.
   `/usr/bin`, `~/.local/share/gpurun/bin`, or the `~/.local/bin` symlink (not a source checkout).
 * `gpurun-service start` fails with `systemctl` errors: ensure a `systemd --user` session exists
   (`systemctl --user status`); over SSH without a user bus, services cannot be started.
+* Rootless server: `systemctl --user status org.gpurun.server.service` (logs:
+  `systemctl --user status` / `journalctl --user -u org.gpurun.server.service`, or
+  `~/.local/state/gpurun/server.{out,err}.log`); tokens and the remote-worker configure command
+  are reprinted to stdout and stored in `~/.config/gpurun/server-info.txt` (mode 0600).
 * "token file ... has mode 644": `chmod 600 ~/.config/gpurun/worker.token`.
 * "INSECURE=1 ... only allowed for a loopback SERVER": plaintext is refused for remote servers;
   configure `CA_FILE` for a private CA instead.

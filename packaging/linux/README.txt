@@ -4,13 +4,28 @@ FILES (rootless install)
   ~/.local/share/gpurun/bin/gpurun                   the client (also: gpurun submit/jobs/workers ...)
   ~/.local/share/gpurun/bin/gpurun-client-launcher   what systemd --user runs: reads client.conf, execs gpurun client
   ~/.local/share/gpurun/bin/gpurun-service           start/stop/status/logs/configure/uninstall
-  ~/.local/share/gpurun/share/                       systemd unit template, client.conf.example, instructions
+  ~/.local/share/gpurun/share/                       systemd unit templates, client.conf.example, instructions
   ~/.config/gpurun/client.conf                       your settings (never overwritten by upgrades)
   ~/.config/gpurun/worker.token                      the worker token (mode 600), if you made one with configure
-  ~/.config/systemd/user/org.gpurun.client.service   the service definition (rendered with absolute paths)
-  ~/.local/state/gpurun/                             client.out.log, client.err.log (+ .1 .2 .3), install.log
+  ~/.config/gpurun/submit.token, view.token          rootless server tokens (mode 600, with --server)
+  ~/.config/gpurun/server-info.txt                   server tokens/IPs/URLs/configure command (mode 600, with --server)
+  ~/.config/systemd/user/org.gpurun.client.service   the client service definition (rendered with absolute paths)
+  ~/.config/systemd/user/org.gpurun.server.service   the server service definition (with --server)
+  ~/.local/state/gpurun/                             client.out.log, client.err.log, server.out.log, server.err.log
+  ~/.local/share/gpurun/server                       rootless server data dir (or $XDG_DATA_HOME/gpurun/server)
   ~/.gpurun/worker                                   worker id, blob cache, job staging (kept on upgrade/uninstall)
   ~/.local/bin/gpurun, gpurun-service                symlinks (add ~/.local/bin to PATH to use them)
+
+ROOTLESS SERVER (optional, no root)
+  ./gpurun-install --server gpurun_<version>_<arch>.deb
+  The server listens on all interfaces (:7070 gRPC, :8080 dashboard, plaintext with token auth)
+  and a local CPU worker is configured for 127.0.0.1:7070 with half the online cores
+  (minimum 1), GPU_SLOTS=none. Tokens, detected host address(es), dashboard URL and a
+  `gpurun-service configure --server HOST:7070 --token-stdin` command for other machines are
+  printed and saved to ~/.config/gpurun/server-info.txt (mode 600). Existing tokens/config are
+  kept on upgrade. Check the server with:
+    systemctl --user status org.gpurun.server.service
+    systemctl --user status org.gpurun.client.service
 
 FILES (system install with apt)
   /usr/bin/gpurun, gpurun-client-launcher, gpurun-service
@@ -39,9 +54,10 @@ UPGRADE
   System:   sudo apt install ./gpurun_<version>_<arch>.deb (or sudo apt remove gpurun).
 
 UNINSTALL
-  gpurun-service uninstall            removes the user service, symlinks and rootless program files;
-                                      keeps config, token, logs, ~/.gpurun/worker
-  gpurun-service uninstall --purge    removes those too (asks first; --yes skips the prompt)
+  gpurun-service uninstall            removes the client and server user units, symlinks and rootless
+                                      program files; keeps config, tokens, server-info, logs and data
+  gpurun-service uninstall --purge    also removes config, worker/submit/view tokens, server-info.txt,
+                                      logs, server data and ~/.gpurun/worker (asks first; --yes skips prompt)
   System install: gpurun-service uninstall only removes your per-user unit; remove the package with:
   sudo apt remove gpurun (add --purge to also remove system config, though per-user data stays until
   `gpurun-service uninstall --purge`).

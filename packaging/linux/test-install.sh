@@ -136,6 +136,7 @@ for p in \
   ./usr/share/gpurun/client.conf.example \
   ./usr/share/gpurun/README.txt \
   ./usr/share/gpurun/org.gpurun.client.service.in \
+  ./usr/share/gpurun/org.gpurun.server.service.in \
   ./usr/share/doc/gpurun/copyright \
   ./usr/share/doc/gpurun/README.md; do
   printf '%s\n' "$listing" | grep -Fq -- "$p" || fail "dpkg-deb -c missing $p"
@@ -168,6 +169,10 @@ case $cmd in
     fi
     # Also record a marker of the installed launcher so ordering can be checked.
     echo "$cmd $h" >>"$log"
+    if [ -n "${FAKE_SYSTEMCTL_UNITLOG:-}" ]; then
+      shift
+      echo "$cmd $*" >>"$FAKE_SYSTEMCTL_UNITLOG"
+    fi
     exit 0
     ;;
   *) exit 0 ;;
@@ -190,6 +195,11 @@ CONF="$CONF_DIR/client.conf"
 TOKEN="$CONF_DIR/worker.token"
 LOGDIR="$STATE_BASE/gpurun"
 UNIT="$CFG_BASE/systemd/user/org.gpurun.client.service"
+SERVER_UNIT="$CFG_BASE/systemd/user/org.gpurun.server.service"
+SUBMIT_TOKEN="$CONF_DIR/submit.token"
+VIEW_TOKEN="$CONF_DIR/view.token"
+SERVER_INFO="$CONF_DIR/server-info.txt"
+SERVER_DATA="$H/.local/share/gpurun/server"
 WORKER="$H/.gpurun/worker/id"
 SLOG="$ROOT/systemctl.log"
 
@@ -227,6 +237,12 @@ grep -Fq "StandardOutput=append:$LOGDIR/client.out.log" "$UNIT" || fail "unit lo
 assert_file "$CONF"
 assert_eq "$(stat -c %a "$CONF")" "600" "fresh config skeleton mode"
 assert_no_file "$TOKEN"
+assert_no_file "$SUBMIT_TOKEN"
+assert_no_file "$VIEW_TOKEN"
+assert_no_file "$SERVER_INFO"
+assert_no_file "$SERVER_UNIT"
+assert_no_file "$SERVER_DATA"
+assert_file "$SHAREDIR/org.gpurun.server.service.in"
 assert_file "$H/.local/bin/gpurun"
 assert_file "$H/.local/bin/gpurun-service"
 assert_eq "$(readlink "$H/.local/bin/gpurun")" "$BINDIR/gpurun" "gpurun symlink"
@@ -352,9 +368,268 @@ run_ok "dryrun upgrade" env HOME="$HD" XDG_CONFIG_HOME="$HD/.config" XDG_STATE_H
 assert_contains "$RETURN_OUT" "[dry-run] systemctl --user stop org.gpurun.client.service" "dryrun upgrade stop"
 assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.client.service" "dryrun upgrade start"
 
+# ---- rootless server install (--server) in a HOME with spaces and a literal ~ --------------------
+HS="$ROOT/home server~tilde"
+mkdir -p "$HS"
+S_PREFIX="$HS/.local/share/gpurun"
+S_BINDIR="$S_PREFIX/bin"
+S_SHAREDIR="$S_PREFIX/share"
+S_SVC="$S_BINDIR/gpurun-service"
+S_LAUNCHER="$S_BINDIR/gpurun-client-launcher"
+S_CFG_BASE="$HS/xdg config"
+S_STATE_BASE="$HS/xdg state"
+S_DATA_BASE="$HS/xdg data"
+S_CONF_DIR="$S_CFG_BASE/gpurun"
+S_CONF="$S_CONF_DIR/client.conf"
+S_WORKER_TOKEN="$S_CONF_DIR/worker.token"
+S_SUBMIT_TOKEN="$S_CONF_DIR/submit.token"
+S_VIEW_TOKEN="$S_CONF_DIR/view.token"
+S_INFO="$S_CONF_DIR/server-info.txt"
+S_LOGDIR="$S_STATE_BASE/gpurun"
+S_CLIENT_UNIT="$S_CFG_BASE/systemd/user/org.gpurun.client.service"
+S_SERVER_UNIT="$S_CFG_BASE/systemd/user/org.gpurun.server.service"
+S_SERVER_DATA="$S_DATA_BASE/gpurun/server"
+S_SLOG="$ROOT/server-systemctl.log"
+S_UNITLOG="$ROOT/server-units.log"
+S_WORKER="$HS/.gpurun/worker/id"
+
+server_env() {
+  env HOME="$HS" XDG_CONFIG_HOME="$S_CFG_BASE" XDG_STATE_HOME="$S_STATE_BASE" XDG_DATA_HOME="$S_DATA_BASE" \
+    PATH="$FAKEBIN:$PATH" FAKE_SYSTEMCTL_LOG="$S_SLOG" FAKE_SYSTEMCTL_UNITLOG="$S_UNITLOG" \
+    FAKE_GPURUN_PATH="$S_BINDIR/gpurun" "$@"
+}
+
+online=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+case $online in '' | *[!0-9]* | 0) online=1 ;; esac
+EXPECTED_CPU=$((online / 2))
+[ "$EXPECTED_CPU" -ge 1 ] || EXPECTED_CPU=1
+
+: >"$S_SLOG"
+: >"$S_UNITLOG"
+run_ok "fresh --server install" server_env "$SRC/gpurun-install" --server "$DEB1"
+fresh_server_out=$RETURN_OUT
+assert_contains "$fresh_server_out" "installed gpurun 1.2.3-test to $S_PREFIX (server + local CPU worker)" "server fresh install message"
+for f in "$S_WORKER_TOKEN" "$S_SUBMIT_TOKEN" "$S_VIEW_TOKEN"; do
+  assert_file "$f"
+  assert_eq "$(stat -c %a "$f")" "600" "server token mode $f"
+  [ -s "$f" ] || fail "server token is empty: $f"
+  case $(cat "$f") in
+    *[!A-Za-z0-9+/=]* | '') fail "server token is not base64: $f" ;;
+  esac
+  [ "$(printf '%s' "$(cat "$f")" | wc -c | tr -d ' ')" = 44 ] || fail "server token is not 32 random bytes base64: $f"
+  case $(cat "$f") in *'=') ;; *) fail "server token missing base64 padding: $f" ;; esac
+done
+S_WORKER_VAL=$(cat "$S_WORKER_TOKEN")
+S_SUBMIT_VAL=$(cat "$S_SUBMIT_TOKEN")
+S_VIEW_VAL=$(cat "$S_VIEW_TOKEN")
+[ "$S_WORKER_VAL" != "$S_SUBMIT_VAL" ] && [ "$S_WORKER_VAL" != "$S_VIEW_VAL" ] && [ "$S_SUBMIT_VAL" != "$S_VIEW_VAL" ] ||
+  fail "server tokens are not distinct"
+assert_file "$S_CONF"
+assert_eq "$(stat -c %a "$S_CONF")" "600" "server client.conf mode"
+grep -Fqx 'SERVER="127.0.0.1:7070"' "$S_CONF" || fail "server client.conf SERVER"
+grep -Fqx 'INSECURE="1"' "$S_CONF" || fail "server client.conf INSECURE"
+grep -Fqx 'NAME="local-cpu"' "$S_CONF" || fail "server client.conf NAME"
+grep -Fqx "CPU_SLOTS=\"$EXPECTED_CPU\"" "$S_CONF" || fail "server client.conf CPU_SLOTS (wanted $EXPECTED_CPU)"
+grep -Fqx 'GPU_SLOTS="none"' "$S_CONF" || fail "server client.conf GPU_SLOTS"
+run_ok "server local launcher check" server_env "$S_LAUNCHER" --check
+assert_contains "$RETURN_OUT" "client --server 127.0.0.1:7070" "server local launcher server"
+assert_contains "$RETURN_OUT" "--insecure" "server local launcher insecure"
+assert_contains "$RETURN_OUT" "--gpu-slots none" "server local launcher gpu none"
+assert_file "$S_CLIENT_UNIT"
+assert_file "$S_SERVER_UNIT"
+assert_file "$S_SERVER_DATA"
+for needle in \
+  "ExecStart=\"$S_BINDIR/gpurun\" serve --data-dir \"$S_SERVER_DATA\" --listen :7070 --http-addr :8080 --allow-plaintext --worker-token-file \"$S_CONF_DIR/worker.token\" --submit-token-file \"$S_CONF_DIR/submit.token\" --view-token-file \"$S_CONF_DIR/view.token\"" \
+  "Environment=\"HOME=$HS\"" \
+  "Environment=\"XDG_CONFIG_HOME=$S_CFG_BASE\"" \
+  "Environment=\"XDG_STATE_HOME=$S_STATE_BASE\"" \
+  "Restart=on-failure" \
+  "RestartSec=20" \
+  "StandardOutput=append:$S_LOGDIR/server.out.log" \
+  "StandardError=append:$S_LOGDIR/server.err.log" \
+  "WantedBy=default.target"; do
+  grep -Fq -- "$needle" "$S_SERVER_UNIT" || fail "server unit missing: $needle"
+done
+assert_file "$S_INFO"
+assert_eq "$(stat -c %a "$S_INFO")" "600" "server-info mode"
+assert_contains "$(cat "$S_INFO")" "$S_WORKER_VAL" "server-info worker token"
+assert_contains "$(cat "$S_INFO")" "$S_SUBMIT_VAL" "server-info submit token"
+assert_contains "$(cat "$S_INFO")" "$S_VIEW_VAL" "server-info view token"
+assert_contains "$(cat "$S_INFO")" ":7070" "server-info gRPC port"
+assert_contains "$(cat "$S_INFO")" "http://" "server-info dashboard URL"
+assert_contains "$(cat "$S_INFO")" ":8080" "server-info dashboard port"
+assert_contains "$(cat "$S_INFO")" "gpurun-service configure --server " "server-info configure command"
+assert_contains "$(cat "$S_INFO")" ":7070 --token-stdin" "server-info configure token stdin"
+assert_contains "$fresh_server_out" "$S_WORKER_VAL" "fresh server stdout worker token"
+assert_contains "$fresh_server_out" "$S_SUBMIT_VAL" "fresh server stdout submit token"
+assert_contains "$fresh_server_out" "$S_VIEW_VAL" "fresh server stdout view token"
+assert_contains "$fresh_server_out" "gpurun-service configure --server " "fresh server stdout configure command"
+assert_contains "$fresh_server_out" "http://" "fresh server stdout dashboard URL"
+while IFS= read -r info_line || [ -n "$info_line" ]; do
+  [ -z "$info_line" ] && continue
+  assert_contains "$fresh_server_out" "$info_line" "server-info line printed to stdout"
+done <"$S_INFO"
+grep -Fq "start org.gpurun.server.service" "$S_UNITLOG" || fail "fresh --server did not start server unit"
+grep -Fq "start org.gpurun.client.service" "$S_UNITLOG" || fail "fresh --server did not start client unit"
+grep -Fq "daemon-reload" "$S_UNITLOG" || fail "fresh --server did not daemon-reload"
+assert_not_contains "$(cat "$S_UNITLOG")" "stop " "fresh --server must not stop units"
+srv_start_line=$(grep -n '^start org.gpurun.server.service$' "$S_UNITLOG" | head -n 1 | cut -d: -f1)
+cli_start_line=$(grep -n '^start org.gpurun.client.service$' "$S_UNITLOG" | head -n 1 | cut -d: -f1)
+[ -n "$srv_start_line" ] && [ -n "$cli_start_line" ] && [ "$srv_start_line" -lt "$cli_start_line" ] ||
+  fail "server unit was not started before client unit"
+
+# Mark user data and verify upgrade preserves every token/config/data file.
+printf '# user marker stays across server upgrades\n' >>"$S_CONF"
+mkdir -p "$S_SERVER_DATA" "$S_LOGDIR" "$HS/.gpurun/worker"
+printf 'server-data-marker\n' >"$S_SERVER_DATA/marker"
+printf 'server-log-line\n' >"$S_LOGDIR/server.out.log"
+printf 'server-err-line\n' >"$S_LOGDIR/server.err.log"
+printf 'worker-id-123\n' >"$S_WORKER"
+s_conf_before=$(sha "$S_CONF")
+s_worker_before=$(sha "$S_WORKER_TOKEN")
+s_submit_before=$(sha "$S_SUBMIT_TOKEN")
+s_view_before=$(sha "$S_VIEW_TOKEN")
+s_data_before=$(sha "$S_SERVER_DATA/marker")
+s_log_before=$(sha "$S_LOGDIR/server.out.log")
+s_worker_data_before=$(sha "$S_WORKER")
+s_old_hash=$(sha "$S_BINDIR/gpurun")
+s_new_hash=$(sha "$FAKE2")
+
+: >"$S_SLOG"
+: >"$S_UNITLOG"
+run_ok "upgrade --server (flag after path)" server_env "$SRC/gpurun-install" "$DEB2" --server
+assert_contains "$RETURN_OUT" "stopping the existing configured service for upgrade" "server upgrade client stop message"
+assert_contains "$RETURN_OUT" "stopping the existing server service for upgrade" "server upgrade server stop message"
+assert_contains "$RETURN_OUT" "started the server service" "server upgrade server start message"
+assert_contains "$RETURN_OUT" "restarted the configured service" "server upgrade client start message"
+assert_contains "$RETURN_OUT" "$S_WORKER_VAL" "server upgrade prints preserved worker token"
+assert_eq "$(sha "$S_BINDIR/gpurun")" "$s_new_hash" "server upgrade installed new binary"
+assert_eq "$(sha "$S_CONF")" "$s_conf_before" "server upgrade changed config"
+assert_eq "$(sha "$S_WORKER_TOKEN")" "$s_worker_before" "server upgrade changed worker token"
+assert_eq "$(sha "$S_SUBMIT_TOKEN")" "$s_submit_before" "server upgrade changed submit token"
+assert_eq "$(sha "$S_VIEW_TOKEN")" "$s_view_before" "server upgrade changed view token"
+assert_eq "$(sha "$S_SERVER_DATA/marker")" "$s_data_before" "server upgrade changed server data"
+assert_eq "$(sha "$S_LOGDIR/server.out.log")" "$s_log_before" "server upgrade changed server logs"
+assert_eq "$(sha "$S_WORKER")" "$s_worker_data_before" "server upgrade changed worker data"
+for f in "$S_WORKER_TOKEN" "$S_SUBMIT_TOKEN" "$S_VIEW_TOKEN"; do
+  assert_eq "$(stat -c %a "$f")" "600" "server upgrade token mode $f"
+done
+assert_eq "$(stat -c %a "$S_INFO")" "600" "server upgrade server-info mode"
+assert_contains "$(cat "$S_INFO")" "$S_WORKER_VAL" "server upgrade info preserved worker token"
+assert_contains "$(cat "$S_INFO")" "$S_SUBMIT_VAL" "server upgrade info preserved submit token"
+assert_contains "$(cat "$S_INFO")" "$S_VIEW_VAL" "server upgrade info preserved view token"
+grep -Fxq "stop $s_old_hash" "$S_SLOG" || fail "server upgrade did not stop old units before replacing files"
+grep -Fxq "start $s_new_hash" "$S_SLOG" || fail "server upgrade did not start new units after replacing files"
+last_stop_line=$(grep -n '^stop ' "$S_SLOG" | tail -n 1 | cut -d: -f1)
+first_start_line=$(grep -n "^start $s_new_hash\$" "$S_SLOG" | head -n 1 | cut -d: -f1)
+[ -n "$last_stop_line" ] && [ -n "$first_start_line" ] && [ "$last_stop_line" -lt "$first_start_line" ] ||
+  fail "server upgrade stop was not before start"
+[ "$(grep -c "^stop $s_old_hash\$" "$S_SLOG")" -ge 2 ] || fail "server upgrade did not stop both client and server"
+[ "$(grep -c "^start $s_new_hash\$" "$S_SLOG")" -ge 2 ] || fail "server upgrade did not start both server and client"
+grep -Fxq "stop org.gpurun.server.service" "$S_UNITLOG" || fail "server upgrade did not stop server unit"
+grep -Fxq "start org.gpurun.server.service" "$S_UNITLOG" || fail "server upgrade did not start server unit"
+grep -Fxq "stop org.gpurun.client.service" "$S_UNITLOG" || fail "server upgrade did not stop client unit"
+grep -Fxq "start org.gpurun.client.service" "$S_UNITLOG" || fail "server upgrade did not start client unit"
+u_srv_start=$(grep -n '^start org.gpurun.server.service$' "$S_UNITLOG" | head -n 1 | cut -d: -f1)
+u_cli_start=$(grep -n '^start org.gpurun.client.service$' "$S_UNITLOG" | head -n 1 | cut -d: -f1)
+[ "$u_srv_start" -lt "$u_cli_start" ] || fail "server upgrade did not start server before client"
+
+# ---- rootless server uninstall removes units/program; --purge removes server data/tokens too ----
+: >"$S_UNITLOG"
+run_ok "server uninstall" server_env "$S_SVC" uninstall
+assert_contains "$RETURN_OUT" "uninstalled org.gpurun.server.service" "server uninstall message"
+assert_contains "$RETURN_OUT" "kept your data" "server uninstall keep message"
+assert_no_file "$S_SERVER_UNIT"
+assert_no_file "$S_CLIENT_UNIT"
+assert_no_file "$S_PREFIX"
+assert_file "$S_CONF"
+assert_file "$S_WORKER_TOKEN"
+assert_file "$S_SUBMIT_TOKEN"
+assert_file "$S_VIEW_TOKEN"
+assert_file "$S_INFO"
+assert_file "$S_SERVER_DATA/marker"
+assert_file "$S_LOGDIR/server.out.log"
+assert_file "$S_WORKER"
+grep -Fxq "stop org.gpurun.server.service" "$S_UNITLOG" || fail "server uninstall did not stop server unit"
+grep -Fxq "disable org.gpurun.server.service" "$S_UNITLOG" || fail "server uninstall did not disable server unit"
+
+# Reinstall over kept data preserves tokens/config/data, then purge removes server files too.
+: >"$S_SLOG"
+: >"$S_UNITLOG"
+run_ok "server reinstall over kept data" server_env "$SRC/gpurun-install" --server "$DEB2"
+assert_eq "$(sha "$S_CONF")" "$s_conf_before" "server reinstall changed config"
+assert_eq "$(sha "$S_WORKER_TOKEN")" "$s_worker_before" "server reinstall changed worker token"
+assert_eq "$(sha "$S_SUBMIT_TOKEN")" "$s_submit_before" "server reinstall changed submit token"
+assert_eq "$(sha "$S_VIEW_TOKEN")" "$s_view_before" "server reinstall changed view token"
+assert_eq "$(sha "$S_SERVER_DATA/marker")" "$s_data_before" "server reinstall changed server data"
+assert_file "$S_SERVER_UNIT"
+run_ok "server uninstall --purge --yes" server_env "$S_BINDIR/gpurun-service" uninstall --purge --yes
+assert_contains "$RETURN_OUT" "purged configuration, token, logs and ~/.gpurun/worker" "server purge message"
+assert_no_file "$S_CONF"
+assert_no_file "$S_WORKER_TOKEN"
+assert_no_file "$S_SUBMIT_TOKEN"
+assert_no_file "$S_VIEW_TOKEN"
+assert_no_file "$S_INFO"
+assert_no_file "$S_CONF_DIR"
+assert_no_file "$S_LOGDIR"
+assert_no_file "$S_SERVER_DATA"
+assert_no_file "$S_DATA_BASE/gpurun"
+assert_no_file "$S_PREFIX"
+assert_no_file "$S_CLIENT_UNIT"
+assert_no_file "$S_SERVER_UNIT"
+assert_no_file "$S_WORKER"
+assert_no_file "$S_BINDIR"
+
+# ---- DRYRUN=1 with --server installs files/tokens/units and only prints systemctl ---------------
+HDS="$ROOT/home dryrun server~"
+mkdir -p "$HDS"
+S_DRYLOG="$ROOT/dryrun-server-systemctl.log"
+: >"$S_DRYLOG"
+run_ok "dryrun fresh --server install" env \
+  HOME="$HDS" XDG_CONFIG_HOME="$HDS/.config" XDG_STATE_HOME="$HDS/.local/state" XDG_DATA_HOME="$HDS/.local/share" \
+  PATH="$FAKEBIN:$PATH" FAKE_SYSTEMCTL_LOG="$S_DRYLOG" GPURUN_SERVICE_DRYRUN=1 \
+  "$SRC/gpurun-install" "$DEB1" --server
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user enable org.gpurun.server.service" "dryrun server enable"
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.server.service" "dryrun server start"
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.client.service" "dryrun server client start"
+assert_file "$HDS/.local/share/gpurun/bin/gpurun-service"
+assert_file "$HDS/.config/systemd/user/org.gpurun.server.service"
+assert_file "$HDS/.config/systemd/user/org.gpurun.client.service"
+assert_file "$HDS/.config/gpurun/worker.token"
+assert_file "$HDS/.config/gpurun/submit.token"
+assert_file "$HDS/.config/gpurun/view.token"
+assert_file "$HDS/.config/gpurun/server-info.txt"
+assert_eq "$(wc -l <"$S_DRYLOG" | tr -d ' ')" "0" "dryrun --server must not invoke systemctl"
+dry_worker_before=$(sha "$HDS/.config/gpurun/worker.token")
+dry_submit_before=$(sha "$HDS/.config/gpurun/submit.token")
+dry_view_before=$(sha "$HDS/.config/gpurun/view.token")
+dry_conf_before=$(sha "$HDS/.config/gpurun/client.conf")
+run_ok "dryrun --server upgrade" env \
+  HOME="$HDS" XDG_CONFIG_HOME="$HDS/.config" XDG_STATE_HOME="$HDS/.local/state" XDG_DATA_HOME="$HDS/.local/share" \
+  PATH="$FAKEBIN:$PATH" FAKE_SYSTEMCTL_LOG="$S_DRYLOG" GPURUN_SERVICE_DRYRUN=1 \
+  "$SRC/gpurun-install" "$DEB2" --server
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user stop org.gpurun.server.service" "dryrun server upgrade stop"
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user stop org.gpurun.client.service" "dryrun server upgrade client stop"
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.server.service" "dryrun server upgrade start"
+assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.client.service" "dryrun server upgrade client start"
+assert_eq "$(sha "$HDS/.config/gpurun/worker.token")" "$dry_worker_before" "dryrun server upgrade changed worker token"
+assert_eq "$(sha "$HDS/.config/gpurun/submit.token")" "$dry_submit_before" "dryrun server upgrade changed submit token"
+assert_eq "$(sha "$HDS/.config/gpurun/view.token")" "$dry_view_before" "dryrun server upgrade changed view token"
+assert_eq "$(sha "$HDS/.config/gpurun/client.conf")" "$dry_conf_before" "dryrun server upgrade changed config"
+assert_eq "$(wc -l <"$S_DRYLOG" | tr -d ' ')" "0" "dryrun server upgrade must not invoke systemctl"
+
 # ---- error handling: not a deb, bad args, unresolvable HOME -------------------------------------
 expect_rc 2 "missing argument" "$SRC/gpurun-install"
 assert_contains "$RETURN_OUT" "usage:" "missing argument usage"
+expect_rc 2 "--server without path" "$SRC/gpurun-install" --server
+assert_contains "$RETURN_OUT" "usage:" "--server missing path usage"
+expect_rc 2 "unknown flag" "$SRC/gpurun-install" --bogus "$DEB1"
+assert_contains "$RETURN_OUT" "usage:" "unknown flag usage"
+assert_contains "$RETURN_OUT" "unknown option" "unknown flag message"
+expect_rc 2 "two package paths" "$SRC/gpurun-install" "$DEB1" "$DEB2"
+assert_contains "$RETURN_OUT" "usage:" "two package paths usage"
+run_ok "help" "$SRC/gpurun-install" --help
+assert_contains "$RETURN_OUT" "usage: gpurun-install [--server] PATH.deb" "help usage with --server"
 printf 'not a deb\n' >"$ROOT/bad.deb"
 expect_rc 1 "invalid deb" "$SRC/gpurun-install" "$ROOT/bad.deb"
 assert_contains "$RETURN_OUT" "not a Debian package" "invalid deb message"

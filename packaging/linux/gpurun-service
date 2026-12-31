@@ -57,14 +57,25 @@ case $XDG_STATE_BASE in
   /*) ;;
   *) XDG_STATE_BASE="$HOME_DIR/.local/state" ;;
 esac
+XDG_DATA_BASE=${XDG_DATA_HOME:-}
+case $XDG_DATA_BASE in
+  /*) ;;
+  *) XDG_DATA_BASE="$HOME_DIR/.local/share" ;;
+esac
 
 CONFIG_DIR="$XDG_CONFIG_BASE/gpurun"
 LOGDIR="$XDG_STATE_BASE/gpurun"
 CONF="$CONFIG_DIR/client.conf"
 WORKER_TOKEN="$CONFIG_DIR/worker.token"
+SUBMIT_TOKEN="$CONFIG_DIR/submit.token"
+VIEW_TOKEN="$CONFIG_DIR/view.token"
+SERVER_INFO="$CONFIG_DIR/server-info.txt"
+SERVER_DATA_DIR="$XDG_DATA_BASE/gpurun/server"
 UNIT_NAME=org.gpurun.client.service
 UNIT_DIR="$XDG_CONFIG_BASE/systemd/user"
 UNIT="$UNIT_DIR/$UNIT_NAME"
+SERVER_UNIT_NAME=org.gpurun.server.service
+SERVER_UNIT="$UNIT_DIR/$SERVER_UNIT_NAME"
 LAUNCHER="$BINDIR/gpurun-client-launcher"
 
 # GPURUN_SERVICE_DRYRUN=1: print systemctl commands instead of running them (tests).
@@ -76,6 +87,11 @@ systemctl_user() {
 is_active() {
   [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ] && return 1
   systemctl --user is-active --quiet "$UNIT_NAME" 2>/dev/null
+}
+
+is_server_active() {
+  [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ] && return 1
+  systemctl --user is-active --quiet "$SERVER_UNIT_NAME" 2>/dev/null
 }
 
 # find a file shipped in the support directory: rootless payloads use share/, the .deb uses /usr/share/gpurun directly
@@ -147,6 +163,164 @@ install_unit() {
   chmod 644 "$tmp" && mv -f "$tmp" "$UNIT" || { rm -f "$tmp"; die "cannot install $UNIT"; }
 }
 
+# ---- server unit, tokens, local worker config and connection info ----------------------------------
+install_server_unit() {
+  local tpl tmp e_bindir e_data e_config e_home e_logdir e_xdg_config e_xdg_state
+  find_support_file org.gpurun.server.service.in || die "template org.gpurun.server.service.in is missing (reinstall the package)"
+  tpl=$REPLY
+  mkdir -p "$UNIT_DIR" "$LOGDIR" "$SERVER_DATA_DIR" || die "cannot create $UNIT_DIR, $LOGDIR or $SERVER_DATA_DIR"
+  tmp=$(mktemp "$UNIT_DIR/.$SERVER_UNIT_NAME.XXXXXX") || die "cannot write to $UNIT_DIR"
+  e_bindir=$(unit_escape "$BINDIR")
+  e_data=$(unit_escape "$SERVER_DATA_DIR")
+  e_config=$(unit_escape "$CONFIG_DIR")
+  e_home=$(unit_escape "$HOME_DIR")
+  e_logdir=$(unit_escape "$LOGDIR")
+  e_xdg_config=$(unit_escape "$XDG_CONFIG_BASE")
+  e_xdg_state=$(unit_escape "$XDG_STATE_BASE")
+  P_BINDIR=$e_bindir P_DATA=$e_data P_CONFIG=$e_config P_HOME=$e_home P_LOGDIR=$e_logdir \
+    P_XDG_CONFIG=$e_xdg_config P_XDG_STATE=$e_xdg_state \
+    awk '
+      function rep(s, k, v,   i, out) { out = ""; while ((i = index(s, k)) > 0) { out = out substr(s, 1, i - 1) v; s = substr(s, i + length(k)) } return out s }
+      { l = $0
+        l = rep(l, "@BINDIR@", ENVIRON["P_BINDIR"]); l = rep(l, "@DATA_DIR@", ENVIRON["P_DATA"])
+        l = rep(l, "@CONFIG_DIR@", ENVIRON["P_CONFIG"]); l = rep(l, "@HOME@", ENVIRON["P_HOME"])
+        l = rep(l, "@LOGDIR@", ENVIRON["P_LOGDIR"]); l = rep(l, "@XDG_CONFIG_HOME@", ENVIRON["P_XDG_CONFIG"])
+        l = rep(l, "@XDG_STATE_HOME@", ENVIRON["P_XDG_STATE"]); print l }' "$tpl" >"$tmp" || { rm -f "$tmp"; die "rendering the server systemd unit failed"; }
+  chmod 644 "$tmp" && mv -f "$tmp" "$SERVER_UNIT" || { rm -f "$tmp"; die "cannot install $SERVER_UNIT"; }
+}
+
+generate_token() {
+  local t=""
+  if [ -r /dev/urandom ]; then
+    t=$(head -c 32 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -d '\r\n') || t=""
+  fi
+  if [ -z "$t" ] && command -v openssl >/dev/null 2>&1; then
+    t=$(openssl rand -base64 32 2>/dev/null | tr -d '\r\n') || t=""
+  fi
+  [ -n "$t" ] || die "cannot generate a random token (need /dev/urandom or openssl)"
+  printf '%s' "$t"
+}
+
+ensure_token() { # FILE
+  local file=$1 tok tmp
+  if [ -e "$file" ] || [ -L "$file" ]; then return 0; fi
+  mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
+  tok=$(generate_token) || die "cannot generate token $file"
+  tmp=$(umask 077 && mktemp "$file.XXXXXX") || die "cannot write $file"
+  printf '%s\n' "$tok" >"$tmp" || { rm -f "$tmp"; die "cannot write $file"; }
+  chmod 600 "$tmp" || { rm -f "$tmp"; die "cannot chmod $file"; }
+  mv -f "$tmp" "$file" || { rm -f "$tmp"; die "cannot install $file"; }
+}
+
+ensure_server_tokens() {
+  ensure_token "$WORKER_TOKEN"
+  ensure_token "$SUBMIT_TOKEN"
+  ensure_token "$VIEW_TOKEN"
+}
+
+detect_online_cores() {
+  local c=""
+  if command -v getconf >/dev/null 2>&1; then
+    c=$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+  fi
+  case $c in '' | *[!0-9]* | 0) c="" ;; esac
+  if [ -z "$c" ] && command -v nproc >/dev/null 2>&1; then
+    c=$(nproc 2>/dev/null || true)
+  fi
+  case $c in '' | *[!0-9]* | 0) c=1 ;; esac
+  printf '%s' "$c"
+}
+
+server_cpu_slots() {
+  local cores slots
+  cores=$(detect_online_cores)
+  slots=$((cores / 2))
+  [ "$slots" -ge 1 ] || slots=1
+  printf '%s' "$slots"
+}
+
+ensure_server_client_conf() {
+  if [ -e "$CONF" ] || [ -L "$CONF" ]; then return 0; fi
+  mkdir -p "$CONFIG_DIR" "$LOGDIR" || die "cannot create $CONFIG_DIR or $LOGDIR"
+  local slots tmp msg
+  slots=$(server_cpu_slots)
+  tmp=$(umask 077 && mktemp "$CONF.XXXXXX") || die "cannot write $CONF"
+  {
+    printf '# gpurun local CPU worker for the rootless server\n'
+    printf 'SERVER="127.0.0.1:7070"\n'
+    printf 'INSECURE="1"\n'
+    printf 'NAME="local-cpu"\n'
+    printf 'CPU_SLOTS="%s"\n' "$slots"
+    printf 'GPU_SLOTS="none"\n'
+  } >"$tmp" || { rm -f "$tmp"; die "cannot write $CONF"; }
+  chmod 600 "$tmp" || { rm -f "$tmp"; die "cannot chmod $CONF"; }
+  if ! msg=$("$LAUNCHER" --check --conf "$tmp" 2>&1); then
+    echo "$msg" >&2
+    rm -f "$tmp"
+    die "the generated local server client.conf is invalid"
+  fi
+  mv -f "$tmp" "$CONF" || { rm -f "$tmp"; die "cannot install $CONF"; }
+  say "created $CONF (local CPU worker, CPU_SLOTS=$slots, GPU_SLOTS=none)"
+}
+
+collect_server_addresses() {
+  SERVER_ADDRS=()
+  local out="" a
+  if command -v hostname >/dev/null 2>&1; then
+    out=$(hostname -I 2>/dev/null || true)
+  fi
+  if [ -z "$out" ] && command -v ip >/dev/null 2>&1; then
+    out=$(ip -o -4 addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ' || true)
+  fi
+  for a in $out; do
+    a=${a%%/*}
+    case $a in '' | 127.* | ::1 | '[::1]') continue ;; esac
+    SERVER_ADDRS+=("$a")
+  done
+  if [ ${#SERVER_ADDRS[@]} -eq 0 ]; then SERVER_ADDRS=(HOST); fi
+}
+
+read_token_value() { # FILE
+  [ -f "$1" ] || { printf ''; return 0; }
+  tr -d '\r\n' <"$1"
+}
+
+write_print_server_info() {
+  local wt st vt addr hostport urlhost tmp
+  local lines=()
+  wt=$(read_token_value "$WORKER_TOKEN")
+  st=$(read_token_value "$SUBMIT_TOKEN")
+  vt=$(read_token_value "$VIEW_TOKEN")
+  collect_server_addresses
+  lines+=("gpurun server connection info")
+  lines+=("  worker token:     $wt")
+  lines+=("  submit token:     $st")
+  lines+=("  view token:       $vt")
+  lines+=("  listen:           :7070 (gRPC, all interfaces), :8080 (dashboard, all interfaces)")
+  for addr in "${SERVER_ADDRS[@]}"; do
+    case $addr in
+      *:*) hostport="[$addr]:7070" urlhost="[$addr]" ;;
+      *) hostport="$addr:7070" urlhost="$addr" ;;
+    esac
+    lines+=("  server:           $hostport")
+    lines+=("  dashboard:        http://$urlhost:8080")
+    lines+=("  remote configure: gpurun-service configure --server $hostport --token-stdin")
+  done
+  mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
+  tmp=$(umask 077 && mktemp "$SERVER_INFO.XXXXXX") || die "cannot write $SERVER_INFO"
+  printf '%s\n' "${lines[@]}" >"$tmp" || { rm -f "$tmp"; die "cannot write $SERVER_INFO"; }
+  chmod 600 "$tmp" || { rm -f "$tmp"; die "cannot chmod $SERVER_INFO"; }
+  mv -f "$tmp" "$SERVER_INFO" || { rm -f "$tmp"; die "cannot install $SERVER_INFO"; }
+  cat "$SERVER_INFO"
+}
+
+do_server_setup() {
+  [ -f "$SERVER_UNIT" ] || install_server_unit
+  ensure_server_tokens
+  ensure_server_client_conf
+  write_print_server_info
+}
+
 # ---- start / stop / restart ------------------------------------------------------------------------
 do_start() {
   need_configured
@@ -182,6 +356,30 @@ do_restart() {
   systemctl_user enable "$UNIT_NAME" 2>/dev/null || die "systemctl enable failed"
   systemctl_user restart "$UNIT_NAME" || die "systemctl restart failed"
   say "restarted $UNIT_NAME"
+}
+
+do_start_server() {
+  [ -f "$SERVER_UNIT" ] || install_server_unit
+  systemctl_user daemon-reload || die "systemctl daemon-reload failed"
+  systemctl_user enable "$SERVER_UNIT_NAME" 2>/dev/null || die "systemctl enable failed"
+  systemctl_user start "$SERVER_UNIT_NAME" || die "systemctl start failed"
+  say "started $SERVER_UNIT_NAME"
+}
+
+do_stop_server() {
+  local disable=0
+  [ "${1:-}" = "--disable" ] && disable=1
+  if is_server_active || [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then
+    say "stopping $SERVER_UNIT_NAME ..."
+    systemctl_user stop "$SERVER_UNIT_NAME" || die "systemctl stop failed"
+    say "stopped"
+  else
+    say "$SERVER_UNIT_NAME is not active"
+  fi
+  if [ $disable = 1 ]; then
+    systemctl_user disable "$SERVER_UNIT_NAME" 2>/dev/null || die "systemctl disable failed"
+    say "disabled: it will not start at login until it is enabled again"
+  fi
 }
 
 # ---- status / logs ---------------------------------------------------------------------------------
@@ -399,7 +597,7 @@ do_configure() {
 
 # ---- uninstall -------------------------------------------------------------------------------------
 do_uninstall() {
-  local purge=0 yes=0 a l
+  local purge=0 yes=0 a l had_server=0
   while [ $# -gt 0 ]; do
     case $1 in
       --purge) purge=1 ;;
@@ -408,12 +606,17 @@ do_uninstall() {
     esac
     shift
   done
+  if [ -f "$SERVER_UNIT" ] || is_server_active; then had_server=1; fi
   if [ $purge = 1 ] && [ $yes = 0 ]; then
     cat <<MSG
 --purge will DELETE:
   $CONF
   $WORKER_TOKEN
+  $SUBMIT_TOKEN
+  $VIEW_TOKEN
+  $SERVER_INFO
   $LOGDIR
+  $SERVER_DATA_DIR
   $HOME_DIR/.gpurun/worker   (worker id, blob cache, job staging and spool)
 MSG
     if [ "$INSTALL_MODE" = system ]; then
@@ -433,6 +636,14 @@ MSG
   fi
   systemctl_user disable "$UNIT_NAME" 2>/dev/null || true
   rm -f "$UNIT"
+  if [ $had_server = 1 ] || [ -f "$SERVER_UNIT" ]; then
+    if is_server_active || [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then
+      say "stopping $SERVER_UNIT_NAME ..."
+      systemctl_user stop "$SERVER_UNIT_NAME" 2>/dev/null || true
+    fi
+    systemctl_user disable "$SERVER_UNIT_NAME" 2>/dev/null || true
+    rm -f "$SERVER_UNIT"
+  fi
   systemctl_user daemon-reload 2>/dev/null || true
 
   if [ "$INSTALL_MODE" = system ]; then
@@ -450,18 +661,19 @@ MSG
   fi
 
   if [ $purge = 1 ]; then
-    rm -rf "$LOGDIR" "$HOME_DIR/.gpurun/worker" "$CONFIG_DIR"
+    rm -rf "$LOGDIR" "$HOME_DIR/.gpurun/worker" "$CONFIG_DIR" "$SERVER_DATA_DIR"
     [ "$INSTALL_MODE" = rootless ] && rmdir "$SUPPORT" 2>/dev/null
-    rmdir "$HOME_DIR/.gpurun" "$XDG_CONFIG_BASE/gpurun" "$UNIT_DIR" "$XDG_CONFIG_BASE/systemd" 2>/dev/null
-    say "purged configuration, token, logs and ~/.gpurun/worker"
+    rmdir "$XDG_DATA_BASE/gpurun" "$HOME_DIR/.gpurun" "$XDG_CONFIG_BASE/gpurun" "$UNIT_DIR" "$XDG_CONFIG_BASE/systemd" 2>/dev/null
+    say "purged configuration, token, logs and ~/.gpurun/worker, server tokens/info and server data"
   else
     [ "$INSTALL_MODE" = rootless ] && rmdir "$SUPPORT" 2>/dev/null
-    say "kept your data: $CONF, worker.token, $LOGDIR, ~/.gpurun/worker (uninstall --purge removes them)"
+    say "kept your data: $CONF, tokens, $LOGDIR, server-info and server data (uninstall --purge removes them)"
   fi
   if [ "$INSTALL_MODE" = system ]; then
     say "removed the user service unit for $PKG_ID"
   else
     say "uninstalled $UNIT_NAME"
+    if [ $had_server = 1 ]; then say "uninstalled $SERVER_UNIT_NAME"; fi
   fi
 }
 
@@ -494,6 +706,11 @@ main() {
     uninstall) do_uninstall "$@" ;;
     version | --version) echo "$PKG_ID $PKG_VERSION"; echo "service $UNIT_NAME"; echo "unit $UNIT"; echo "binary $BINDIR/gpurun" ;;
     _install-unit) install_unit ;;
+    _install-server-unit) install_server_unit ;;
+    _server-setup) do_server_setup ;;
+    _start-server) do_start_server ;;
+    _stop-server) do_stop_server "$@" ;;
+    _server-active) is_server_active ;;
     _conf-state) conf_check; echo "$CONF_STATE" ;;
     "" | help | -h | --help) usage ;;
     *) usage >&2; exit 64 ;;

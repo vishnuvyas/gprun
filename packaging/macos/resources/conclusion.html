@@ -1,0 +1,13 @@
+<html><body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px">
+<h2>gpurun client installed</h2>
+<p>If this is a new installation the service is <b>installed but not running</b>: it needs your server address.
+Open Terminal and run:</p>
+<pre>~/Library/"Application Support"/gpurun/bin/gpurun-service configure \
+    --server HOST:PORT --token-stdin</pre>
+<p>paste the worker token, press Return, then Ctrl-D, and answer <code>y</code> to start. (Add <code>--ca FILE</code> for a private CA.)</p>
+<p>Afterwards: <code>gpurun-service status</code>, <code>start</code>, <code>stop</code>, <code>restart</code>, <code>logs -f</code>.
+If <code>~/.local/bin</code> is on your PATH these commands (and <code>gpurun</code>) work as typed; otherwise use the full path above.</p>
+<p>If you upgraded a configured installation, the service was restarted for you.</p>
+<p>Uninstall: <code>gpurun-service uninstall</code> (add <code>--purge</code> to also delete the configuration, token, logs and <code>~/.gpurun/worker</code>).
+Details: <code>~/Library/Application Support/gpurun/README.txt</code></p>
+</body></html>

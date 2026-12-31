@@ -1,0 +1,12 @@
+<html><body style="font-family: -apple-system, Helvetica, sans-serif; font-size: 13px">
+<h2>gpurun client</h2>
+<p>Installs the gpurun worker and a per-user background service (a launchd LaunchAgent) into your home folder.
+No administrator password is needed, nothing is installed system-wide, and the service runs only while you are logged in.</p>
+<ul>
+<li>Program: <code>~/Library/Application Support/gpurun/bin/</code></li>
+<li>Service: <code>~/Library/LaunchAgents/@LAUNCHD_LABEL@.plist</code></li>
+<li>Settings: <code>~/Library/Application Support/gpurun/client.conf</code> (kept on upgrade)</li>
+<li>Logs: <code>~/Library/Logs/gpurun/</code></li>
+</ul>
+<p>An existing installation is upgraded in place; your configuration, token and <code>~/.gpurun/worker</code> are not touched.</p>
+</body></html>

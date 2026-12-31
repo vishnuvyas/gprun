@@ -1,0 +1,21 @@
+#!/bin/bash
+# preinstall (@PKG_ID@ @VERSION@): runs as the installing user for a user-domain install.
+# Upgrade: stop a running client so its files can be replaced, remember that it was running.
+# Never fails the install.
+LABEL=@LAUNCHD_LABEL@
+uid=$(id -u)
+home=${HOME:-}
+if [ -z "$home" ] || [ ! -d "$home" ] || [ "$(stat -f %u "$home" 2>/dev/null)" != "$uid" ]; then
+  home=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p')
+fi
+[ -n "$home" ] && [ -d "$home" ] || exit 0
+support="$home/Library/Application Support/gpurun"
+logdir="$home/Library/Logs/gpurun"
+mkdir -p "$support" "$logdir" 2>/dev/null
+echo "$(date '+%F %T') preinstall: uid=$uid user=$(id -un) HOME=${HOME:-} resolved=$home" >>"$logdir/install.log" 2>/dev/null
+if launchctl print "gui/$uid/$LABEL" >/dev/null 2>&1; then
+  : >"$support/.restart-after-upgrade"
+  echo "$(date '+%F %T') preinstall: $LABEL is loaded, stopping it for the upgrade" >>"$logdir/install.log" 2>/dev/null
+  launchctl bootout "gui/$uid/$LABEL" >>"$logdir/install.log" 2>&1
+fi
+exit 0

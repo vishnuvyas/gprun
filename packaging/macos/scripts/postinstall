@@ -1,0 +1,78 @@
+#!/bin/bash
+# postinstall (@PKG_ID@ @VERSION@). For a user-domain install (installer -target CurrentUserHomeDirectory,
+# or the GUI installer with "Install for me only") this runs as the installing user, not root.
+# Defensive anyway: if it is root, it re-runs itself as the console user in that user's launchd session.
+LABEL=@LAUNCHD_LABEL@
+uid=$(id -u)
+
+if [ "$uid" = 0 ] && [ -z "${GPURUN_POSTINSTALL_REEXEC:-}" ]; then
+  cu=$(stat -f %Su /dev/console 2>/dev/null)
+  if [ -n "$cu" ] && [ "$cu" != root ]; then
+    cuid=$(id -u "$cu")
+    exec env GPURUN_POSTINSTALL_REEXEC=1 launchctl asuser "$cuid" /usr/bin/sudo -u "$cu" -H /bin/bash "$0" "$@"
+  fi
+  echo "postinstall: running as root with no console user; nothing to configure" >&2
+  exit 0
+fi
+
+home=${HOME:-}
+if [ -z "$home" ] || [ ! -d "$home" ] || [ "$(stat -f %u "$home" 2>/dev/null)" != "$uid" ]; then
+  home=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p')
+fi
+[ -n "$home" ] && [ -d "$home" ] || { echo "postinstall: cannot determine the home directory" >&2; exit 1; }
+export HOME=$home
+
+support="$home/Library/Application Support/gpurun"
+bindir="$support/bin"
+logdir="$home/Library/Logs/gpurun"
+conf="$support/client.conf"
+mkdir -p "$logdir" "$support" || exit 1
+chmod 755 "$logdir"
+LOG="$logdir/install.log"
+log() { echo "$(date '+%F %T') postinstall: $*" >>"$LOG"; }
+log "uid=$uid user=$(id -un) HOME(env)=${HOME} resolved=$home console=$(stat -f %Su /dev/console 2>/dev/null) tmpdir=${TMPDIR:-}"
+
+if [ ! -x "$bindir/gpurun" ] || [ ! -x "$bindir/gpurun-service" ]; then
+  log "ERROR: payload not found under $bindir (installed elsewhere?)"
+  echo "postinstall: payload not found under $bindir" >&2
+  exit 1
+fi
+chmod 755 "$bindir/gpurun" "$bindir/gpurun-service" "$bindir/gpurun-client-launcher"
+
+# config skeleton: only if absent, never overwritten
+if [ ! -e "$conf" ]; then
+  cp "$support/share/client.conf.example" "$conf" && chmod 600 "$conf"
+  log "created $conf"
+fi
+
+# convenience symlinks (only when the name is free or already ours)
+mkdir -p "$home/.local/bin" 2>/dev/null
+for l in gpurun gpurun-service; do
+  t="$home/.local/bin/$l"
+  if [ ! -e "$t" ] || [ -L "$t" ]; then ln -sfn "$bindir/$l" "$t"; else log "kept existing $t (not a symlink)"; fi
+done
+
+# render the LaunchAgent plist (absolute paths)
+if ! "$bindir/gpurun-service" _install-agent >>"$LOG" 2>&1; then
+  log "ERROR: could not install the LaunchAgent plist"
+  exit 1
+fi
+log "installed $home/Library/LaunchAgents/$LABEL.plist"
+
+was_running=0
+[ -e "$support/.restart-after-upgrade" ] && was_running=1
+rm -f "$support/.restart-after-upgrade"
+
+state=$("$bindir/gpurun-service" _conf-state 2>/dev/null)
+if [ "$state" = ok ]; then
+  # configured: make sure no old instance is loaded, then load the new one
+  launchctl bootout "gui/$uid/$LABEL" >/dev/null 2>&1
+  if "$bindir/gpurun-service" start >>"$LOG" 2>&1; then
+    log "service (re)started (was running before: $was_running)"
+  else
+    log "WARNING: could not start the service; see: gpurun-service status (needs a logged-in GUI session)"
+  fi
+else
+  log "not configured (state: ${state:-?}): plist installed but service left unloaded"
+fi
+exit 0

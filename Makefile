@@ -1,5 +1,5 @@
 # gpurun build. The protobuf/gRPC code in internal/pb is generated, not committed.
-.PHONY: all generate build build-linux test test-race vet lint-proto clean-generated
+.PHONY: all generate build build-linux test test-race vet lint-proto clean-generated pkg-macos pkg-macos-universal clean-pkg-macos
 
 all: build
 
@@ -102,3 +102,50 @@ test-linux-vulkan:
 DOCKER_ARGS ?=
 info-vulkan:
 	docker run --rm --name gpurun-vk-info --platform $(PLATFORM) $(DOCKER_ARGS) $(IMAGE) vk-info
+
+# ---- macOS per-user package + LaunchAgent (DIST.md section 18, packaging/macos/README.md) ----
+# make pkg-macos             dist/gpurun-<version>-<arch>.pkg for this Mac's architecture (Metal GPU build, cgo)
+# make pkg-macos-universal   dist/gpurun-<version>-universal.pkg (arm64 + x86_64 binary joined with lipo)
+# The package installs for the current user only (no root) and runs the client as a launchd LaunchAgent.
+# Unsigned by default. Optional: SIGN_IDENTITY_INSTALLER="Developer ID Installer: NAME (TEAM)" (productsign),
+# CODESIGN_IDENTITY="Developer ID Application: NAME (TEAM)" (binary; default ad-hoc),
+# NOTARIZE=1 NOTARY_PROFILE=name (xcrun notarytool submit --wait + stapler staple; needs both identities).
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+PKG_ID ?= org.gpurun.client
+LAUNCHD_LABEL ?= org.gpurun.client
+MACOS_PKG_DIR ?= dist
+MACOS_BUILD_DIR ?= build/macos
+MACOS_HOST_ARCH := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,x86_64)
+MACOS_LDFLAGS = -X main.version=$(VERSION)
+export SIGN_IDENTITY_INSTALLER CODESIGN_IDENTITY NOTARIZE NOTARY_PROFILE
+
+# macos_go_build ARCH(arm64|x86_64) OUTPUT: a cgo build for that architecture (clang -arch does the cross-arch part)
+macos_go_build = CGO_ENABLED=1 GOOS=darwin GOARCH=$(if $(filter x86_64,$(1)),amd64,arm64) \
+	CC="clang -arch $(1)" CXX="clang++ -arch $(1)" \
+	go build -ldflags "$(MACOS_LDFLAGS)" -o $(2) ./cmd/gpurun
+
+macos-check:
+	@[ "$$(uname -s)" = Darwin ] || { echo "pkg-macos builds a macOS package: run it on a Mac"; exit 1; }
+	@command -v pkgbuild >/dev/null && command -v productbuild >/dev/null || { echo "needs pkgbuild/productbuild (Xcode command line tools)"; exit 1; }
+
+pkg-macos: macos-check generate
+	@mkdir -p $(MACOS_BUILD_DIR)
+	$(call macos_go_build,$(MACOS_HOST_ARCH),$(MACOS_BUILD_DIR)/gpurun-$(MACOS_HOST_ARCH))
+	BIN=$(MACOS_BUILD_DIR)/gpurun-$(MACOS_HOST_ARCH) OUT=$(MACOS_PKG_DIR)/gpurun-$(VERSION)-$(MACOS_HOST_ARCH).pkg \
+	  VERSION=$(VERSION) PKG_ID=$(PKG_ID) LAUNCHD_LABEL=$(LAUNCHD_LABEL) ARCH=$(MACOS_HOST_ARCH) \
+	  bash packaging/macos/build-pkg.sh
+
+# Needs clang able to link both architectures (the Xcode command line tools can); cogentcore/webgpu ships
+# the wgpu-native library for darwin/arm64 and darwin/amd64.
+pkg-macos-universal: macos-check generate
+	@mkdir -p $(MACOS_BUILD_DIR)
+	$(call macos_go_build,arm64,$(MACOS_BUILD_DIR)/gpurun-arm64)
+	$(call macos_go_build,x86_64,$(MACOS_BUILD_DIR)/gpurun-x86_64)
+	lipo -create -output $(MACOS_BUILD_DIR)/gpurun-universal $(MACOS_BUILD_DIR)/gpurun-arm64 $(MACOS_BUILD_DIR)/gpurun-x86_64
+	BIN=$(MACOS_BUILD_DIR)/gpurun-universal OUT=$(MACOS_PKG_DIR)/gpurun-$(VERSION)-universal.pkg \
+	  VERSION=$(VERSION) PKG_ID=$(PKG_ID) LAUNCHD_LABEL=$(LAUNCHD_LABEL) ARCH=universal \
+	  bash packaging/macos/build-pkg.sh
+
+# Removes only the two output directories (build/macos and dist).
+clean-pkg-macos:
+	rm -r -f $(MACOS_BUILD_DIR) $(MACOS_PKG_DIR)

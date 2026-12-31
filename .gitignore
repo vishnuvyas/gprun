@@ -25,3 +25,7 @@
 /.claude/
 /bench/data/
 /bench/**/bin/
+
+# macOS packaging output (make pkg-macos)
+/dist/
+/build/

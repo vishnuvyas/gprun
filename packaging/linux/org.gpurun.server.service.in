@@ -1,7 +1,8 @@
-# Rendered by `gpurun-service _install-server-unit` (gpurun-install --server): @TOKENS@ are
-# replaced with absolute paths. Edit the template in /usr/share/gpurun (system install) or
-# ~/.local/share/gpurun/share (rootless install), not the rendered copy in ~/.config/systemd/user:
-# the next package install or `gpurun-service _install-server-unit` overwrites it.
+# Rendered by `gpurun-service _install-server-unit` (gpurun-install --server): @BINDIR@,
+# @DATA_DIR@, @CONFIG_DIR@, @LOGDIR@, @HOME@ and @XDG_*@ are replaced with absolute paths. Edit
+# the template in /usr/share/gpurun (system install) or ~/.local/share/gpurun/share (rootless
+# install), not the rendered copy in ~/.config/systemd/user: the next package install or
+# `gpurun-service _install-server-unit` overwrites it.
 [Unit]
 Description=gpurun server (@DATA_DIR@)
 

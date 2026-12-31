@@ -159,7 +159,14 @@ cat >"$FAKEBIN/systemctl" <<'EOS'
 if [ "${1:-}" = "--user" ]; then shift; fi
 cmd=${1:-}
 case $cmd in
-  is-active) exit 0 ;;
+  is-active)
+    for a in "$@"; do
+      case " ${FAKE_SYSTEMCTL_INACTIVE_UNITS:-} " in
+        *" $a "*) exit 3 ;;
+      esac
+    done
+    exit 0
+    ;;
   stop | start | enable | disable | daemon-reload | restart)
     log=${FAKE_SYSTEMCTL_LOG:?FAKE_SYSTEMCTL_LOG not set}
     if [ -n "${FAKE_GPURUN_PATH:-}" ] && [ -x "$FAKE_GPURUN_PATH" ]; then
@@ -459,11 +466,12 @@ assert_contains "$(cat "$S_INFO")" ":7070" "server-info gRPC port"
 assert_contains "$(cat "$S_INFO")" "http://" "server-info dashboard URL"
 assert_contains "$(cat "$S_INFO")" ":8080" "server-info dashboard port"
 assert_contains "$(cat "$S_INFO")" "gpurun-service configure --server " "server-info configure command"
-assert_contains "$(cat "$S_INFO")" ":7070 --token-stdin" "server-info configure token stdin"
+assert_contains "$(cat "$S_INFO")" ":7070 --insecure --token-stdin" "server-info configure insecure token stdin"
 assert_contains "$fresh_server_out" "$S_WORKER_VAL" "fresh server stdout worker token"
 assert_contains "$fresh_server_out" "$S_SUBMIT_VAL" "fresh server stdout submit token"
 assert_contains "$fresh_server_out" "$S_VIEW_VAL" "fresh server stdout view token"
 assert_contains "$fresh_server_out" "gpurun-service configure --server " "fresh server stdout configure command"
+assert_contains "$fresh_server_out" ":7070 --insecure --token-stdin" "fresh server stdout insecure configure"
 assert_contains "$fresh_server_out" "http://" "fresh server stdout dashboard URL"
 while IFS= read -r info_line || [ -n "$info_line" ]; do
   [ -z "$info_line" ] && continue
@@ -617,6 +625,114 @@ assert_eq "$(sha "$HDS/.config/gpurun/submit.token")" "$dry_submit_before" "dryr
 assert_eq "$(sha "$HDS/.config/gpurun/view.token")" "$dry_view_before" "dryrun server upgrade changed view token"
 assert_eq "$(sha "$HDS/.config/gpurun/client.conf")" "$dry_conf_before" "dryrun server upgrade changed config"
 assert_eq "$(wc -l <"$S_DRYLOG" | tr -d ' ')" "0" "dryrun server upgrade must not invoke systemctl"
+
+# ---- client-only-to---server conversion and inactive-server upgrade ------------------------------
+HC="$ROOT/home convert server~tilde"
+mkdir -p "$HC"
+C_PREFIX="$HC/.local/share/gpurun"
+C_BINDIR="$C_PREFIX/bin"
+C_SVC="$C_BINDIR/gpurun-service"
+C_LAUNCHER="$C_BINDIR/gpurun-client-launcher"
+C_CFG_BASE="$HC/xdg config"
+C_STATE_BASE="$HC/xdg state"
+C_DATA_BASE="$HC/xdg data"
+C_CONF_DIR="$C_CFG_BASE/gpurun"
+C_CONF="$C_CONF_DIR/client.conf"
+C_WORKER_TOKEN="$C_CONF_DIR/worker.token"
+C_SUBMIT_TOKEN="$C_CONF_DIR/submit.token"
+C_VIEW_TOKEN="$C_CONF_DIR/view.token"
+C_INFO="$C_CONF_DIR/server-info.txt"
+C_LOGDIR="$C_STATE_BASE/gpurun"
+C_CLIENT_UNIT="$C_CFG_BASE/systemd/user/org.gpurun.client.service"
+C_SERVER_UNIT="$C_CFG_BASE/systemd/user/org.gpurun.server.service"
+C_SERVER_DATA="$C_DATA_BASE/gpurun/server"
+C_SLOG="$ROOT/convert-systemctl.log"
+C_UNITLOG="$ROOT/convert-units.log"
+conv_env() {
+  env HOME="$HC" XDG_CONFIG_HOME="$C_CFG_BASE" XDG_STATE_HOME="$C_STATE_BASE" XDG_DATA_HOME="$C_DATA_BASE" \
+    PATH="$FAKEBIN:$PATH" FAKE_SYSTEMCTL_LOG="$C_SLOG" FAKE_SYSTEMCTL_UNITLOG="$C_UNITLOG" \
+    FAKE_GPURUN_PATH="$C_BINDIR/gpurun" "$@"
+}
+
+: >"$C_SLOG"
+: >"$C_UNITLOG"
+run_ok "client-only install before conversion" conv_env "$SRC/gpurun-install" "$DEB1"
+assert_file "$C_CONF"
+assert_no_file "$C_SERVER_UNIT"
+assert_no_file "$C_SERVER_DATA"
+expect_rc 78 "conversion skeleton unconfigured" conv_env "$C_LAUNCHER" --check
+assert_contains "$RETURN_OUT" "SERVER is not set" "conversion skeleton message"
+
+: >"$C_SLOG"
+: >"$C_UNITLOG"
+run_ok "client-only to --server conversion" conv_env "$SRC/gpurun-install" --server "$DEB1"
+assert_contains "$RETURN_OUT" "replacing unconfigured $C_CONF with the local CPU worker configuration" "conversion noticed unset config"
+assert_contains "$RETURN_OUT" "replaced $C_CONF with local CPU worker config (CPU_SLOTS=$EXPECTED_CPU, GPU_SLOTS=none)" "conversion replaced config"
+assert_contains "$RETURN_OUT" "started the local worker client service" "conversion client start message"
+grep -Fqx 'SERVER="127.0.0.1:7070"' "$C_CONF" || fail "converted client.conf SERVER"
+grep -Fqx 'INSECURE="1"' "$C_CONF" || fail "converted client.conf INSECURE"
+grep -Fqx 'NAME="local-cpu"' "$C_CONF" || fail "converted client.conf NAME"
+grep -Fqx "CPU_SLOTS=\"$EXPECTED_CPU\"" "$C_CONF" || fail "converted client.conf CPU_SLOTS"
+grep -Fqx 'GPU_SLOTS="none"' "$C_CONF" || fail "converted client.conf GPU_SLOTS"
+assert_eq "$(stat -c %a "$C_CONF")" "600" "converted client.conf mode"
+for f in "$C_WORKER_TOKEN" "$C_SUBMIT_TOKEN" "$C_VIEW_TOKEN"; do
+  assert_file "$f"
+  assert_eq "$(stat -c %a "$f")" "600" "conversion token mode $f"
+done
+assert_file "$C_SERVER_UNIT"
+assert_file "$C_CLIENT_UNIT"
+assert_file "$C_INFO"
+assert_file "$C_SERVER_DATA"
+assert_eq "$(stat -c %a "$C_INFO")" "600" "conversion server-info mode"
+run_ok "conversion launcher check" conv_env "$C_LAUNCHER" --check
+assert_contains "$RETURN_OUT" "OK: " "conversion launcher check output"
+grep -Fxq "start org.gpurun.server.service" "$C_UNITLOG" || fail "conversion did not start server unit"
+grep -Fxq "start org.gpurun.client.service" "$C_UNITLOG" || fail "conversion did not start client unit"
+c_srv_start=$(grep -n '^start org.gpurun.server.service$' "$C_UNITLOG" | head -n 1 | cut -d: -f1)
+c_cli_start=$(grep -n '^start org.gpurun.client.service$' "$C_UNITLOG" | head -n 1 | cut -d: -f1)
+[ -n "$c_srv_start" ] && [ -n "$c_cli_start" ] && [ "$c_srv_start" -lt "$c_cli_start" ] ||
+  fail "conversion did not start server before client"
+assert_not_contains "$(cat "$C_UNITLOG")" "stop " "conversion must not stop unconfigured client"
+
+c_conf_before=$(sha "$C_CONF")
+c_worker_before=$(sha "$C_WORKER_TOKEN")
+c_submit_before=$(sha "$C_SUBMIT_TOKEN")
+c_view_before=$(sha "$C_VIEW_TOKEN")
+c_old_hash=$(sha "$C_BINDIR/gpurun")
+c_new_hash=$(sha "$FAKE2")
+: >"$C_SLOG"
+: >"$C_UNITLOG"
+run_ok "inactive server upgrade" conv_env FAKE_SYSTEMCTL_INACTIVE_UNITS=org.gpurun.server.service \
+  "$SRC/gpurun-install" "$DEB2" --server
+assert_contains "$RETURN_OUT" "restarted the configured service" "inactive server upgrade restarts client"
+assert_not_contains "$RETURN_OUT" "stopping the existing server service for upgrade" "inactive server upgrade must not stop server"
+assert_not_contains "$RETURN_OUT" "started the server service" "inactive server upgrade must not start server"
+assert_eq "$(sha "$C_BINDIR/gpurun")" "$c_new_hash" "inactive server upgrade installed new binary"
+assert_eq "$(sha "$C_CONF")" "$c_conf_before" "inactive server upgrade changed config"
+assert_eq "$(sha "$C_WORKER_TOKEN")" "$c_worker_before" "inactive server upgrade changed worker token"
+assert_eq "$(sha "$C_SUBMIT_TOKEN")" "$c_submit_before" "inactive server upgrade changed submit token"
+assert_eq "$(sha "$C_VIEW_TOKEN")" "$c_view_before" "inactive server upgrade changed view token"
+assert_file "$C_SERVER_UNIT"
+assert_file "$C_INFO"
+assert_eq "$(stat -c %a "$C_INFO")" "600" "inactive server upgrade server-info mode"
+assert_not_contains "$(cat "$C_UNITLOG")" "org.gpurun.server.service" "inactive server upgrade must not call systemctl for server"
+grep -Fxq "stop org.gpurun.client.service" "$C_UNITLOG" || fail "inactive server upgrade did not stop client"
+grep -Fxq "start org.gpurun.client.service" "$C_UNITLOG" || fail "inactive server upgrade did not start client"
+grep -Fxq "stop $c_old_hash" "$C_SLOG" || fail "inactive server upgrade did not stop old client"
+grep -Fxq "start $c_new_hash" "$C_SLOG" || fail "inactive server upgrade did not start new client"
+
+# Invalid client.conf with --server is kept, warned about, and the local worker is not started.
+printf 'SERVER=not-a-host\n' >"$C_CONF"
+chmod 600 "$C_CONF"
+c_invalid_before=$(sha "$C_CONF")
+: >"$C_SLOG"
+: >"$C_UNITLOG"
+run_ok "--server upgrade with invalid client.conf" conv_env "$SRC/gpurun-install" "$DEB2" --server
+assert_contains "$RETURN_OUT" "WARNING: kept existing invalid $C_CONF" "invalid server config warning"
+assert_contains "$RETURN_OUT" "local worker was not configured or started" "invalid server local worker warning"
+assert_eq "$(sha "$C_CONF")" "$c_invalid_before" "--server changed invalid client.conf"
+assert_not_contains "$(cat "$C_UNITLOG")" "start org.gpurun.client.service" "invalid server config must not start client"
+assert_not_contains "$(cat "$C_UNITLOG")" "stop org.gpurun.client.service" "invalid server config must not stop client"
 
 # ---- error handling: not a deb, bad args, unresolvable HOME -------------------------------------
 expect_rc 2 "missing argument" "$SRC/gpurun-install"

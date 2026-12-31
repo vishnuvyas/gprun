@@ -21,15 +21,21 @@ ROOTLESS SERVER (optional, no root)
   The server listens on all interfaces (:7070 gRPC, :8080 dashboard, plaintext with token auth)
   and a local CPU worker is configured for 127.0.0.1:7070 with half the online cores
   (minimum 1), GPU_SLOTS=none. Tokens, detected host address(es), dashboard URL and a
-  `gpurun-service configure --server HOST:7070 --token-stdin` command for other machines are
-  printed and saved to ~/.config/gpurun/server-info.txt (mode 600). Existing tokens/config are
-  kept on upgrade. Check the server with:
+  `gpurun-service configure --server HOST:7070 --insecure --token-stdin` command for other
+  machines are printed and saved to ~/.config/gpurun/server-info.txt (mode 600). Existing token
+  values are kept on upgrade (mode repaired to 600 if needed). A valid existing client.conf is
+  kept; an unset skeleton is replaced with the local CPU worker config; an invalid config is
+  kept with a warning and the local worker is not started. Check the server with:
     systemctl --user status org.gpurun.server.service
     systemctl --user status org.gpurun.client.service
 
+  SECURITY: the server is plaintext (no TLS). Tokens and traffic are exposed on the network;
+  use only on a trusted LAN/VPN (or loopback), never on untrusted networks. Remote workers must
+  explicitly opt in with `--insecure` (the printed command does).
+
 FILES (system install with apt)
   /usr/bin/gpurun, gpurun-client-launcher, gpurun-service
-  /usr/share/gpurun/                                 client.conf.example, README.txt, unit template
+  /usr/share/gpurun/                                 client.conf.example, README.txt, client/server unit templates
   /usr/share/doc/gpurun/                             copyright and README
   Per-user config, token, logs, unit and ~/.gpurun/worker live in the same home paths as above.
 
@@ -39,7 +45,8 @@ FIRST SETUP (a new install is NOT running until you configure it)
   gpurun-service status
 
   Private CA:      add  --ca /path/ca.pem
-  Test, loopback:  --server 127.0.0.1:7070 --insecure --no-token   (plaintext is refused for non-loopback servers)
+  Plaintext server: add --insecure (loopback or trusted LAN/VPN only; tokens/traffic exposed)
+  Test, loopback:  --server 127.0.0.1:7070 --insecure --no-token
   More settings:   edit client.conf (every key is documented in it), then: gpurun-service restart
 
 DAY TO DAY
@@ -49,8 +56,9 @@ DAY TO DAY
 
 UPGRADE
   Rootless: run ./gpurun-install with the new .deb again, or replace the program files and run
-  `gpurun-service _install-unit`. Program files are replaced, a configured service is restarted,
-  config/token/worker data are kept.
+  `gpurun-service _install-unit`. Program files and units are replaced, active configured
+  client/server services are restarted (inactive server units stay stopped), and config/token/
+  server data/worker data are kept.
   System:   sudo apt install ./gpurun_<version>_<arch>.deb (or sudo apt remove gpurun).
 
 UNINSTALL

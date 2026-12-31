@@ -201,12 +201,26 @@ assert_eq "$(sha "$TOKEN")" "$token_before" "token changed after control char co
 leftovers=$(find "$CONF_DIR" -maxdepth 1 -type f ! -name client.conf ! -name worker.token)
 [ -z "$leftovers" ] || fail "temp files left after failed set_key: $leftovers"
 
-# INSECURE=1 is only allowed for loopback servers
-expect_rc 1 "configure insecure non-loopback" \
+# Explicit plaintext (--insecure) is allowed for remote servers on trusted LAN/VPN networks.
+cp "$CONF" "$ROOT/loopback.conf"
+expect_rc 0 "configure insecure non-loopback" \
   "$SVC" configure --server gpu.example.com:7070 --insecure --no-start
-assert_contains "$RETURN_OUT" "only allowed for a loopback SERVER" "configure insecure message"
-assert_eq "$(sha "$CONF")" "$conf_before" "config changed after insecure remote configure"
+assert_contains "$RETURN_OUT" "wrote $CONF" "configure remote insecure output"
+grep -Fqx 'SERVER="gpu.example.com:7070"' "$CONF" || fail "remote configure missing SERVER"
+grep -Fqx 'INSECURE="1"' "$CONF" || fail "remote configure missing INSECURE"
 assert_eq "$(sha "$TOKEN")" "$token_before" "token changed after insecure remote configure"
+run_ok "conf-state remote insecure" "$SVC" _conf-state
+assert_eq "$RETURN_OUT" "ok" "conf-state remote insecure"
+run_ok "launcher check remote insecure" "$LAUNCHER" --check
+assert_contains "$RETURN_OUT" "client --server gpu.example.com:7070" "launcher remote insecure server"
+assert_contains "$RETURN_OUT" "--insecure" "launcher remote insecure flag"
+# INSECURE=1 still cannot be combined with a CA (TLS is mutually exclusive).
+expect_rc 1 "configure insecure with CA" \
+  "$SVC" configure --server gpu.example.com:7070 --insecure --ca "$ROOT/no-such-ca.pem" --no-start
+assert_contains "$RETURN_OUT" "CA_FILE and INSECURE=1 contradict" "configure insecure CA message"
+cp "$ROOT/loopback.conf" "$CONF"
+chmod 600 "$CONF"
+assert_eq "$(sha "$CONF")" "$conf_before" "restored loopback config hash"
 
 # invalid config reports invalid from _conf-state and status, without changing config mode
 cp "$CONF" "$ROOT/valid.conf"
@@ -390,16 +404,19 @@ for needle in \
   grep -Fq -- "$needle" "$S_SERVER_UNIT" || fail "server unit missing: $needle"
 done
 
-# Existing worker token is preserved; missing submit/view are generated, all mode 0600.
+# Existing worker token value is preserved (and permissive mode repaired to 0600); missing
+# submit/view are generated, all mode 0600.
 mkdir -p "$S_CONF_DIR"
 printf 'preexisting-worker-token\n' >"$S_WORKER_TOKEN"
-chmod 600 "$S_WORKER_TOKEN"
+chmod 644 "$S_WORKER_TOKEN"
 online=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
 case $online in '' | *[!0-9]* | 0) online=1 ;; esac
 EXPECTED_CPU=$((online / 2))
 [ "$EXPECTED_CPU" -ge 1 ] || EXPECTED_CPU=1
 run_ok "server _server-setup" "$S_SVC" _server-setup
 setup_out=$RETURN_OUT
+assert_contains "$setup_out" "warn" "server setup token mode repair warning"
+assert_contains "$setup_out" "repaired token file mode" "server setup token mode repair message"
 assert_contains "$setup_out" "created $S_CONF (local CPU worker, CPU_SLOTS=$EXPECTED_CPU, GPU_SLOTS=none)" "server setup config message"
 assert_eq "$(cat "$S_WORKER_TOKEN")" "preexisting-worker-token" "server setup overwrote worker token"
 for f in "$S_WORKER_TOKEN" "$S_SUBMIT_TOKEN" "$S_VIEW_TOKEN"; do
@@ -425,7 +442,7 @@ assert_contains "$(cat "$S_INFO")" ":7070" "server-info gRPC"
 assert_contains "$(cat "$S_INFO")" "http://" "server-info dashboard URL"
 assert_contains "$(cat "$S_INFO")" ":8080" "server-info dashboard"
 assert_contains "$(cat "$S_INFO")" "gpurun-service configure --server " "server-info configure"
-assert_contains "$(cat "$S_INFO")" ":7070 --token-stdin" "server-info token stdin"
+assert_contains "$(cat "$S_INFO")" ":7070 --insecure --token-stdin" "server-info insecure token stdin"
 while IFS= read -r info_line || [ -n "$info_line" ]; do
   [ -z "$info_line" ] && continue
   assert_contains "$setup_out" "$info_line" "server-info line printed by setup"
@@ -450,6 +467,29 @@ assert_contains "$RETURN_OUT" "[dry-run] systemctl --user enable org.gpurun.serv
 assert_contains "$RETURN_OUT" "[dry-run] systemctl --user start org.gpurun.server.service" "server start start"
 run_ok "server _stop-server" "$S_SVC" _stop-server
 assert_contains "$RETURN_OUT" "[dry-run] systemctl --user stop org.gpurun.server.service" "server stop"
+
+# Existing invalid client.conf is preserved with a clear warning, not overwritten or started.
+HINV="$ROOT/home invalid server config~"
+install_tree "$HINV"
+mkdir -p "$HINV/xdg config/gpurun"
+INV_CONF="$HINV/xdg config/gpurun/client.conf"
+printf 'SERVER=not-a-host\n' >"$INV_CONF"
+chmod 600 "$INV_CONF"
+inv_conf_before=$(sha "$INV_CONF")
+run_ok "server setup keeps invalid config" env HOME="$HINV" XDG_CONFIG_HOME="$HINV/xdg config" \
+  XDG_STATE_HOME="$HINV/xdg state" XDG_DATA_HOME="$HINV/xdg data" GPURUN_SERVICE_DRYRUN=1 \
+  "$HINV/.local/share/gpurun/bin/gpurun-service" _server-setup
+assert_contains "$RETURN_OUT" "WARNING: kept existing invalid $INV_CONF" "invalid config warning"
+assert_contains "$RETURN_OUT" "local worker was not configured or started" "invalid config local worker warning"
+assert_eq "$(sha "$INV_CONF")" "$inv_conf_before" "server setup changed invalid config"
+assert_file "$HINV/xdg config/gpurun/worker.token"
+assert_file "$HINV/xdg config/gpurun/submit.token"
+assert_file "$HINV/xdg config/gpurun/view.token"
+assert_file "$HINV/xdg config/gpurun/server-info.txt"
+run_ok "server invalid config state" env HOME="$HINV" XDG_CONFIG_HOME="$HINV/xdg config" \
+  XDG_STATE_HOME="$HINV/xdg state" XDG_DATA_HOME="$HINV/xdg data" GPURUN_SERVICE_DRYRUN=1 \
+  "$HINV/.local/share/gpurun/bin/gpurun-service" _conf-state
+assert_eq "$RETURN_OUT" "invalid" "server invalid config remains invalid"
 
 # Missing server template must fail cleanly.
 HNT="$ROOT/home no server template"

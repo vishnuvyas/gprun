@@ -4,9 +4,10 @@
 #   ./gpurun-install [--server] PATH.deb
 #
 # Extracts the package into ~/.local/share/gpurun/{bin,share}, creates ~/.local/bin symlinks,
-# renders the systemd --user unit, and leaves config/token/worker data untouched. On upgrade of an
-# existing configured install, stops the old service before replacing files and starts it again after.
-# With --server, also sets up the server + local CPU worker (tokens, client.conf, server unit, info).
+# renders the systemd --user unit(s), and preserves config/token/server data/worker data. On
+# upgrade of an existing active install, stops the old service(s) before replacing files and starts
+# them again after. With --server, also sets up the server + local CPU worker (tokens, client.conf,
+# server unit, info); an unset client.conf skeleton is replaced with the local worker config.
 # GPURUN_SERVICE_DRYRUN=1 is understood by the invoked gpurun-service (tests).
 set -u
 
@@ -19,12 +20,13 @@ usage() {
 usage: $me [--server] PATH.deb
 Install the gpurun Debian package for your user only under \$HOME (no root).
 
-  --server   also install and start the gpurun server on :7070/:8080 plus a local CPU worker
+  --server   also install/start the gpurun server on :7070/:8080 plus a local CPU worker
   PATH.deb   package produced by 'make pkg-linux-deb' (dist/gpurun_<version>_<arch>.deb)
 
 Files go to ~/.local/share/gpurun/{bin,share}, symlinks to ~/.local/bin/{gpurun,gpurun-service},
-and the systemd user unit to ~/.config/systemd/user/org.gpurun.client.service. Existing
-client.conf, tokens, logs and ~/.gpurun/worker are never overwritten or removed.
+and systemd user unit(s) to ~/.config/systemd/user. Existing valid client.conf, worker/submit/view
+tokens, logs, server data and ~/.gpurun/worker are preserved. With --server, an unset client.conf
+skeleton is replaced with the local CPU worker config; an invalid client.conf is kept with a warning.
 MSG
 }
 
@@ -206,8 +208,13 @@ else
   fi
 fi
 
+# Start a fresh server install; on upgrade restart the server only if it was active before.
 server_should_start=0
-if [ $SERVER_MODE = 1 ] || [ $server_active_before = 1 ]; then server_should_start=1; fi
+if [ $server_active_before = 1 ]; then
+  server_should_start=1
+elif [ $SERVER_MODE = 1 ] && [ $existing_server = 0 ]; then
+  server_should_start=1
+fi
 client_should_start=0
 if [ $SERVER_MODE = 1 ]; then
   state_after=$("$BINDIR/gpurun-service" _conf-state 2>/dev/null || true)

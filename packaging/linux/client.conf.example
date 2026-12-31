@@ -19,7 +19,9 @@
 # TLS is on by default (system root certificates). To trust a private CA, give its PEM file:
 #CA_FILE=~/.config/gpurun/ca.pem
 #TLS_SERVER_NAME=gpu-server.example.com
-# INSECURE=1 means plaintext gRPC. Only accepted when SERVER is loopback (127.x, localhost, [::1]).
+# INSECURE=1 means plaintext gRPC (no TLS). Tokens and traffic are exposed on the network: use only
+# on loopback or a trusted LAN/VPN, never on untrusted networks. For the default plaintext server on
+# a trusted network: gpurun-service configure --server HOST:7070 --insecure --token-stdin
 #INSECURE=0
 
 # Name shown in `gpurun workers` (default: the client picks one from the host name).

@@ -130,25 +130,34 @@ commands instead of running them (used by tests).
 
 * Generates missing token files under `$XDG_CONFIG_HOME/gpurun` (default `~/.config/gpurun`),
   mode 0600: `worker.token` (also the local client token), `submit.token` and `view.token`.
-  Existing tokens are preserved on upgrade; generated tokens are 32 random bytes, base64.
-* If `client.conf` is absent, writes a local CPU-only worker config: `SERVER=127.0.0.1:7070`,
-  `INSECURE=1`, `NAME=local-cpu`, `CPU_SLOTS=<half of detected online cores, minimum 1>`,
-  `GPU_SLOTS=none` (mode 0600). Existing `client.conf` is never overwritten.
+  Existing token values are preserved on upgrade (a mode other than 0600 is repaired to 0600 with a
+  warning so the launcher does not fail obscurely); generated tokens are 32 random bytes, base64.
+* Local worker `client.conf`: if absent, or if it is an unconfigured skeleton (`SERVER` unset),
+  writes/replaces it with `SERVER=127.0.0.1:7070`, `INSECURE=1`, `NAME=local-cpu`,
+  `CPU_SLOTS=<half of detected online cores, minimum 1>`, `GPU_SLOTS=none` (mode 0600). A valid
+  existing config (`ok`) is preserved; an invalid config is preserved with a clear warning and the
+  local worker is not configured/started.
 * Renders `~/.config/systemd/user/org.gpurun.server.service` from
   `org.gpurun.server.service.in`: `gpurun serve --data-dir
   "$XDG_DATA_HOME/gpurun/server" --listen :7070 --http-addr :8080 --allow-plaintext` with the
   three token files, server logs in `$XDG_STATE_HOME/gpurun/server.{out,err}.log`,
   `Restart=on-failure`, `RestartSec=20`.
 * Runs `systemctl --user daemon-reload`, then enables/starts `org.gpurun.server.service` before
-  `org.gpurun.client.service`. On upgrade it stops the running client/server units before replacing
-  binaries and restarts them (server first) afterwards, keeping tokens, config and data.
+  `org.gpurun.client.service` on a fresh install. On upgrade it stops active client/server units
+  before replacing binaries and restarts them (server first) afterwards, keeping tokens, config and
+  data; an existing inactive server unit is refreshed but left stopped. A valid local worker config
+  (including one converted from an unset skeleton) starts the client.
 * Prints the worker/submit/view tokens, detected non-loopback host address(es), server/dashboard
-  URLs and a ready-to-copy `gpurun-service configure --server HOST:7070 --token-stdin` command for
-  another machine. The same summary is saved to `$XDG_CONFIG_HOME/gpurun/server-info.txt` (0600).
+  URLs and a ready-to-copy
+  `gpurun-service configure --server HOST:7070 --insecure --token-stdin` command for another
+  machine. The same summary is saved to `$XDG_CONFIG_HOME/gpurun/server-info.txt` (0600).
 
 The server listens on all interfaces with plaintext gRPC/dashboard and token authentication; use
-it on a trusted LAN or Tailscale network (no TLS or firewall setup is done). Inspect the server with
-`systemctl --user status org.gpurun.server.service` and
+it only on a trusted LAN, VPN or Tailscale network (no TLS or firewall setup is done). **Plaintext
+(`INSECURE=1`) exposes the worker/submit/view tokens and job traffic on the network**; anyone who
+can sniff or log the network can capture the tokens and impersonate workers/submitters/viewers.
+Remote workers must explicitly opt in with `--insecure` (the printed command does). Inspect the
+server with `systemctl --user status org.gpurun.server.service` and
 `journalctl --user -u org.gpurun.server.service` (or `gpurun-service logs` for client logs).
 
 Per-user paths (both modes):
@@ -179,10 +188,12 @@ gpurun-service status
 `configure` writes the token with `umask 077` (never on a command line), validates the whole
 configuration through `gpurun-client-launcher --check` before replacing files, and only changes
 the keys passed. Other options: `--token-file F`, `--no-token`, `--ca FILE`,
-`--tls-server-name NAME`, `--insecure` (loopback servers only), `--name NAME`, `--cpu-slots N`,
-`--gpu-slots ...`, `--reserve-cores N`, `--start`/`--no-start`. The same shell-free `KEY=VALUE`
-parser as macOS rejects unknown keys, control characters and invalid values (exit 78 = `EX_CONFIG`
-for a bad config). A freshly installed service is unconfigured and not started.
+`--tls-server-name NAME`, `--insecure` (explicit plaintext opt-in, accepted for loopback and remote
+servers; **tokens/traffic are exposed on the network, use only on a trusted LAN/VPN**),
+`--name NAME`, `--cpu-slots N`, `--gpu-slots ...`, `--reserve-cores N`, `--start`/`--no-start`.
+`--insecure` cannot be combined with `--ca`/TLS. The same shell-free `KEY=VALUE` parser as macOS
+rejects unknown keys, control characters and invalid values (exit 78 = `EX_CONFIG` for a bad
+config). A freshly installed service is unconfigured and not started.
 
 ```sh
 gpurun-service status | start | stop | stop --disable | restart | logs -f | rotate
@@ -224,11 +235,13 @@ CPU-only machines as well as with a real GPU. It is dynamically linked against g
 ## Upgrade and uninstall
 
 **Rootless upgrade:** run `./dist/gpurun-install` (or `--server`) with the new `.deb` again. A
-configured service (and active server unit) is stopped before files are replaced and restarted
-after (server first, then client); existing `client.conf`, `worker.token`, `submit.token`,
+configured client and active server unit are stopped before files are replaced and restarted
+after (server first, then client); existing valid `client.conf`, `worker.token`, `submit.token`,
 `view.token`, logs, server data and `~/.gpurun/worker` are preserved (verified by
-`packaging/linux/test-install.sh`). An unconfigured/invalid config is not started. `--server`
-also refreshes `server-info.txt`.
+`packaging/linux/test-install.sh`). An existing inactive server unit is updated but not started. An
+unconfigured/invalid client config is not started; with `--server`, an unset skeleton is converted
+to the local CPU worker config and started, while an invalid config is kept with a warning and the
+local worker is not started. `--server` also refreshes `server-info.txt`.
 
 **System upgrade:** `sudo apt install ./dist/gpurun_<newversion>_<arch>.deb`, then re-render the
 unit with `gpurun-service _install-unit` (or `gpurun-service configure`), or simply run
@@ -260,14 +273,16 @@ too. Neither mode removes the downloaded `.deb` or `gpurun-install` files.
 
 * `packaging/linux/test-service.sh` — launcher/service behavior in temp HOME(s) with
   `GPURUN_SERVICE_DRYRUN=1`, including server unit rendering, token/config/info generation,
-  server token preservation, uninstall/`--purge` cleanup, XDG data fallback, and a
-  system-install overlay test when unprivileged user namespaces/overlayfs are available.
+  remote plaintext `--insecure` configure, server token preservation/mode repair, invalid config
+  preservation warning, uninstall/`--purge` cleanup, XDG data fallback, and a system-install
+  overlay test when unprivileged user namespaces/overlayfs are available.
 * `packaging/linux/test-install.sh` — builds synthetic `.deb`s with `build-deb.sh`, verifies
   `dpkg-deb -I` metadata and `dpkg-deb -c` FHS payload, then tests rootless client install,
   configured upgrade ordering (fake `systemctl` records the binary hash at stop/start), config/token/worker
   preservation, invalid-config upgrade, non-purge uninstall, reinstall, `--purge`, dry-run,
-  rootless `--server` install/upgrade/uninstall/`--purge`/dry-run, argument parsing and error
-  handling in temp HOMEs containing spaces and a literal `~`.
+  rootless `--server` install/upgrade/uninstall/`--purge`/dry-run, client-only-to-`--server`
+  skeleton conversion, inactive-server upgrade, argument parsing and error handling in temp HOMEs
+  containing spaces and a literal `~`.
 
 ## Troubleshooting
 
@@ -281,9 +296,11 @@ too. Neither mode removes the downloaded `.deb` or `gpurun-install` files.
   `systemctl --user status` / `journalctl --user -u org.gpurun.server.service`, or
   `~/.local/state/gpurun/server.{out,err}.log`); tokens and the remote-worker configure command
   are reprinted to stdout and stored in `~/.config/gpurun/server-info.txt` (mode 0600).
-* "token file ... has mode 644": `chmod 600 ~/.config/gpurun/worker.token`.
-* "INSECURE=1 ... only allowed for a loopback SERVER": plaintext is refused for remote servers;
-  configure `CA_FILE` for a private CA instead.
+* "token file ... has mode 644": `chmod 600 ~/.config/gpurun/worker.token` (a rootless `--server`
+  re-run also repairs permissive token modes with a warning).
+* `INSECURE=1` / `--insecure`: explicit plaintext opt-in, accepted for remote servers but **tokens
+  and traffic are exposed on the network**; use only on a trusted LAN/VPN, or configure TLS with
+  `CA_FILE` instead.
 * Logs: `gpurun-service logs` / `logs -f`; the unit's stderr also contains launcher configuration
   errors.
 * `status` shows `configured: INVALID`: fix `client.conf` (or re-run `gpurun-service configure`);

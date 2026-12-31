@@ -202,8 +202,20 @@ generate_token() {
 }
 
 ensure_token() { # FILE
-  local file=$1 tok tmp
-  if [ -e "$file" ] || [ -L "$file" ]; then return 0; fi
+  local file=$1 tok tmp mode
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    # Preserve the token value, but repair a permissive mode so the launcher does not fail with
+    # an obscure ownership/mode error when starting the local worker.
+    mode=$(stat -c %a "$file" 2>/dev/null || true)
+    if [ "$mode" != 600 ]; then
+      if [ -f "$file" ] && chmod 600 "$file" 2>/dev/null; then
+        say "warning: repaired token file mode of $file (was ${mode:-unknown}, now 600)"
+      else
+        say "WARNING: token file $file has mode ${mode:-unknown}; it must be 0600 or the launcher will refuse it"
+      fi
+    fi
+    return 0
+  fi
   mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
   tok=$(generate_token) || die "cannot generate token $file"
   tmp=$(umask 077 && mktemp "$file.XXXXXX") || die "cannot write $file"
@@ -240,9 +252,22 @@ server_cpu_slots() {
 }
 
 ensure_server_client_conf() {
-  if [ -e "$CONF" ] || [ -L "$CONF" ]; then return 0; fi
+  local exists=0 slots tmp msg
+  if [ -e "$CONF" ] || [ -L "$CONF" ]; then exists=1; fi
+  if [ $exists = 1 ]; then
+    conf_check || true
+    case $CONF_STATE in
+      ok) return 0 ;;
+      unset)
+        say "replacing unconfigured $CONF with the local CPU worker configuration"
+        ;;
+      *)
+        say "WARNING: kept existing invalid $CONF ($CONF_MSG); the local worker was not configured or started"
+        return 0
+        ;;
+    esac
+  fi
   mkdir -p "$CONFIG_DIR" "$LOGDIR" || die "cannot create $CONFIG_DIR or $LOGDIR"
-  local slots tmp msg
   slots=$(server_cpu_slots)
   tmp=$(umask 077 && mktemp "$CONF.XXXXXX") || die "cannot write $CONF"
   {
@@ -260,7 +285,11 @@ ensure_server_client_conf() {
     die "the generated local server client.conf is invalid"
   fi
   mv -f "$tmp" "$CONF" || { rm -f "$tmp"; die "cannot install $CONF"; }
-  say "created $CONF (local CPU worker, CPU_SLOTS=$slots, GPU_SLOTS=none)"
+  if [ $exists = 1 ]; then
+    say "replaced $CONF with local CPU worker config (CPU_SLOTS=$slots, GPU_SLOTS=none)"
+  else
+    say "created $CONF (local CPU worker, CPU_SLOTS=$slots, GPU_SLOTS=none)"
+  fi
 }
 
 collect_server_addresses() {
@@ -304,7 +333,7 @@ write_print_server_info() {
     esac
     lines+=("  server:           $hostport")
     lines+=("  dashboard:        http://$urlhost:8080")
-    lines+=("  remote configure: gpurun-service configure --server $hostport --token-stdin")
+    lines+=("  remote configure: gpurun-service configure --server $hostport --insecure --token-stdin")
   done
   mkdir -p "$CONFIG_DIR" || die "cannot create $CONFIG_DIR"
   tmp=$(umask 077 && mktemp "$SERVER_INFO.XXXXXX") || die "cannot write $SERVER_INFO"
@@ -636,7 +665,7 @@ MSG
   fi
   systemctl_user disable "$UNIT_NAME" 2>/dev/null || true
   rm -f "$UNIT"
-  if [ $had_server = 1 ] || [ -f "$SERVER_UNIT" ]; then
+  if [ $had_server = 1 ]; then
     if is_server_active || [ "${GPURUN_SERVICE_DRYRUN:-}" = 1 ]; then
       say "stopping $SERVER_UNIT_NAME ..."
       systemctl_user stop "$SERVER_UNIT_NAME" 2>/dev/null || true
@@ -687,7 +716,8 @@ usage: $me <command>
   configure --server HOST:PORT [--token-file F | --token-stdin | --no-token] [--ca FILE]
             [--tls-server-name N] [--insecure] [--name N] [--cpu-slots N] [--gpu-slots S]
             [--reserve-cores N] [--start | --no-start]
-  uninstall [--purge] [--yes]    remove the service and program; --purge also config, token, logs, ~/.gpurun/worker
+  uninstall [--purge] [--yes]    remove the client/server units and program; --purge also removes config,
+                                 worker/submit/view tokens, server-info, logs, server data, ~/.gpurun/worker
   version
 MSG
 }
